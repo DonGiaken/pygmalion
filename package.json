@@ -6,6 +6,7 @@
   "description": "情感陪伴型机器人 — 长期关系型",
   "scripts": {
     "chat": "node --env-file=.env --experimental-strip-types src/index.ts",
+    "new-persona": "node --experimental-strip-types src/new-persona.ts",
     "typecheck": "tsc --noEmit"
   },
   "devDependencies": {

@@ -1,0 +1,110 @@
+/**
+ * 开发用 mock LLM 服务。
+ *
+ * 让整条链路在没有 API key 的情况下也能跑通、可复现。
+ *
+ * 用法：
+ *   node scripts/mock-llm.mjs            # 监听 8899
+ *   LLM_BASE_URL=http://127.0.0.1:8899/v1 LLM_API_KEY=x LLM_MODEL=mock pnpm chat
+ *
+ * 它会按 system prompt 的内容区分三类调用：
+ *   - 记忆抽取   → 返回 JSON
+ *   - 自我描述   → 返回一段叙述
+ *   - 主对话     → 返回她的话
+ * 并把每次收到的完整 system prompt 落到 MOCK_DUMP_DIR，便于检查组装结果。
+ */
+
+import { createServer } from "node:http";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+
+const PORT = Number(process.env.MOCK_PORT ?? 8899);
+const DUMP_DIR = process.env.MOCK_DUMP_DIR ?? "/tmp/pygmalion-mock";
+
+mkdirSync(DUMP_DIR, { recursive: true });
+let requestIndex = 0;
+
+/** 测试用的确定性事实表 */
+const FACT_RULES = [
+  { match: /团子/, fact: { text: "养了一只叫团子的猫", confidence: 0.95, importance: 0.6, keywords: ["猫", "团子", "宠物"] } },
+  { match: /产品经理|做产品/, fact: { text: "是产品经理", confidence: 0.85, importance: 0.7, keywords: ["工作", "产品经理"] } },
+  { match: /上海/, fact: { text: "住在上海", confidence: 0.8, importance: 0.6, keywords: ["上海", "住"] } },
+  { match: /失眠|睡不着/, fact: { text: "最近经常失眠", confidence: 0.8, importance: 0.8, keywords: ["失眠", "睡眠"] } },
+];
+
+function moodDeltaFor(text) {
+  if (/谢谢|开心|好消息/.test(text)) return 0.15;
+  if (/难过|烦|累死|崩溃/.test(text)) return -0.12;
+  if (/滚|别烦我|不想聊/.test(text)) return -0.25;
+  return 0;
+}
+
+function extractReply(userContent) {
+  const facts = FACT_RULES.filter((rule) => rule.match.test(userContent)).map((rule) => rule.fact);
+  return JSON.stringify({ facts, moodDelta: moodDeltaFor(userContent) });
+}
+
+const CHAT_REPLIES = [
+  "嗯",
+  "在的",
+  "今天没干什么\n就是有点困",
+  "你说得对",
+  "不知道\n可能吧",
+];
+
+let chatCursor = 0;
+
+const server = createServer((req, res) => {
+  let body = "";
+  req.on("data", (chunk) => (body += chunk));
+  req.on("end", () => {
+    let parsed = {};
+    try {
+      parsed = JSON.parse(body || "{}");
+    } catch {
+      /* ignore */
+    }
+
+    const messages = parsed.messages ?? [];
+    const system = messages.find((m) => m.role === "system")?.content ?? "";
+    const lastUser = [...messages].reverse().find((m) => m.role === "user")?.content ?? "";
+
+    // 把完整的 system prompt 落盘，便于检查组装结果
+    requestIndex += 1;
+    const dumpPath = join(DUMP_DIR, `${String(requestIndex).padStart(3, "0")}.txt`);
+    writeFileSync(dumpPath, system, "utf8");
+
+    let content;
+    let kind;
+
+    if (system.includes("记忆抽取器")) {
+      kind = "extract";
+      content = extractReply(lastUser);
+    } else if (system.includes("自我描述")) {
+      kind = "narrative";
+      content = "最近话少了一些。\n他没再提那件事，我也没问。\n其实有点在意。\n就这样吧。";
+    } else if (system.includes("这次是你先开口的")) {
+      kind = "proactive";
+      content = "在干嘛";
+    } else {
+      kind = "chat";
+      const reply = CHAT_REPLIES[chatCursor % CHAT_REPLIES.length] ?? "嗯";
+      chatCursor += 1;
+      content = reply;
+    }
+
+    console.log(`[mock] #${requestIndex} ${kind.padEnd(9)} dumped=${dumpPath}`);
+
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(
+      JSON.stringify({
+        choices: [{ message: { role: "assistant", content } }],
+      }),
+    );
+  });
+});
+
+server.listen(PORT, () => {
+  console.log(`[mock] listening on http://127.0.0.1:${PORT}/v1`);
+  console.log(`[mock] dumping system prompts to ${DUMP_DIR}`);
+});

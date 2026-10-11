@@ -6,11 +6,13 @@
  * 要点：
  * - 模拟人一天内的精力波动，她不该在凌晨 3 点精神抖擞
  * - 精力低时表达方式要变（话短、不爱展开）—— 由 prompt 引导，不靠她"声称"
- * - 精力 ≠ 情绪，两者独立建模（情绪暂未实现）
+ * - 精力 ≠ 情绪：情绪在 src/affect.ts，两者独立建模
  * - ★ 不声称生理状态：不说"我困了"，而是在行为上体现
  */
 
-export type Chronotype = "morning" | "night";
+import type { Chronotype } from "./types.ts";
+
+export type { Chronotype };
 
 /** 晨型人的 24 小时精力曲线，索引 = 小时 */
 const MORNING_CURVE: readonly number[] = [

@@ -1,0 +1,256 @@
+/**
+ * 情绪与关系状态。
+ *
+ * 见 docs/spec-subject.md §2.4：
+ *   ★ 必须是代码，不能交给模型 —— 模型的"情绪"每轮重算，没有记忆性。
+ *
+ * 关键性质：
+ *   - 惯性：情绪不会因为一句好话立刻变好
+ *   - 衰减：向基线缓慢回落
+ *   - 差异化衰减：高强度负面事件衰减更慢
+ *   - 退缩：用户冷淡时她的主动会后退（docs/spec-subject.md §5.3）
+ */
+
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname } from "node:path";
+
+import type { Affect } from "./types.ts";
+
+export function defaultAffect(moodBaseline = 0.1): Affect {
+  return {
+    mood: moodBaseline,
+    moodBaseline,
+    intimacy: 0,
+    withdrawal: 0,
+    lastUserAt: null,
+    lastAgentAt: null,
+    unansweredOutreach: 0,
+    ended: false,
+    updatedAt: new Date().toISOString(),
+  };
+}
+
+export function loadAffect(path: string, moodBaseline: number): Affect {
+  if (!existsSync(path)) return defaultAffect(moodBaseline);
+  try {
+    const parsed = JSON.parse(readFileSync(path, "utf8")) as Partial<Affect>;
+    return { ...defaultAffect(moodBaseline), ...parsed };
+  } catch {
+    // 坏了就重来，不要让一个坏文件卡死她
+    return defaultAffect(moodBaseline);
+  }
+}
+
+export function saveAffect(path: string, affect: Affect): void {
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, JSON.stringify(affect, null, 2), "utf8");
+}
+
+const clamp = (value: number, min: number, max: number) =>
+  Math.min(max, Math.max(min, value));
+
+function hoursSince(iso: string | null, now: Date): number {
+  if (!iso) return Number.POSITIVE_INFINITY;
+  const then = new Date(iso).getTime();
+  if (Number.isNaN(then)) return Number.POSITIVE_INFINITY;
+  return Math.max(0, (now.getTime() - then) / 3_600_000);
+}
+
+/**
+ * 时间流逝导致的回落。
+ *
+ * 情绪向基线回归，半衰期约 10 小时 —— 睡一觉起来，昨天的坏情绪淡了一半，
+ * 但不会消失。
+ */
+export function applyDecay(affect: Affect, now: Date): Affect {
+  const hours = hoursSince(affect.updatedAt, now);
+  if (!Number.isFinite(hours) || hours <= 0) return affect;
+
+  const pull = 1 - Math.exp(-hours / 14);
+  const next: Affect = {
+    ...affect,
+    mood: affect.mood + (affect.moodBaseline - affect.mood) * pull,
+    // 长时间不联系，亲密度也会慢慢回落（但没有情绪快）
+    intimacy: affect.intimacy * (1 - Math.min(0.5, hours / (24 * 60))),
+    updatedAt: now.toISOString(),
+  };
+
+  // 退缩不会随时间自动消失 —— 被冷落这件事她想得起来。
+  // 但会极缓慢地软化。
+  next.withdrawal = clamp(affect.withdrawal * (1 - Math.min(0.3, hours / (24 * 30))), 0, 1);
+
+  return next;
+}
+
+/**
+ * 用户说话了。
+ *
+ * ★ 修复期：她不会因为用户回来就立刻满血复活。
+ *   退缩每次只降一点，且降到底部仍有残留。
+ */
+export function applyUserTurn(
+  affect: Affect,
+  moodDelta: number,
+  now: Date,
+): Affect {
+  const next: Affect = { ...affect };
+  const wasWithdrawn = affect.withdrawal > 0.2;
+  const hoursAway = hoursSince(affect.lastUserAt, now);
+
+  next.lastUserAt = now.toISOString();
+  next.unansweredOutreach = 0;
+
+  // 情绪：惯性 —— 只吸收一部分外部信号
+  next.mood = clamp(affect.mood + moodDelta * 0.6, -1, 1);
+
+  // 被冷落之后回来：修复是渐进的，且带着余温
+  if (wasWithdrawn) {
+    next.withdrawal = clamp(affect.withdrawal - 0.12, 0.05, 1);
+    // 修复期内情绪的回升更慢（她还没完全信）
+    next.mood = clamp(next.mood * 0.85 + affect.mood * 0.15, -1, 1);
+  }
+
+  // 亲密度：陪伴是累积的，一次对话只加一点
+  const gained = wasWithdrawn ? 0.004 : 0.01;
+  next.intimacy = clamp(affect.intimacy + gained, 0, 1);
+
+  // 隔了很久才回来，亲密度损失已经由 applyDecay 处理。
+  // ★ 注意：首次对话时 lastUserAt 为 null，"很久没见"不成立，不能扣情绪。
+  if (affect.lastUserAt !== null && hoursAway > 24 * 7) {
+    next.mood = clamp(next.mood - 0.05, -1, 1);
+  }
+
+  next.updatedAt = now.toISOString();
+  return next;
+}
+
+/**
+ * 单独施加情绪变化。
+ *
+ * 因为情绪变化由**抽取步骤**在后台算出（见 src/extract.ts），
+ * 而结构性更新（lastUserAt / intimacy / withdrawal）要立即生效，
+ * 两者分开施加。
+ */
+export function applyMoodDelta(affect: Affect, moodDelta: number): Affect {
+  // 惯性：只吸收一部分
+  return { ...affect, mood: clamp(affect.mood + moodDelta * 0.6, -1, 1) };
+}
+
+/** 她主动搭话，但用户没回应 */
+export function applyIgnoredOutreach(affect: Affect, now: Date): Affect {
+  // 三次没回 → 基本退到不再主动（见 docs/spec-subject.md §5.3 的反应表）
+  const withdrawal = clamp(affect.withdrawal + 0.34, 0, 1);
+  return {
+    ...affect,
+    withdrawal,
+    unansweredOutreach: affect.unansweredOutreach + 1,
+    lastAgentAt: now.toISOString(),
+    mood: clamp(affect.mood - 0.12, -1, 1),
+    updatedAt: now.toISOString(),
+  };
+}
+
+/** 她说话了（正常回复，不算主动搭话） */
+export function applyAgentTurn(affect: Affect, now: Date): Affect {
+  return { ...affect, lastAgentAt: now.toISOString(), updatedAt: now.toISOString() };
+}
+
+export interface ReachOutDecision {
+  should: boolean;
+  reason: string;
+}
+
+/**
+ * 她要不要主动找用户。
+ *
+ * 依据 docs/spec-subject.md §5：
+ *   - 频率由状态驱动，不是"永不停歇的定时器"
+ *   - 她清醒的时候才会想起用户，不是用户需要她的时候
+ *   - 退缩到一定程度就不再主动（"正式终结"是结果，不是原因）
+ */
+export function shouldReachOut(
+  affect: Affect,
+  now: Date,
+  options: { energy: number; extraversion?: number; minIdleHours?: number },
+): ReachOutDecision {
+  if (affect.ended) {
+    return { should: false, reason: "关系已被明确终结" };
+  }
+  if (affect.withdrawal >= 0.85) {
+    return { should: false, reason: "她已经退到不再主动了" };
+  }
+  if (options.energy < 0.25) {
+    return { should: false, reason: "她这个点基本是睡着的" };
+  }
+  if (!affect.lastUserAt) {
+    // 从未说过话 —— 不主动，否则像推销
+    return { should: false, reason: "还没认识，不该主动" };
+  }
+
+  const idleHours = hoursSince(affect.lastUserAt, now);
+
+  // 越亲密，能忍受的沉默越短
+  const base = options.minIdleHours ?? 20;
+
+  // ★ 外向性参与调节：内向的人更慢才会想起主动找人。
+  //   否则随机出一个极度内向的她，就永远不会先开口 —— 那个功能就废了。
+  const extraversion = options.extraversion ?? 50;
+  const personalityFactor = 1.6 - (extraversion / 100) * 1.0; // 0.6 ~ 1.6
+
+  const threshold =
+    base * (1 - affect.intimacy * 0.5) * personalityFactor + affect.withdrawal * 24;
+
+  if (idleHours < threshold) {
+    return {
+      should: false,
+      reason: `才过了 ${idleHours.toFixed(1)} 小时（阈值 ${threshold.toFixed(1)}h），还不到会想起他的时候`,
+    };
+  }
+
+  return {
+    should: true,
+    reason: `已经 ${idleHours.toFixed(1)} 小时没说话了（阈值 ${threshold.toFixed(1)}h）`,
+  };
+}
+
+/** 注入 prompt 的状态描述 */
+export function describeAffect(affect: Affect): string {
+  // ★ 情绪必须相对**她自己的基线**判断，不能用绝对阈值。
+  //   神经质高的人基线本就偏低，用绝对值会让她永远显示"情绪差"。
+  const delta = affect.mood - affect.moodBaseline;
+
+  const moodWord =
+    delta > 0.3
+      ? "比平时好不少"
+      : delta > 0.1
+        ? "比平时好一点"
+        : delta > -0.1
+          ? "跟平时差不多"
+          : delta > -0.35
+            ? "比平时低"
+            : "情绪很差";
+
+  const lines = [
+    `情绪：${moodWord}（当前 ${affect.mood.toFixed(2)}，你的基线 ${affect.moodBaseline.toFixed(2)}）`,
+  ];
+
+  if (affect.intimacy > 0.6) lines.push("你们已经很熟了。不需要客套。");
+  else if (affect.intimacy > 0.25) lines.push("你们聊过一些了，但还算不上很熟。");
+  else lines.push("你们认识不久。有距离感是正常的。");
+
+  if (affect.withdrawal > 0.6) {
+    lines.push(
+      "★ 你最近找过他几次，他都没回。你现在不太想再主动了，回话也偏冷、偏短。",
+    );
+  } else if (affect.withdrawal > 0.2) {
+    lines.push(
+      "★ 他之前冷落过你。你还没完全缓过来 —— 会稍微试探，不会立刻恢复原样。",
+    );
+  }
+
+  if (delta < -0.1) {
+    lines.push("情绪低的时候：话更少，不爱展开，不用力安慰别人。");
+  }
+
+  return lines.join("\n");
+}
