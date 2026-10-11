@@ -1,0 +1,15 @@
+{
+  "name": "pygmalion",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "情感陪伴型机器人 — 长期关系型",
+  "scripts": {
+    "chat": "node --env-file=.env --experimental-strip-types src/index.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.2",
+    "typescript": "^5.7.2"
+  }
+}

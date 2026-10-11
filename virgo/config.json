@@ -1,0 +1,16 @@
+{
+  "id": "virgo",
+  "displayName": "virgo",
+
+  "_comment": "四维分数为占位。将来由大五问卷生成，见 docs/feature-personality-init.md",
+  "traits": {
+    "E": 18,
+    "S": 42,
+    "T": 35,
+    "J": 48
+  },
+
+  "_comment_chronotype": "morning | night。可随用户活跃时段缓慢漂移，但有上限",
+  "chronotype": "night",
+  "chronotypeDrift": 0
+}
