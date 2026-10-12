@@ -118,7 +118,28 @@ run_chat '/exit\n' > /dev/null
 check "归档后剩余 2 条" "$(grep -c . "$MEM/facts.jsonl")" "2"
 
 echo
-echo "── 8. 类型安全 ──"
+echo "── 8. 表达层：模糊控制（概率，不是规则） ──"
+if grep -q "## 这一轮" "$DUMP"/*.txt 2>/dev/null; then
+  ok "prompt 里有本轮倾向块"
+else
+  bad "缺本轮倾向块"
+fi
+if grep -q "条数：" "$DUMP"/*.txt 2>/dev/null; then
+  ok "倾向块包含采样出的条数"
+else
+  bad "倾向块没有具体条数"
+fi
+
+DIST="$(node --experimental-strip-types scripts/check-expression.ts 2>&1)"
+SUMMARY="$(echo "$DIST" | head -1)"
+if echo "$DIST" | grep -q "PASS"; then
+  ok "采样分布非常数 — $SUMMARY"
+else
+  bad "采样退化为常数 — $SUMMARY"
+fi
+
+echo
+echo "── 9. 类型安全 ──"
 if pnpm typecheck > /dev/null 2>&1; then ok "tsc 无错误"; else bad "tsc 报错"; fi
 
 echo

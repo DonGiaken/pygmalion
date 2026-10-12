@@ -11,21 +11,8 @@
  *     ❌ "她温柔、体贴"   ✅ "她很少直接说'我理解你'，更可能问一个具体的问题"
  */
 
+import { makeRng } from "./rng.ts";
 import type { Band, PersonaConfig, TraitBands, TraitKey, Traits } from "./types.ts";
-
-// ---------------------------------------------------------------- 随机
-
-/** mulberry32 —— 可复现的伪随机，便于测试与调试 */
-function makeRng(seed: number): () => number {
-  let state = seed >>> 0;
-  return () => {
-    state = (state + 0x6d2b79f5) >>> 0;
-    let t = state;
-    t = Math.imul(t ^ (t >>> 15), t | 1);
-    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
-}
 
 // ---------------------------------------------------------------- 分档
 

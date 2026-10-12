@@ -28,6 +28,12 @@ import {
   shouldReachOut,
 } from "./affect.ts";
 import { Extractor, generateSelfNarrative } from "./extract.ts";
+import {
+  describeTurn,
+  looksLikeQuestion,
+  sampleTurnExpression,
+} from "./expression.ts";
+import { rngFromEnv } from "./rng.ts";
 import { chat, readLlmConfig, type ChatMessage } from "./llm.ts";
 import { MemoryStore } from "./memory.ts";
 import { personaMemoryDir } from "./paths.ts";
@@ -102,6 +108,19 @@ async function main(): Promise<void> {
   const archived = memory.applyForgetting(now0);
 
   const extractor = new Extractor(llmConfig);
+  const rng = rngFromEnv();
+
+  /** 她最近连续问了几轮 —— 用来防止连珠炮（见 src/expression.ts） */
+  const countConsecutiveQuestions = (): number => {
+    let count = 0;
+    for (let i = history.length - 1; i >= 0; i--) {
+      const turn = history[i];
+      if (!turn || turn.role !== "assistant") break;
+      if (looksLikeQuestion(turn.content)) count++;
+      else break;
+    }
+    return count;
+  };
 
   const energyNow = () =>
     energyAt(new Date(), config.chronotype, config.chronotypeDrift);
@@ -252,6 +271,7 @@ async function main(): Promise<void> {
             `  亲密度 ${affect.intimacy.toFixed(2)}`,
             `  退缩 ${affect.withdrawal.toFixed(2)}  未回应的主动 ${affect.unansweredOutreach}`,
             `  记得 ${memory.factCount} 件事`,
+            `  最近连续追问 ${countConsecutiveQuestions()} 轮`,
           ].join("\n") + "\n",
         );
         prompt();
@@ -287,6 +307,15 @@ async function main(): Promise<void> {
       affect = applyDecay(affect, now);
 
       const energy = energyAt(now, config.chronotype, config.chronotypeDrift);
+      const expression = sampleTurnExpression({
+        persona: config,
+        affect,
+        energy,
+        userText: input,
+        consecutiveQuestions: countConsecutiveQuestions(),
+        rng,
+      });
+
       const systemPrompt = buildSystemPrompt({
         persona,
         personaId: PERSONA_ID,
@@ -295,6 +324,7 @@ async function main(): Promise<void> {
         affect,
         query: input,
         now,
+        turnDirective: describeTurn(expression),
       });
 
       history.push({ role: "user", content: input });

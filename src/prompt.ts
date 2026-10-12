@@ -134,6 +134,8 @@ export interface PromptContext {
   now: Date;
   /** 是否是主动搭话（她先开口） */
   proactive?: boolean;
+  /** 本轮的表达倾向（由 src/expression.ts 采样） */
+  turnDirective?: string;
 }
 
 export function buildSystemPrompt(context: PromptContext): string {
@@ -174,6 +176,10 @@ export function buildSystemPrompt(context: PromptContext): string {
     "",
     buildStateBlock(persona.config, affect, now),
   );
+
+  if (context.turnDirective) {
+    blocks.push("", "---", "", context.turnDirective);
+  }
 
   if (context.proactive) {
     blocks.push(

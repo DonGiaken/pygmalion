@@ -13,11 +13,12 @@
 | 状态·精力 | ✅ §2.1–2.2 | ✅ | `src/state.ts` |
 | 状态·情绪/关系 | ✅ §2.4 | ✅ 惯性、衰减、修复期 | `src/affect.ts` |
 | 状态·记忆 | ✅（见另两份文档） | ✅ 抽取/检索/去重/遗忘 | `src/memory.ts`、`src/extract.ts` |
-| 表达 | ✅ | ✅ 落地为 prompt | `prompts/expression.md` |
+| 表达 | ✅ | ✅ **模糊控制**（每轮概率采样） | `prompts/expression.md`、`src/expression.ts` |
 | 守卫 | ✅ §4 | ❌ **未实现** | — |
 | 主动性 | ✅ §5 | ✅ 退缩机制已生效 | `src/affect.ts` |
 
-端到端验证：`bash scripts/smoke-test.sh`（16 项）。
+端到端验证：`bash scripts/smoke-test.sh`（19 项）。
+采样回归：`node --experimental-strip-types scripts/check-expression.ts`。
 
 ---
 
@@ -372,3 +373,5 @@
 | **外向性不影响主动性** | 随机出极高 I 的她永远不会先开口，主动功能失效 | 外向性参与调节主动阈值（`shouldReachOut`） |
 | **readline 输入丢失** | 迭代器在主动搭话之后才创建，期间的输入被吞 | 在任何 `await` 之前创建迭代器（`src/index.ts`） |
 | **长会话情绪不衰减** | `applyDecay` 只在启动时调用一次 | 改为每轮调用 |
+| **表达规则是常数** | "不追问"被当成 100% 禁令 → 她变成一堵墙，实测"聊不下去" | 改为**概率 + 每轮代码采样**（见表达层文档 v0.2） |
+| **条数给区间等于没控制** | 给 `[1,2]`，模型每轮取同一个值 → 又变回常数 | 改为**精确采样**具体条数 |
