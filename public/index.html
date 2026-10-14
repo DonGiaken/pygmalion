@@ -187,6 +187,17 @@
   }
   #panel ul { margin: 0 0 14px; padding-left: 16px; color: var(--text); }
   #panel li { margin-bottom: 4px; }
+  #panel li.mem {
+    display: flex; align-items: flex-start; gap: 8px;
+    padding: 3px 0; border-bottom: 1px solid #232326;
+  }
+  #panel li.mem span { flex: 1 1 auto; }
+  #panel li.mem button {
+    flex: 0 0 auto;
+    background: none; border: none; color: var(--text-dim);
+    font-size: 16px; line-height: 1; padding: 2px 6px; cursor: pointer;
+  }
+  #panel li.mem button:active { color: var(--danger); }
   #panel .kv { display: flex; justify-content: space-between; padding: 2px 0; }
   #panel .kv span:last-child { color: var(--text-dim); font-variant-numeric: tabular-nums; }
 </style>
@@ -195,7 +206,7 @@
 
 <header>
   <i class="dot"></i>
-  <span class="name">virgo</span>
+  <span class="name" id="name">…</span>
   <span class="meta" id="meta"></span>
   <button id="toggle">状态</button>
 </header>
@@ -224,6 +235,7 @@
   const meta = document.getElementById("meta");
   const panel = document.getElementById("panel");
   const stateEl = document.getElementById("state");
+  const nameEl = document.getElementById("name");
   const memoryEl = document.getElementById("memory");
 
   const atBottom = () =>
@@ -307,6 +319,7 @@
 
   // ── SSE ──
   function renderState(s) {
+    if (s.displayName) nameEl.textContent = s.displayName;
     meta.innerHTML =
       (s.typeLabel || "") + " · " + (s.chronotype || "") + "<br>" +
       "精力 " + (s.energy ?? 0).toFixed(2) +
@@ -332,7 +345,23 @@
     }
     for (const f of list) {
       const li = document.createElement("li");
-      li.textContent = f.text;
+      li.className = "mem";
+      const span = document.createElement("span");
+      span.textContent = f.text;
+      const del = document.createElement("button");
+      del.textContent = "×";
+      del.title = "删掉这条";
+      del.addEventListener("click", async () => {
+        if (!confirm("让她忘掉这条？\n\n" + f.text)) return;
+        const res = await fetch("/api/forget", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ id: f.id }),
+        });
+        if (!res.ok) addSys("删除失败", true);
+      });
+      li.appendChild(span);
+      li.appendChild(del);
       memoryEl.appendChild(li);
     }
   }

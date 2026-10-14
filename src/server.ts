@@ -210,6 +210,27 @@ const server = createServer((req, res) => {
     return;
   }
 
+  if (req.method === "POST" && url.pathname === "/api/forget") {
+    void (async () => {
+      const raw = await readBody(req);
+      let id = "";
+      try {
+        id = String((JSON.parse(raw) as { id?: unknown }).id ?? "");
+      } catch {
+        json(res, 400, { error: "请求体不是合法 JSON" });
+        return;
+      }
+      const removed = session.forget(id);
+      json(res, removed ? 200 : 404, { ok: removed });
+      if (removed) {
+        // 让所有开着的页面同步更新
+        push("memory", session.memorySummary());
+        push("state", session.stateSummary());
+      }
+    })();
+    return;
+  }
+
   if (req.method === "POST" && url.pathname === "/api/reset") {
     session.resetContext();
     json(res, 200, { ok: true });

@@ -74,6 +74,7 @@ export function interMessageDelayMs(text: string): number {
 
 export interface SessionState {
   personaId: string;
+  displayName: string;
   typeLabel: string;
   chronotype: string;
   model: string;
@@ -153,6 +154,7 @@ export class Session {
     const energy = this.energyNow();
     return {
       personaId: this.personaId,
+      displayName: config.displayName ?? this.personaId,
       typeLabel: config.typeLabel ?? "?",
       chronotype: config.chronotype === "night" ? "夜型" : "晨型",
       model: this.llm.model,
@@ -167,12 +169,23 @@ export class Session {
     };
   }
 
-  memorySummary(): Array<{ text: string; confidence: number; importance: number }> {
+  memorySummary(): Array<{
+    id: string;
+    text: string;
+    confidence: number;
+    importance: number;
+  }> {
     return this.memory.topByImportance(50).map((fact) => ({
+      id: fact.id,
       text: fact.text,
       confidence: fact.confidence,
       importance: fact.importance,
     }));
+  }
+
+  /** 纠正她记错的东西 */
+  forget(id: string): boolean {
+    return this.memory.forget(id);
   }
 
   /** 她最近连续问了几轮 —— 防止连珠炮（见 src/expression.ts） */

@@ -213,6 +213,19 @@ export class MemoryStore {
     return { added, merged };
   }
 
+  /**
+   * 删除一条事实 —— 用户纠正她记错的东西。
+   *
+   * ★ 直接移除，不是标记作废：用户说"忘掉这个"，就应该真的不在了。
+   */
+  forget(id: string): boolean {
+    const before = this.facts.length;
+    this.facts = this.facts.filter((fact) => fact.id !== id);
+    if (this.facts.length === before) return false;
+    this.saveFacts();
+    return true;
+  }
+
   /** 找出可能互相矛盾的事实对（供 prompt 提示"她可能想问一下"） */
   detectConflicts(facts: readonly Fact[]): Array<[Fact, Fact]> {
     const pairs: Array<[Fact, Fact]> = [];

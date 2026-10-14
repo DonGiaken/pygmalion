@@ -34,15 +34,22 @@ jsonval() { python3 -c "import json;a=json.load(open('$MEM/affect.json'));print(
 # 记下真实记忆的指纹，结束时校验没被碰过
 VIRGO_FACTS_BEFORE="$(cat virgo/memory/facts.jsonl 2>/dev/null | shasum | cut -d' ' -f1)"
 
-# 准备隔离的测试人格
+# 安全阀：测试人格目录必须以 _ 开头。
+# 否则下面那句 rm -rf 会把真实记忆删掉。
+case "$SMOKE_PERSONA" in
+  _*) ;;
+  *) echo "拒绝运行：测试人格目录必须以 _ 开头（当前：$SMOKE_PERSONA）"; exit 1 ;;
+esac
+
+# 准备隔离的测试人格 —— 自己生成，**不读 virgo 的任何文件**
 rm -rf "$SMOKE_PERSONA" "$DUMP"
-mkdir -p "$SMOKE_PERSONA" "$DUMP"
-cp virgo/config.json virgo/persona.md "$SMOKE_PERSONA"/
+mkdir -p "$DUMP"
+node --experimental-strip-types src/new-persona.ts "$SMOKE_PERSONA" --seed=1 --force > /dev/null
 
 echo "启动 mock 服务…"
 MOCK_DUMP_DIR="$DUMP" node scripts/mock-llm.mjs > /tmp/pygmalion-smoke-mock.log 2>&1 &
 MOCK_PID=$!
-trap 'kill $MOCK_PID 2>/dev/null; rm -rf "$SMOKE_PERSONA"' EXIT
+trap 'kill $MOCK_PID ${WEB_PID:-} 2>/dev/null; rm -rf "$SMOKE_PERSONA"' EXIT
 sleep 1.2
 
 echo
@@ -50,7 +57,8 @@ echo "── 1. 首次对话：记忆抽取与落盘 ──"
 run_chat '你好\n我叫Giaken，养了一只叫团子的猫\n我是做产品的，最近老失眠\n/exit\n' > /dev/null
 check "抽取到 3 条事实" "$(grep -c . "$MEM/facts.jsonl" 2>/dev/null || echo 0)" "3"
 check "自我描述已生成" "$([ -s "$MEM/self_narrative.md" ] && echo yes || echo no)" "yes"
-check "首次对话不扣情绪（bug 回归）" "$(jsonval "round(a['mood'],3)")" "0.075"
+EXPECTED_MOOD="$(python3 -c "import json;print(round(json.load(open('$SMOKE_PERSONA/config.json'))['moodBaseline'],3))")"
+check "首次对话不扣情绪（bug 回归）" "$(jsonval "round(a['mood'],3)")" "$EXPECTED_MOOD"
 
 echo
 echo "── 2. 跨会话：她记得上一次 ──"
@@ -150,6 +158,13 @@ fi
 echo
 echo "── 9. 网页版（HTTP + SSE） ──"
 WEB_PORT=8799
+# ★ 必须先确认端口空闲。否则新服务起不来（EADDRINUSE），
+#   curl 会打到上一次残留的进程上 —— 测试就变成在测别人了。
+if lsof -nP -iTCP:"$WEB_PORT" -sTCP:LISTEN > /dev/null 2>&1; then
+  echo "  ✗ 端口 $WEB_PORT 被占用（多半是上次测试残留）"
+  echo "    清理：lsof -nP -iTCP:$WEB_PORT -sTCP:LISTEN  然后 kill 对应进程"
+  exit 1
+fi
 PYGMALION_PERSONA="$SMOKE_PERSONA" \
   LLM_BASE_URL=http://127.0.0.1:8899/v1 LLM_API_KEY=test LLM_MODEL=mock \
   PYGMALION_PORT=$WEB_PORT PYGMALION_DELAY=0 \
@@ -159,7 +174,7 @@ sleep 2
 
 CODE="$(curl -s -o /tmp/pygmalion-smoke-page.html -w '%{http_code}' "http://127.0.0.1:$WEB_PORT/")"
 check "GET / 返回 200" "$CODE" "200"
-grep -q "virgo" /tmp/pygmalion-smoke-page.html && ok "页面渲染正常" || bad "页面内容异常"
+grep -q 'id="name"' /tmp/pygmalion-smoke-page.html && ok "页面渲染正常" || bad "页面内容异常"
 
 curl -sN "http://127.0.0.1:$WEB_PORT/api/stream" > /tmp/pygmalion-smoke-sse.txt 2>/dev/null &
 sleep 1
@@ -176,6 +191,27 @@ sleep 4
 grep -q "event: ready" /tmp/pygmalion-smoke-sse.txt && ok "SSE 推送 ready" || bad "SSE 没有 ready"
 grep -q "event: message" /tmp/pygmalion-smoke-sse.txt && ok "SSE 推送 message" || bad "SSE 没有 message"
 grep -q "event: memory" /tmp/pygmalion-smoke-sse.txt && ok "SSE 推送 memory（抽取后补推）" || bad "SSE 没有 memory"
+
+# 删除记忆（用户纠正她记错的东西）
+FACT_ID="$(curl -s "http://127.0.0.1:$WEB_PORT/api/state" | python3 -c "
+import json,sys
+m = json.load(sys.stdin)['memory']
+print(m[0]['id'] if m else '')")"
+COUNT_BEFORE="$(curl -s "http://127.0.0.1:$WEB_PORT/api/state" | python3 -c "
+import json,sys; print(len(json.load(sys.stdin)['memory']))")"
+if [ -n "$FACT_ID" ]; then
+  CODE="$(curl -s -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:$WEB_PORT/api/forget" \
+    -H 'Content-Type: application/json' -d "{\"id\":\"$FACT_ID\"}")"
+  check "删除一条记忆" "$CODE" "200"
+  LEFT="$(curl -s "http://127.0.0.1:$WEB_PORT/api/state" | python3 -c "
+import json,sys; print(len(json.load(sys.stdin)['memory']))")"
+  check "删除后少一条" "$LEFT" "$((COUNT_BEFORE - 1))"
+  CODE="$(curl -s -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:$WEB_PORT/api/forget" \
+    -H 'Content-Type: application/json' -d '{"id":"不存在的id"}')"
+  check "删除不存在的返回 404" "$CODE" "404"
+else
+  bad "拿不到事实 id，无法测试删除"
+fi
 
 kill $WEB_PID 2>/dev/null
 wait $WEB_PID 2>/dev/null
