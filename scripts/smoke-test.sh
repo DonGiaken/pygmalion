@@ -56,6 +56,8 @@ echo "── 3. 人格来自生成器，不是手写 ──"
 LATEST="$(ls -t "$DUMP"/*.txt | head -1)"
 grep -q "类型标签" "$DUMP"/*.txt && ok "prompt 里有人格块" || bad "缺人格块"
 grep -q "你记得的关于他的事" "$DUMP"/*.txt && ok "prompt 里有记忆块" || bad "缺记忆块"
+# 回归：事实必须带主语，否则模型会读成她自己的事（实测出现过"我失眠"）
+grep -q "他养了一只叫团子的猫" "$DUMP"/*.txt && ok "事实带主语（防止归属错乱）" || bad "事实没有主语前缀"
 grep -q "## 当前状态" "$DUMP"/*.txt && ok "prompt 里有状态块" || bad "缺状态块"
 
 echo

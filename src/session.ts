@@ -240,8 +240,10 @@ export class Session {
         proactive: true,
       });
 
+      // ★ 必须带上历史：否则她不知道昨天已经问过什么，会反复起同一个头
       const reply = await chat(this.llm, [
         { role: "system", content: systemPrompt },
+        ...this.messages,
         {
           role: "user",
           content: "（现在由你先开口。按上面的要求，发一条消息。）",

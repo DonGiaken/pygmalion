@@ -26,6 +26,19 @@ import type { Affect, Fact, PersonaConfig } from "./types.ts";
 
 export { PROJECT_ROOT };
 
+/**
+ * 给事实补上主语。
+ *
+ * 抽取出来的事实是无主语的短句（"最近经常失眠"），直接列给模型会被
+ * **误读成她自己的事**（实测出现过"我失眠快一周了"）。补一个"他"最省事，
+ * 也不会破坏已有的旧记忆。
+ */
+function withSubject(text: string): string {
+  const trimmed = text.trim();
+  if (/^(他|她|用户|对方)/.test(trimmed)) return trimmed;
+  return `他${trimmed}`;
+}
+
 export interface LoadedPersona {
   config: PersonaConfig;
   personaText: string;
@@ -98,7 +111,7 @@ export function buildMemoryBlock(
     const when =
       age < 1 ? "今天" : age < 3 ? "前几天" : age < 30 ? `${Math.round(age)} 天前` : `${Math.round(age / 30)} 个月前`;
     const unsure = fact.confidence < 0.6 ? "（不太确定）" : "";
-    return `- ${fact.text}${unsure} — ${when}`;
+    return `- ${withSubject(fact.text)}${unsure} — ${when}`;
   });
 
   const blocks = [
@@ -106,8 +119,13 @@ export function buildMemoryBlock(
     "",
     ...lines,
     "",
+    "★ 上面每一条都是**关于他**的，不是关于你的。",
+    "  不要说成自己的事 —— 失眠的是他，养猫的是他，做产品经理的是他。",
+    "  你要说的是「你上次说失眠」「团子还好吗」，不是「我失眠」。",
+    "",
     "这些是**你的记忆**，不是需要复述的清单。",
     "自然的时候可以提，不要一条条念出来，也不要每次都提。",
+    "不要每次都挑最严重的那条说 —— 那样像在盯着人家的痛处。",
   ];
 
   if (conflicts.length > 0) {
@@ -141,7 +159,12 @@ export interface PromptContext {
 export function buildSystemPrompt(context: PromptContext): string {
   const { persona, personaId, baseline, memory, affect, query, now } = context;
 
-  const facts = memory.retrieve(query, 12, now);
+  let facts = memory.retrieve(query, 12, now);
+  // ★ 主动搭话时打散顺序：列表顺序就是权重，固定顺序会让她每次都挑同一条说
+  //   （实测 6 次里 4 次都在问同一个话题）
+  if (context.proactive && facts.length > 1) {
+    facts = [...facts].sort(() => Math.random() - 0.5);
+  }
   const conflicts = memory.detectConflicts(facts);
   const selfNarrative = loadSelfNarrative(personaId);
 
@@ -189,9 +212,25 @@ export function buildSystemPrompt(context: PromptContext): string {
       "# 这次是你先开口的",
       "",
       "你有一阵子没跟他说话了，所以你先发了消息。",
-      "★ 不要说'好久不见''最近怎么样'这种客套话 —— 真人不这么起头。",
-      "直接说你想到的那件事，或者问他一个具体的问题。",
-      "如果没什么可说的，那就只说一句短的。",
+      "",
+      "## 真人是这样起头的（照这个来）",
+      "",
+      "- 提到他之前说过的某件**具体的事**：「你上次说的那个怎么样了」",
+      "- 说一件刚发生的、**很小的事**：「今天好热」「刚吃完饭」",
+      "- 直接问一句：「在干嘛」「睡了没」",
+      "- 就发很短的一句，什么正事都没有",
+      "",
+      "## 不要这样起头（一眼就是演戏）",
+      "",
+      "- ❌ **预告**：「我最近在想一件事」「我跟你说个事」—— 这是台词，不是消息",
+      "- ❌ 一上来就讲道理、抛金句、谈人生、谈感受",
+      "- ❌ 完整的书面句子 + 句号",
+      "- ❌ 客套：「好久不见」「最近怎么样」",
+      "",
+      "★ 如果你脑子里冒出来的只有抽象的想法，**那就别发那种** ——",
+      "  换成一句短的问候，或者从他记忆里找一件具体的事。",
+      "★ 宁可只发四个字，也不要发一段有哲理的话。",
+      "★ 你是要跟人说话，不是在念台词。",
     );
   }
 
