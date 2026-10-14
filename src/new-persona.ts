@@ -9,11 +9,12 @@
  *   重测问卷只改变"推荐"，不改变她。
  */
 
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { generatePersona } from "./persona-gen.ts";
 import { PROJECT_ROOT, personaDir } from "./paths.ts";
+import type { PersonaConfig } from "./types.ts";
 
 function main(): void {
   const args = process.argv.slice(2);
@@ -43,6 +44,20 @@ function main(): void {
   }
 
   const { config, markdown } = generatePersona({ id, seed });
+
+  // ★ 保留原来的出生时间。
+  //   重新生成只是为了修正**描述**，不是重新造一个她 —— 她的生日不该被重置。
+  if (existsSync(configPath)) {
+    try {
+      const previous = JSON.parse(readFileSync(configPath, "utf8")) as PersonaConfig;
+      if (previous.createdAt) {
+        config.createdAt = previous.createdAt;
+        console.log(`（保留原出生时间 ${previous.createdAt}）`);
+      }
+    } catch {
+      /* 旧文件坏了就忽略 */
+    }
+  }
 
   mkdirSync(dir, { recursive: true });
   writeFileSync(configPath, JSON.stringify(config, null, 2) + "\n", "utf8");

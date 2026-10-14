@@ -4,14 +4,16 @@
 #
 # 用法：bash scripts/smoke-test.sh
 #
-# ★ 会清空 virgo/memory，只在开发期用。
+# ★ 用独立人格目录 _smoke，不会碰 virgo/memory 里的真实记忆。
 
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
-MEM="virgo/memory"
+# ★ 用独立的人格目录 —— 绝不碰 virgo/memory（那是真实记忆）
+SMOKE_PERSONA="_smoke"
+MEM="$SMOKE_PERSONA/memory"
 DUMP="/tmp/pygmalion-smoke"
 PASS=0
 FAIL=0
@@ -22,20 +24,25 @@ check() { if [ "$2" = "$3" ]; then ok "$1 ($2)"; else bad "$1 — 期望 $3，�
 
 run_chat() {
   printf "$1" | \
+    PYGMALION_PERSONA="$SMOKE_PERSONA" \
     LLM_BASE_URL=http://127.0.0.1:8899/v1 LLM_API_KEY=test LLM_MODEL=mock PYGMALION_DELAY=0 \
     node --experimental-strip-types src/index.ts 2>&1
 }
 
 jsonval() { python3 -c "import json;a=json.load(open('$MEM/affect.json'));print($1)"; }
 
-# 清理
-rm -rf "$MEM" "$DUMP"
-mkdir -p "$DUMP"
+# 记下真实记忆的指纹，结束时校验没被碰过
+VIRGO_FACTS_BEFORE="$(cat virgo/memory/facts.jsonl 2>/dev/null | shasum | cut -d' ' -f1)"
+
+# 准备隔离的测试人格
+rm -rf "$SMOKE_PERSONA" "$DUMP"
+mkdir -p "$SMOKE_PERSONA" "$DUMP"
+cp virgo/config.json virgo/persona.md "$SMOKE_PERSONA"/
 
 echo "启动 mock 服务…"
 MOCK_DUMP_DIR="$DUMP" node scripts/mock-llm.mjs > /tmp/pygmalion-smoke-mock.log 2>&1 &
 MOCK_PID=$!
-trap 'kill $MOCK_PID 2>/dev/null' EXIT
+trap 'kill $MOCK_PID 2>/dev/null; rm -rf "$SMOKE_PERSONA"' EXIT
 sleep 1.2
 
 echo
@@ -62,9 +69,9 @@ grep -q "## 当前状态" "$DUMP"/*.txt && ok "prompt 里有状态块" || bad "�
 
 echo
 echo "── 4. 主动性：久未联系会先开口 ──"
-python3 - <<'EOF'
-import json, datetime
-p = "virgo/memory/affect.json"
+MEM="$MEM" python3 - <<'EOF'
+import json, datetime, os
+p = os.path.join(os.environ["MEM"], "affect.json")
 a = json.load(open(p))
 a["lastUserAt"] = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(hours=40)).isoformat().replace("+00:00", "Z")
 a["intimacy"] = 0.5
@@ -77,9 +84,9 @@ check "被无视后退缩上升到 0.34" "$(jsonval "round(a['withdrawal'],2)")"
 echo
 echo "── 5. 退缩进程：三次之后不再主动 ──"
 for _ in 2 3; do
-  python3 - <<'EOF'
-import json, datetime
-p = "virgo/memory/affect.json"
+  MEM="$MEM" python3 - <<'EOF'
+import json, datetime, os
+p = os.path.join(os.environ["MEM"], "affect.json")
 a = json.load(open(p))
 a["lastUserAt"] = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(hours=40)).isoformat().replace("+00:00", "Z")
 json.dump(a, open(p, "w"), indent=2)
@@ -92,9 +99,9 @@ echo "$OUT" | grep -q "她已经退到不再主动" && ok "她不再主动了（
 
 echo
 echo "── 6. 修复期：回来之后缓慢回暖 ──"
-python3 - <<'EOF'
-import json
-p = "virgo/memory/affect.json"
+MEM="$MEM" python3 - <<'EOF'
+import json, os
+p = os.path.join(os.environ["MEM"], "affect.json")
 a = json.load(open(p))
 a["withdrawal"] = 0.68
 json.dump(a, open(p, "w"), indent=2)
@@ -104,9 +111,9 @@ check "退缩每轮只降约 0.12" "$(jsonval "round(a['withdrawal'],2)")" "0.32
 
 echo
 echo "── 7. 遗忘机制：旧的不重要记忆被归档 ──"
-python3 - <<'EOF'
-import json, datetime
-p = "virgo/memory/facts.jsonl"
+MEM="$MEM" python3 - <<'EOF'
+import json, datetime, os
+p = os.path.join(os.environ["MEM"], "facts.jsonl")
 old = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=400)).isoformat().replace("+00:00", "Z")
 rows = [json.loads(l) for l in open(p) if l.strip()]
 for r in rows:
@@ -143,7 +150,8 @@ fi
 echo
 echo "── 9. 网页版（HTTP + SSE） ──"
 WEB_PORT=8799
-LLM_BASE_URL=http://127.0.0.1:8899/v1 LLM_API_KEY=test LLM_MODEL=mock \
+PYGMALION_PERSONA="$SMOKE_PERSONA" \
+  LLM_BASE_URL=http://127.0.0.1:8899/v1 LLM_API_KEY=test LLM_MODEL=mock \
   PYGMALION_PORT=$WEB_PORT PYGMALION_DELAY=0 \
   node --experimental-strip-types src/server.ts > /tmp/pygmalion-smoke-web.log 2>&1 &
 WEB_PID=$!
@@ -173,7 +181,13 @@ kill $WEB_PID 2>/dev/null
 wait $WEB_PID 2>/dev/null
 
 echo
-echo "── 10. 类型安全 ──"
+echo "── 10. 测试隔离 ──"
+VIRGO_FACTS_AFTER="$(cat virgo/memory/facts.jsonl 2>/dev/null | shasum | cut -d' ' -f1)"
+check "没有污染 virgo/memory" "$VIRGO_FACTS_AFTER" "$VIRGO_FACTS_BEFORE"
+rm -rf "$SMOKE_PERSONA"
+
+echo
+echo "── 11. 类型安全 ──"
 if pnpm typecheck > /dev/null 2>&1; then ok "tsc 无错误"; else bad "tsc 报错"; fi
 
 echo

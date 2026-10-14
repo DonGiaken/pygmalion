@@ -6,3 +6,4 @@ node_modules/
 # 见 docs/spec-subject.md：数据本地。
 virgo/memory/
 */memory/
+_smoke/

@@ -153,6 +153,11 @@ export function sampleTurnExpression(context: ExpressionContext): TurnExpression
   else if (longInput || asked) length = rng() < 0.5 ? "medium" : "short";
   else length = rng() < 0.55 ? "short" : "tiny";
 
+  // ★ 他问了问题，就要答到点子上。
+  //   实测出现过一个词的回答（"我们上次聊到哪了" → "失眠"），
+  //   那不是话少，那是没回答。
+  if (asked && length === "tiny") length = "short";
+
   // 退缩很深的时候，一律压到最短
   if (withdrawal > 0.6) {
     messageCount = 1;
@@ -213,7 +218,12 @@ export function describeTurn(expression: TurnExpression): string {
   }
 
   if (expression.mustAnswer) {
-    lines.push("★ 他问了你问题，这轮必须回答。答多长仍按上面的长度来");
+    lines.push(
+      "★ 他问了你问题，这轮必须回答，而且要答到点子上。",
+      "  答得短可以，但不能只丢一个词或者一句不相关的话 —— 那不是话少，是没回答。",
+      "  如果问的是「我们上次聊到哪了」这类关于对话本身的问题，",
+      "  要凭**你们实际说过的话**回答，不要从记忆清单里挑一条。",
+    );
   }
 
   lines.push(
