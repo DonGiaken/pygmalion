@@ -28,26 +28,48 @@
 ```bash
 pnpm install
 cp .env.example .env     # 填写 LLM_BASE_URL / LLM_API_KEY / LLM_MODEL
-pnpm chat
+pnpm web                 # 网页版 → http://127.0.0.1:8787
 ```
 
+命令行版：`pnpm chat`
+
 任何 **OpenAI 兼容**接口都可以：DeepSeek / OpenAI / Moonshot / 本地 vLLM 等。
+
+### 从手机访问
+
+服务默认只监听 `127.0.0.1`，**手机连不上**（那指向手机自己）。三种办法：
+
+```bash
+# 1. 监听所有网卡，用局域网 IP 访问（启动时会打印地址）
+PYGMALION_HOST=0.0.0.0 pnpm web
+
+# 2. SSH 端口转发（更安全，推荐）
+ssh -L 8787:127.0.0.1:8787 你的主机
+#    然后在手机浏览器开 http://127.0.0.1:8787
+
+# 3. 换端口（默认 8787 被占用时）
+PYGMALION_PORT=8788 pnpm web
+```
+
+> ⚠️ 方案 1 会把界面暴露给同一局域网内的所有人，而且**没有密码**。
+> 里面是完整的私人对话。只在可信网络里用。
+
+### 其它命令
+
+```bash
+pnpm new-persona <id> [--seed=N] [--force]   # 生成一个新的她
+bash scripts/smoke-test.sh                    # 26 项端到端检查
+node --experimental-strip-types scripts/check-expression.ts   # 采样回归
+```
 
 没有 API key 也能验证整条链路：
 
 ```bash
 node scripts/mock-llm.mjs &              # 冒充接口
-LLM_BASE_URL=http://127.0.0.1:8899/v1 LLM_API_KEY=x LLM_MODEL=mock pnpm chat
-bash scripts/smoke-test.sh               # 16 项端到端检查
+LLM_BASE_URL=http://127.0.0.1:8899/v1 LLM_API_KEY=x LLM_MODEL=mock pnpm web
 ```
 
-生成一个新的她：
-
-```bash
-pnpm new-persona <id> [--seed=N] [--force]
-```
-
-> ★ 默认**拒绝覆盖**已存在的她 —— 人格不换，重新生成等于换人。
+> ★ `new-persona` 默认**拒绝覆盖**已存在的她 —— 人格不换，重新生成等于换人。
 
 CLI 内可用命令：
 
@@ -65,6 +87,8 @@ CLI 内可用命令：
 | `LLM_BASE_URL` / `LLM_API_KEY` / `LLM_MODEL` | 接口配置 |
 | `PYGMALION_PERSONA` | 人格目录名，默认 `virgo` |
 | `PYGMALION_DELAY` | `1`（默认）模拟真人发消息间隔；`0` 立即输出 |
+| `PYGMALION_PORT` / `PYGMALION_HOST` | 网页版监听地址，默认 `8787` / `127.0.0.1` |
+| `PYGMALION_SEED` | 固定随机种子（调试用，让采样可复现） |
 
 ---
 
@@ -78,9 +102,12 @@ docs/                          设计文档（讨论结论的封存）
   feature-social-browsing.md   社交浏览与外部接触（未实现）
 
 prompts/                       提示词（数据，不是代码）
-  expression.md                表达基准的可执行版（L1 + L3）
+  expression.md                表达基准：频率规格 + 硬约束
   extract.md                   记忆抽取器
   self-narrative.md            自我描述
+
+public/
+  index.html                   网页界面（单页，无构建步骤，内联 CSS/JS）
 
 virgo/                         默认人格
   config.json                  四维分数、分档、作息、情绪基线
@@ -94,18 +121,23 @@ virgo/                         默认人格
 
 scripts/
   mock-llm.mjs                 开发用 mock 接口（无需 API key）
-  smoke-test.sh                端到端冒烟测试
+  smoke-test.sh                端到端冒烟测试（26 项）
+  check-expression.ts          采样分布回归（防止退化成常数）
 
 src/
-  index.ts                     CLI 对话循环
+  session.ts                   ★ 会话层：CLI 与网页共用，避免两份实现漂移
+  index.ts                     CLI 入口
+  server.ts                    网页版入口（HTTP + SSE，零依赖）
   prompt.ts                    prompt 组装
   llm.ts                       OpenAI 兼容客户端
   state.ts                     精力曲线
   affect.ts                    情绪 / 关系 / 退缩 / 主动性
+  expression.ts                ★ 表达层模糊控制（每轮概率采样）
   memory.ts                    记忆存储、检索、去重、遗忘
   extract.ts                   记忆写回管线
   persona-gen.ts               L2 人格生成器
   new-persona.ts               生成人格的 CLI
+  rng.ts                       可复现随机
   types.ts                     共享类型
   paths.ts                     路径
 ```
@@ -120,7 +152,7 @@ src/
 |---|---|---|---|
 | 人格 | 她是谁（**分数**，不是标签） | 几乎不变 | ✅ |
 | 状态 | 精力、情绪、亲密度、退缩 | 快速变化 | ✅ |
-| 表达 | 每次生成时如何说话 | 每轮决定 | ✅ |
+| 表达 | 每轮**概率采样**出倾向 | 每轮决定 | ✅ |
 | 守卫 | 一致性检查 | 生成后校验 | ❌ 未实现 |
 
 核心公式：**反应 = f(人格分数, 当前情境, 当前状态)**
@@ -134,6 +166,7 @@ src/
 5. **她会受伤、会退缩。** 用户冷淡时，她的主动会后退，而不是无条件等待。
 6. **精力用行为体现，不用语言声称。** 不说"我困了"，而是回得短、回得慢。
 7. **情绪相对她自己的基线判断**，不用绝对阈值 —— 否则基线偏低的人永远显示"情绪差"。
+8. **表达是概率，不是规则。** 规则产生 0% 或 100%，而**常数就是 AI 味本身**。频率由代码每轮采样，不靠模型自己维持基准率。
 
 ### 记忆的三条规则
 
@@ -157,7 +190,9 @@ src/
 - [x] 退缩机制与主动性（三次没回就不再主动）
 - [x] **记忆层**：抽取、检索、去重、冲突检测、遗忘、持久化
 - [x] **L2 人格生成器**（16 型 × 分档随机 → 行为化描述）
-- [x] CLI 对话链路 + 端到端冒烟测试（16 项全通过）
+- [x] **表达层模糊控制**：概率采样 + 情境调节 + 防连珠炮
+- [x] **网页界面**（HTTP + SSE，零依赖，手机可用）
+- [x] CLI 对话链路 + 端到端冒烟测试（26 项全通过）
 - [ ] 守卫层（一致性检查）
 - [ ] L2 生成器接入大五问卷（目前是纯随机）
 - [ ] 社交浏览（见 `docs/feature-social-browsing.md`）
@@ -170,6 +205,8 @@ src/
 - **没有向量检索** —— 用字符二元组 + 时间衰减 + 重要性加权。事实多了以后需要升级
 - **守卫层未实现** —— 没有"她今天不像她"的检测
 - **情绪只有效价，没有唤醒度**
+- **网页版没有鉴权** —— 绑定 `0.0.0.0` 时同网络任何人都能打开；要在不可信网络用，需要 SSH 转发
+- **单会话** —— 网页版同时只服务一个对话流，多标签页会共享同一份状态
 
 ---
 

@@ -139,7 +139,39 @@ else
 fi
 
 echo
-echo "── 9. 类型安全 ──"
+echo "── 9. 网页版（HTTP + SSE） ──"
+WEB_PORT=8799
+LLM_BASE_URL=http://127.0.0.1:8899/v1 LLM_API_KEY=test LLM_MODEL=mock \
+  PYGMALION_PORT=$WEB_PORT PYGMALION_DELAY=0 \
+  node --experimental-strip-types src/server.ts > /tmp/pygmalion-smoke-web.log 2>&1 &
+WEB_PID=$!
+sleep 2
+
+CODE="$(curl -s -o /tmp/pygmalion-smoke-page.html -w '%{http_code}' "http://127.0.0.1:$WEB_PORT/")"
+check "GET / 返回 200" "$CODE" "200"
+grep -q "virgo" /tmp/pygmalion-smoke-page.html && ok "页面渲染正常" || bad "页面内容异常"
+
+curl -sN "http://127.0.0.1:$WEB_PORT/api/stream" > /tmp/pygmalion-smoke-sse.txt 2>/dev/null &
+sleep 1
+
+CODE="$(curl -s -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:$WEB_PORT/api/send" \
+  -H 'Content-Type: application/json' -d '{"text":"我在做一个陪伴型机器人"}')"
+check "POST /api/send 立即返回 202" "$CODE" "202"
+
+CODE="$(curl -s -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:$WEB_PORT/api/send" \
+  -H 'Content-Type: application/json' -d '{"text":""}')"
+check "空消息被拒绝" "$CODE" "400"
+
+sleep 4
+grep -q "event: ready" /tmp/pygmalion-smoke-sse.txt && ok "SSE 推送 ready" || bad "SSE 没有 ready"
+grep -q "event: message" /tmp/pygmalion-smoke-sse.txt && ok "SSE 推送 message" || bad "SSE 没有 message"
+grep -q "event: memory" /tmp/pygmalion-smoke-sse.txt && ok "SSE 推送 memory（抽取后补推）" || bad "SSE 没有 memory"
+
+kill $WEB_PID 2>/dev/null
+wait $WEB_PID 2>/dev/null
+
+echo
+echo "── 10. 类型安全 ──"
 if pnpm typecheck > /dev/null 2>&1; then ok "tsc 无错误"; else bad "tsc 报错"; fi
 
 echo

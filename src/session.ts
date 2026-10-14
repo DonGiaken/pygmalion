@@ -1,0 +1,402 @@
+/**
+ * 会话层：把"她"完整封装起来。
+ *
+ * CLI（src/index.ts）和网页（src/server.ts）都用这个，
+ * 避免两份逻辑各自漂移。
+ *
+ * 这里集中了：
+ *   - 人格 / 记忆 / 情绪状态的加载与保存
+ *   - 每轮的表达采样与 prompt 组装
+ *   - 记忆抽取的后台调度
+ *   - 主动搭话的判断
+ */
+
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+
+import {
+  applyAgentTurn,
+  applyDecay,
+  applyIgnoredOutreach,
+  applyMoodDelta,
+  applyUserTurn,
+  loadAffect,
+  saveAffect,
+  shouldReachOut,
+} from "./affect.ts";
+import { Extractor, generateSelfNarrative } from "./extract.ts";
+import {
+  describeTurn,
+  looksLikeQuestion,
+  sampleTurnExpression,
+} from "./expression.ts";
+import { chat, type ChatMessage, type LlmConfig } from "./llm.ts";
+import { MemoryStore } from "./memory.ts";
+import { personaMemoryDir } from "./paths.ts";
+import {
+  buildSystemPrompt,
+  loadExpressionBaseline,
+  loadPersona,
+  type LoadedPersona,
+} from "./prompt.ts";
+import { rngFromEnv } from "./rng.ts";
+import { describeEnergy, energyAt } from "./state.ts";
+import type { Affect } from "./types.ts";
+
+/** 启动时回灌多少轮历史对话 */
+const HISTORY_REPLAY = 12;
+
+/** 每多少轮用户发言重算一次她的自我描述（网页版不会"退出"，所以不能只靠 shutdown） */
+const NARRATIVE_EVERY_TURNS = 10;
+
+/**
+ * 把模型输出切成多条消息。
+ * 见 prompts/expression.md —— 每条消息占一行。
+ */
+export function splitMessages(raw: string): string[] {
+  return raw
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0)
+    .map((line) => line.replace(/^[-*•]\s+/, ""))
+    .filter((line) => line.length > 0);
+}
+
+/** 她"看到消息、想一下"的时间。精力越低越慢。 */
+export function thinkDelayMs(energy: number): number {
+  return 400 + (1 - energy) * 2600;
+}
+
+/** 两条消息之间的间隔，约等于打字时间 */
+export function interMessageDelayMs(text: string): number {
+  return 350 + text.length * 45;
+}
+
+export interface SessionState {
+  personaId: string;
+  typeLabel: string;
+  chronotype: string;
+  model: string;
+  energy: number;
+  energyText: string;
+  mood: number;
+  moodBaseline: number;
+  intimacy: number;
+  withdrawal: number;
+  factCount: number;
+  archived: number;
+}
+
+export class Session {
+  personaId: string;
+  persona: LoadedPersona;
+  baseline: string;
+  memory: MemoryStore;
+  affect: Affect;
+  llm: LlmConfig;
+  memoryDir: string;
+  archived: number;
+
+  private extractor: Extractor;
+  private rng: () => number;
+  /** 送给模型的对话上下文（内存态，与 memory.history 分开） */
+  private messages: ChatMessage[];
+  private pendingExtraction: Promise<void> | null = null;
+  private proactiveSent = false;
+  private userEngaged = false;
+  private userTurns = 0;
+  private busy = false;
+
+  constructor(personaId: string, llm: LlmConfig) {
+    this.personaId = personaId;
+    this.llm = llm;
+    this.persona = loadPersona(personaId);
+    this.baseline = loadExpressionBaseline();
+
+    this.memoryDir = personaMemoryDir(personaId);
+    mkdirSync(this.memoryDir, { recursive: true });
+
+    this.memory = new MemoryStore(this.memoryDir);
+    this.memory.load();
+
+    const now = new Date();
+    this.affect = applyDecay(
+      loadAffect(
+        join(this.memoryDir, "affect.json"),
+        this.persona.config.moodBaseline ?? 0.1,
+      ),
+      now,
+    );
+    this.archived = this.memory.applyForgetting(now);
+
+    this.extractor = new Extractor(llm);
+    this.rng = rngFromEnv();
+    this.messages = this.memory.recentTurns(HISTORY_REPLAY).map((turn) => ({
+      role: turn.role === "user" ? ("user" as const) : ("assistant" as const),
+      content: turn.content,
+    }));
+  }
+
+  // ------------------------------------------------------------ 查询
+
+  energyNow(): number {
+    const config = this.persona.config;
+    return energyAt(new Date(), config.chronotype, config.chronotypeDrift);
+  }
+
+  get isBusy(): boolean {
+    return this.busy;
+  }
+
+  stateSummary(): SessionState {
+    const config = this.persona.config;
+    const energy = this.energyNow();
+    return {
+      personaId: this.personaId,
+      typeLabel: config.typeLabel ?? "?",
+      chronotype: config.chronotype === "night" ? "夜型" : "晨型",
+      model: this.llm.model,
+      energy,
+      energyText: describeEnergy(energy).split("\n")[0] ?? "",
+      mood: this.affect.mood,
+      moodBaseline: this.affect.moodBaseline,
+      intimacy: this.affect.intimacy,
+      withdrawal: this.affect.withdrawal,
+      factCount: this.memory.factCount,
+      archived: this.archived,
+    };
+  }
+
+  memorySummary(): Array<{ text: string; confidence: number; importance: number }> {
+    return this.memory.topByImportance(50).map((fact) => ({
+      text: fact.text,
+      confidence: fact.confidence,
+      importance: fact.importance,
+    }));
+  }
+
+  /** 她最近连续问了几轮 —— 防止连珠炮（见 src/expression.ts） */
+  private countConsecutiveQuestions(): number {
+    let count = 0;
+    for (let i = this.messages.length - 1; i >= 0; i--) {
+      const turn = this.messages[i];
+      if (!turn || turn.role !== "assistant") break;
+      if (looksLikeQuestion(turn.content)) count++;
+      else break;
+    }
+    return count;
+  }
+
+  // ------------------------------------------------------------ 抽取
+
+  private scheduleExtraction(userText: string, agentText: string): void {
+    this.pendingExtraction = (async () => {
+      const result = await this.extractor.extract(userText, agentText);
+      if (result.facts.length > 0) this.memory.addFacts(result.facts);
+      if (result.moodDelta !== 0) {
+        this.affect = applyMoodDelta(this.affect, result.moodDelta);
+        this.save();
+      }
+    })().catch(() => {
+      /* 抽取失败不该打断聊天 */
+    });
+  }
+
+  async flush(): Promise<void> {
+    if (this.pendingExtraction) {
+      await this.pendingExtraction;
+      this.pendingExtraction = null;
+    }
+  }
+
+  private save(): void {
+    saveAffect(join(this.memoryDir, "affect.json"), this.affect);
+  }
+
+  // ------------------------------------------------------------ 主动搭话
+
+  shouldReachOut(): { should: boolean; reason: string } {
+    return shouldReachOut(this.affect, new Date(), {
+      energy: this.energyNow(),
+      extraversion: this.persona.config.traits.extraversion,
+    });
+  }
+
+  /**
+   * 她主动开口。返回她说的话（空数组表示没说）。
+   */
+  async reachOut(): Promise<string[]> {
+    if (this.busy) return [];
+    this.busy = true;
+    try {
+      const systemPrompt = buildSystemPrompt({
+        persona: this.persona,
+        personaId: this.personaId,
+        baseline: this.baseline,
+        memory: this.memory,
+        affect: this.affect,
+        query: "",
+        now: new Date(),
+        proactive: true,
+      });
+
+      const reply = await chat(this.llm, [
+        { role: "system", content: systemPrompt },
+        {
+          role: "user",
+          content: "（现在由你先开口。按上面的要求，发一条消息。）",
+        },
+      ]);
+
+      const messages = splitMessages(reply);
+      if (messages.length === 0) return [];
+
+      this.proactiveSent = true;
+      const agentText = messages.join("\n");
+      this.memory.appendTurn({
+        role: "agent",
+        content: agentText,
+        at: new Date().toISOString(),
+      });
+      this.memory.saveHistory();
+      this.affect = applyAgentTurn(this.affect, new Date());
+      this.save();
+
+      return messages;
+    } finally {
+      this.busy = false;
+    }
+  }
+
+  /** 她主动搭话了，但用户始终没接 —— 记为"被无视" */
+  markIgnoredOutreach(): boolean {
+    if (!this.proactiveSent || this.userEngaged) return false;
+    this.affect = applyIgnoredOutreach(this.affect, new Date());
+    this.save();
+    return true;
+  }
+
+  // ------------------------------------------------------------ 对话
+
+  /**
+   * 回应用户。返回她要说的话（可能多条）。
+   */
+  async respond(userText: string): Promise<string[]> {
+    await this.flush();
+
+    const now = new Date();
+    // 时间流逝造成的回落，每轮都算一次
+    this.affect = applyDecay(this.affect, now);
+
+    const config = this.persona.config;
+    const energy = energyAt(now, config.chronotype, config.chronotypeDrift);
+
+    const expression = sampleTurnExpression({
+      persona: config,
+      affect: this.affect,
+      energy,
+      userText,
+      consecutiveQuestions: this.countConsecutiveQuestions(),
+      rng: this.rng,
+    });
+
+    const systemPrompt = buildSystemPrompt({
+      persona: this.persona,
+      personaId: this.personaId,
+      baseline: this.baseline,
+      memory: this.memory,
+      affect: this.affect,
+      query: userText,
+      now,
+      turnDirective: describeTurn(expression),
+    });
+
+    this.messages.push({ role: "user", content: userText });
+    this.memory.appendTurn({ role: "user", content: userText, at: now.toISOString() });
+
+    // 结构性状态立即生效（不依赖抽取结果）
+    this.affect = applyUserTurn(this.affect, 0, now);
+    this.save();
+
+    this.userEngaged = true;
+    this.userTurns++;
+
+    let reply: string;
+    try {
+      reply = await chat(this.llm, [
+        { role: "system", content: systemPrompt },
+        ...this.messages,
+      ]);
+    } catch (error) {
+      this.messages.pop();
+      throw error;
+    }
+
+    this.messages.push({ role: "assistant", content: reply });
+
+    const result = splitMessages(reply);
+    if (result.length === 0) return [];
+
+    const agentText = result.join("\n");
+    this.memory.appendTurn({
+      role: "agent",
+      content: agentText,
+      at: new Date().toISOString(),
+    });
+    this.memory.saveHistory();
+    this.affect = applyAgentTurn(this.affect, new Date());
+    this.save();
+
+    // 抽取放到后台，与用户打字的时间重叠
+    this.scheduleExtraction(userText, agentText);
+
+    // 网页版不会"退出"结束会话，所以定期重算自我描述
+    if (this.userTurns % NARRATIVE_EVERY_TURNS === 0) {
+      void this.refreshNarrative().catch(() => {});
+    }
+
+    return result;
+  }
+
+  /** 清空对话上下文（**不清记忆**） */
+  resetContext(): void {
+    this.messages.length = 0;
+  }
+
+  // ------------------------------------------------------------ 收尾
+
+  /** 重算她的自我描述（由记忆涌现） */
+  async refreshNarrative(): Promise<string | null> {
+    const narrative = await generateSelfNarrative(this.llm, {
+      personaText: this.persona.personaText,
+      facts: this.memory.topByImportance(10).map((f) => f.text),
+      affectText: [
+        `情绪 ${this.affect.mood.toFixed(2)}（基线 ${this.affect.moodBaseline.toFixed(2)}）`,
+        `亲密度 ${this.affect.intimacy.toFixed(2)}`,
+        `退缩 ${this.affect.withdrawal.toFixed(2)}`,
+      ].join("，"),
+    });
+
+    if (narrative) {
+      writeFileSync(
+        join(this.memoryDir, "self_narrative.md"),
+        narrative + "\n",
+        "utf8",
+      );
+    }
+    return narrative;
+  }
+
+  async shutdown(): Promise<void> {
+    this.markIgnoredOutreach();
+    await this.flush();
+    try {
+      await this.refreshNarrative();
+    } catch {
+      /* 失败不阻塞退出 */
+    }
+    this.save();
+    this.memory.saveHistory();
+    this.memory.saveFacts();
+  }
+}

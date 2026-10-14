@@ -1,0 +1,269 @@
+/**
+ * 本地网页界面。
+ *
+ * 用法：
+ *   pnpm web        # 默认 http://127.0.0.1:8787
+ *
+ * 设计要点：
+ *   - 零依赖：只用 node:http，没有构建步骤
+ *   - 服务端推送用 SSE（浏览器原生支持，不需要 WebSocket 库）
+ *   - 只监听 127.0.0.1 —— 数据本地，不对外暴露
+ *   - 她的多条消息按真人节奏逐条推送（复用 src/session.ts 的延迟函数）
+ */
+
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { networkInterfaces } from "node:os";
+
+import { readLlmConfig } from "./llm.ts";
+import { PROJECT_ROOT } from "./paths.ts";
+import {
+  Session,
+  interMessageDelayMs,
+  thinkDelayMs,
+} from "./session.ts";
+
+const PERSONA_ID = process.env["PYGMALION_PERSONA"] ?? "virgo";
+const PORT = Number(process.env["PYGMALION_PORT"] ?? 8787);
+const HOST = process.env["PYGMALION_HOST"] ?? "127.0.0.1";
+const SIMULATE_DELAY = (process.env["PYGMALION_DELAY"] ?? "1") !== "0";
+
+const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+// ---------------------------------------------------------------- SSE
+
+type SseClient = { id: number; res: ServerResponse };
+
+const clients = new Set<SseClient>();
+let nextClientId = 1;
+
+function push(event: string, data: unknown): void {
+  const payload = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+  for (const client of clients) {
+    client.res.write(payload);
+  }
+}
+
+// ---------------------------------------------------------------- 服务
+
+const llm = readLlmConfig();
+const session = new Session(PERSONA_ID, llm);
+
+const INDEX_HTML = readFileSync(
+  join(PROJECT_ROOT, "public", "index.html"),
+  "utf8",
+);
+
+function json(res: ServerResponse, status: number, body: unknown): void {
+  const text = JSON.stringify(body);
+  res.writeHead(status, {
+    "Content-Type": "application/json; charset=utf-8",
+    "Content-Length": Buffer.byteLength(text),
+  });
+  res.end(text);
+}
+
+async function readBody(req: IncomingMessage): Promise<string> {
+  const chunks: Buffer[] = [];
+  for await (const chunk of req) chunks.push(chunk as Buffer);
+  return Buffer.concat(chunks).toString("utf8");
+}
+
+/** 她主动开口（只在第一个客户端连上时检查一次） */
+let proactiveChecked = false;
+
+async function maybeReachOut(): Promise<void> {
+  if (proactiveChecked) return;
+  proactiveChecked = true;
+
+  const decision = session.shouldReachOut();
+  if (!decision.should) {
+    console.log(`[pygmalion] 不主动找用户：${decision.reason}`);
+    return;
+  }
+
+  try {
+    const messages = await session.reachOut();
+    if (messages.length === 0) return;
+    console.log(`[pygmalion] 她先开口了（${decision.reason}）`);
+    await pushMessages(messages, true);
+  } catch (error) {
+    console.error(`[pygmalion] 主动搭话失败：${(error as Error).message}`);
+  }
+}
+
+/** 按真人节奏逐条推送 */
+async function pushMessages(messages: string[], proactive = false): Promise<void> {
+  const energy = session.energyNow();
+
+  push("typing", { on: true });
+  if (SIMULATE_DELAY) await sleep(thinkDelayMs(energy));
+
+  for (const [index, message] of messages.entries()) {
+    if (index > 0 && SIMULATE_DELAY) {
+      await sleep(interMessageDelayMs(message));
+    }
+    push("message", { text: message, proactive, first: index === 0 });
+  }
+
+  push("typing", { on: false });
+  push("state", session.stateSummary());
+
+  // ★ 记忆抽取是在后台跑的，上面的 state 快照可能还没包含刚落盘的事实。
+  //   等它结束再补推一次，否则界面上"她记得的事"要刷新页面才更新。
+  void session
+    .flush()
+    .then(() => {
+      push("state", session.stateSummary());
+      push("memory", session.memorySummary());
+    })
+    .catch(() => {});
+}
+
+async function handleSend(req: IncomingMessage, res: ServerResponse): Promise<void> {
+  const raw = await readBody(req);
+  let text = "";
+  try {
+    text = String((JSON.parse(raw) as { text?: unknown }).text ?? "").trim();
+  } catch {
+    json(res, 400, { error: "请求体不是合法 JSON" });
+    return;
+  }
+
+  if (!text) {
+    json(res, 400, { error: "空消息" });
+    return;
+  }
+  if (session.isBusy) {
+    json(res, 409, { error: "她还在说上一条" });
+    return;
+  }
+
+  // 立刻返回，内容通过 SSE 推送 —— 手机端不用干等 HTTP 响应
+  json(res, 202, { ok: true });
+
+  try {
+    const messages = await session.respond(text);
+    if (messages.length === 0) {
+      push("typing", { on: false });
+      push("problem", { message: "她这次没有输出" });
+      return;
+    }
+    await pushMessages(messages);
+  } catch (error) {
+    push("typing", { on: false });
+    push("problem", { message: (error as Error).message });
+  }
+}
+
+const server = createServer((req, res) => {
+  const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
+
+  if (req.method === "GET" && (url.pathname === "/" || url.pathname === "/index.html")) {
+    res.writeHead(200, {
+      "Content-Type": "text/html; charset=utf-8",
+      "Cache-Control": "no-store",
+    });
+    res.end(INDEX_HTML);
+    return;
+  }
+
+  if (req.method === "GET" && url.pathname === "/api/stream") {
+    res.writeHead(200, {
+      "Content-Type": "text/event-stream; charset=utf-8",
+      "Cache-Control": "no-store",
+      Connection: "keep-alive",
+      "X-Accel-Buffering": "no",
+    });
+
+    const client: SseClient = { id: nextClientId++, res };
+    clients.add(client);
+
+    // 连上先给一份当前状态
+    res.write(`event: ready\ndata: ${JSON.stringify(session.stateSummary())}\n\n`);
+    res.write(
+      `event: memory\ndata: ${JSON.stringify(session.memorySummary())}\n\n`,
+    );
+
+    const keepAlive = setInterval(() => res.write(": ping\n\n"), 25_000);
+
+    req.on("close", () => {
+      clearInterval(keepAlive);
+      clients.delete(client);
+    });
+
+    void maybeReachOut();
+    return;
+  }
+
+  if (req.method === "GET" && url.pathname === "/api/state") {
+    json(res, 200, {
+      state: session.stateSummary(),
+      memory: session.memorySummary(),
+    });
+    return;
+  }
+
+  if (req.method === "POST" && url.pathname === "/api/send") {
+    void handleSend(req, res);
+    return;
+  }
+
+  if (req.method === "POST" && url.pathname === "/api/reset") {
+    session.resetContext();
+    json(res, 200, { ok: true });
+    return;
+  }
+
+  res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
+  res.end("404");
+});
+
+server.on("error", (error: NodeJS.ErrnoException) => {
+  if (error.code === "EADDRINUSE") {
+    console.error(
+      `\n[pygmalion] 端口 ${PORT} 已被占用。\n` +
+        `  可能是上一次的服务没退干净，或者你在跑第二个实例。\n` +
+        `  换端口：PYGMALION_PORT=8788 pnpm web\n` +
+        `  查占用：lsof -nP -iTCP:${PORT} -sTCP:LISTEN\n`,
+    );
+  } else {
+    console.error(`\n[pygmalion] 启动失败：${error.message}\n`);
+  }
+  process.exit(1);
+});
+
+server.listen(PORT, HOST, () => {
+  const state = session.stateSummary();
+  console.log(
+    `\n[pygmalion] ${state.personaId} · ${state.typeLabel} · ${state.chronotype} · ${state.model}`,
+  );
+  console.log(`[pygmalion] 记得 ${state.factCount} 件事`);
+  console.log(`[pygmalion] http://${HOST}:${PORT}`);
+
+  // 手机访问时 127.0.0.1 是手机自己，给出局域网地址
+  if (HOST === "0.0.0.0") {
+    for (const list of Object.values(networkInterfaces())) {
+      for (const net of list ?? []) {
+        if (net.family === "IPv4" && !net.internal) {
+          console.log(`[pygmalion] 手机可访问：http://${net.address}:${PORT}`);
+        }
+      }
+    }
+  }
+  console.log("");
+});
+
+let shuttingDown = false;
+for (const signal of ["SIGINT", "SIGTERM"] as const) {
+  process.on(signal, () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log("\n[pygmalion] 保存中…");
+    void session.shutdown().finally(() => {
+      console.log(`[pygmalion] 已保存。她记得 ${session.memory.factCount} 件事。`);
+      process.exit(0);
+    });
+  });
+}
