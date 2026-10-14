@@ -107,6 +107,11 @@ export class Session {
   private userEngaged = false;
   private userTurns = 0;
   private busy = false;
+  /**
+   * 话量潜变量（0–1），会话级、会漂移。
+   * 见 src/expression.ts 的 driftVerbosity —— 这是"聊开了话变多"的实现。
+   */
+  private verbosity = Number(process.env["PYGMALION_VERBOSITY"] ?? 0.3);
 
   constructor(personaId: string, llm: LlmConfig) {
     this.personaId = personaId;
@@ -186,6 +191,17 @@ export class Session {
   /** 纠正她记错的东西 */
   forget(id: string): boolean {
     return this.memory.forget(id);
+  }
+
+  /**
+   * 最近几轮她自己消息的平均字数，用于"热络度"。
+   * 让长度有惯性的另一半：聊开了会连着长。
+   */
+  private recentAvgChars(): number {
+    const recent = this.messages.filter((m) => m.role === "assistant").slice(-4);
+    if (recent.length === 0) return 20;
+    const total = recent.reduce((sum, m) => sum + m.content.length, 0);
+    return total / recent.length;
   }
 
   /** 她最近连续问了几轮 —— 防止连珠炮（见 src/expression.ts） */
@@ -312,8 +328,12 @@ export class Session {
       energy,
       userText,
       consecutiveQuestions: this.countConsecutiveQuestions(),
+      verbosity: this.verbosity,
+      recentAvgChars: this.recentAvgChars(),
       rng: this.rng,
     });
+    // 漂移后的值存回会话 —— 长度才有惯性
+    this.verbosity = expression.verbosity;
 
     const systemPrompt = buildSystemPrompt({
       persona: this.persona,
