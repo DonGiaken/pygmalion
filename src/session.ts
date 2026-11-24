@@ -78,13 +78,36 @@ const NARRATIVE_EVERY_TURNS = 10;
  *   - 条数超了：多余的行并进最后一条
  *   - 条数不够：按句末标点切开，均匀分配到目标条数
  */
+
+/**
+ * 把几句合并成一条消息。
+ *
+ * ★ 不能直接用换行拼：换行会被算进长度，而且真人发的长消息是
+ *   "第一句。第二句。" 这样连着的，不是三行。
+ *   只在两个西文词相邻时才补空格。
+ */
+function joinSentences(lines: readonly string[]): string {
+  let out = "";
+  for (const line of lines) {
+    if (out.length === 0) {
+      out = line;
+      continue;
+    }
+    const prev = out[out.length - 1] ?? "";
+    const next = line[0] ?? "";
+    const bothLatin = /[A-Za-z0-9]/.test(prev) && /[A-Za-z0-9]/.test(next);
+    out += (bothLatin ? " " : "") + line;
+  }
+  return out;
+}
+
 export function enforceMessageCount(lines: string[], target: number): string[] {
   if (lines.length === 0) return lines;
-  if (target <= 1) return [lines.join("\n")];
+  if (target <= 1) return [joinSentences(lines)];
   if (lines.length >= target) {
     if (lines.length === target) return lines;
     const head = lines.slice(0, target - 1);
-    return [...head, lines.slice(target - 1).join("\n")];
+    return [...head, joinSentences(lines.slice(target - 1))];
   }
 
   // 条数不够：按句子切开重新分组
@@ -549,8 +572,11 @@ export class Session {
       result = result
         .map((m) =>
           m
-            .replace(/[，、；：]/g, " ")
-            .replace(/[。！？!?.,]+$/g, "")
+            // ★ 必须去掉**所有**标点，不只是句尾。
+            //   只去句尾的话，句中残留的「。」仍会被算成"有标点"（实测 0%）。
+            //   真人不用标点时是用空格断句的。
+            .replace(/[。，、；：！？!?,;:.]/g, " ")
+            .replace(/[""'']/g, "")
             .replace(/\s+/g, " ")
             .trim(),
         )

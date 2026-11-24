@@ -266,6 +266,30 @@ function pct(p: number): string {
 }
 
 /**
+ * 长度指令。
+ *
+ * ★ 关键修正：以前写「单句长度：目标 67 字」，模型会试图说一个 67 字的长句 ——
+ *   中文里没人这么说话，所以它干脆压回十几字。
+ *   真人写 60 字是"三个短句放在同一条里"，不是"一个 60 字的句子"。
+ *   所以这里要同时给出**总长度**和**句子数**。
+ */
+function sentenceGuide(chars: number, lo: number, hi: number, messageCount: number): string {
+  const multi = messageCount > 1;
+  const suffix = multi
+    ? `（${messageCount} 条里至少有一条是这个长度，其余可以短）`
+    : "（写在同一条里，不要拆成多条发）";
+
+  if (chars <= 20) {
+    return `最长那条约 ${chars} 字（${lo}–${hi} 字），一两句话${suffix}。`;
+  }
+  const sentences = Math.max(2, Math.round(chars / 20));
+  return (
+    `最长那条约 ${chars} 字（${lo}–${hi} 字），` +
+    `由 ${sentences} 句左右的短句组成${suffix}。`
+  );
+}
+
+/**
  * 把采样结果渲染成给模型的指令。
  *
  * ★ 两件事分开：
@@ -281,7 +305,7 @@ export function renderDirective(sample: TurnSample): string {
     "## 这一轮",
     "",
     `条数：${sample.messageCount} 条`,
-    `单句长度：目标 ${chars} 字（可接受 ${lo}–${hi} 字）`,
+    sentenceGuide(chars, lo, hi, sample.messageCount),
   ];
 
   const on: string[] = [];

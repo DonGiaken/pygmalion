@@ -51,6 +51,7 @@ async function main(): Promise<void> {
 
   const session = new Session("_vtest", readLlmConfig());
   const collected: string[] = [];
+  const adherence: Array<{ target: number; actual: number }> = [];
 
   for (const prompt of PROMPTS.slice(0, n)) {
     const out = await session.respond(prompt);
@@ -58,10 +59,12 @@ async function main(): Promise<void> {
       collected.push("");  // 沉默也算一条（长度为 0），后面过滤
       continue;
     }
-    for (const m of out) {
-      collected.push(m);
-      console.log(`  目标 ${String(session.lastTurnTargetChars).padStart(3)} 字 → 实际 ${String(m.length).padStart(3)} 字`);
-    }
+    for (const m of out) collected.push(m);
+    const longest = Math.max(0, ...out.map((m) => m.length));
+    adherence.push({ target: session.lastTurnTargetChars, actual: longest });
+    console.log(
+      `  目标 ${String(session.lastTurnTargetChars).padStart(3)} 字 → 最长一条 ${String(longest).padStart(3)} 字（共 ${out.length} 条）`,
+    );
   }
 
   const nonEmpty = collected.filter((c) => c.trim().length > 0);
@@ -118,6 +121,26 @@ async function main(): Promise<void> {
   for (const [a, b, c, d] of rows) {
     console.log(`  ${a.padEnd(16)} ${b.padStart(7)}  ${c.padStart(7)}   ${d}`);
   }
+
+  // ★ 达标率：比"动态范围"稳得多的指标。
+  //   动态范围在 16 轮下会在 1.6~3.3 之间跳，因为它是极值比；
+  //   达标率是逐轮二元的平均，方差小一个量级。
+  const longTurns = adherence.filter((a) => a.target >= 40);
+  const hit = longTurns.filter((a) => a.actual >= a.target * 0.6);
+  if (longTurns.length > 0) {
+    console.log(
+      `\n长目标达标率：${hit.length}/${longTurns.length} = ${((hit.length / longTurns.length) * 100).toFixed(0)}%` +
+        `（目标 ≥40 字时，实际有没有到 60%）`,
+    );
+  } else {
+    console.log("\n本次没有出现 ≥40 字的长目标，达标率无法统计（需要更多轮次）");
+  }
+  const meanErr =
+    adherence.length === 0
+      ? 0
+      : adherence.reduce((s, a) => s + Math.abs(a.actual - a.target) / Math.max(1, a.target), 0) /
+        adherence.length;
+  console.log(`平均相对误差 ${(meanErr * 100).toFixed(0)}%（|实际−目标| / 目标）`);
 
   const vr = range(v.chars.p50, v.chars.p90);
   const hr = range(human.chars.p50, human.chars.p90);
