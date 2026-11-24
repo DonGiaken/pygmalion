@@ -1,0 +1,112 @@
+/**
+ * Mira 保真度打分（分布级）。
+ *
+ * 为什么不用单条判别：
+ *   实测 L2 裁判的自洽率只有 50%（正反各判一次，8/16 次结论相反）。
+ *   单条粒度上信号太弱，测不出差别。
+ *
+ * 改用分布比较：生成一批消息，和真实消息比 L3 特征的偏移。
+ *   确定、可复现、不受裁判情绪影响。
+ *
+ * 用法：
+ *   node --env-file=.env --experimental-strip-types scripts/mira-score.ts <sessions.jsonl> [--n=20]
+ */
+
+import { readFileSync } from "node:fs";
+
+import { readLlmConfig } from "../src/llm.ts";
+import { buildMiraProfile, generateAsMira } from "../src/mira.ts";
+import { extractStyle, type StyledMessage } from "../src/style.ts";
+
+type Json = Record<string, unknown>;
+
+function loadUser(path: string): string[] {
+  const user: string[] = [];
+  for (const line of readFileSync(path, "utf8").split("\n")) {
+    if (!line.trim()) continue;
+    let obj: Json;
+    try { obj = JSON.parse(line) as Json; } catch { continue; }
+    if (obj["type"] !== "user/message") continue;
+    const c = (obj["data"] as Json | undefined)?.["content"];
+    const t = Array.isArray(c) ? c.map((p) => String((p as Json)["text"] ?? "")).join("").trim() : "";
+    if (t && !t.startsWith("Current runtime context")) user.push(t);
+  }
+  return user;
+}
+
+interface Offset {
+  name: string;
+  real: number;
+  gen: number;
+  delta: number;      // 归一化偏移
+}
+
+async function main(): Promise<void> {
+  const args = process.argv.slice(2);
+  const path = args.find((a) => !a.startsWith("--"));
+  const nArg = args.find((a) => a.startsWith("--n="));
+  const N = nArg ? Number(nArg.split("=")[1]) : 20;
+  if (!path) { console.error("用法: mira-score.ts <sessions.jsonl> [--n=20]"); process.exitCode = 1; return; }
+
+  const user = loadUser(path);
+  if (user.length < 40) { console.error(`样本不足：${user.length}`); process.exitCode = 1; return; }
+
+  const mid = Math.floor(user.length / 2);
+  const early = user.slice(0, mid);
+  const late = user.slice(mid);
+
+  const styled: StyledMessage[] = early.map((content) => ({ role: "user" as const, content }));
+  const profile = buildMiraProfile(styled, "technical", 10);
+  const llm = readLlmConfig();
+
+  // 生成 N 条
+  const topics = early.slice(0, N);
+  const generated: string[] = [];
+  for (const topic of topics) {
+    const out = await generateAsMira(llm, profile, topic, { temperature: 1.0 });
+    if (out[0]) generated.push(out[0]);
+  }
+  if (generated.length < 5) { console.error("生成样本不足"); process.exitCode = 1; return; }
+
+  const genFeatures = extractStyle(
+    generated.map((content) => ({ role: "user" as const, content })),
+    "user",
+  );
+  const realFeatures = extractStyle(
+    late.map((content) => ({ role: "user" as const, content })),
+    "user",
+  );
+
+  const rel = (a: number, b: number) => (b === 0 ? (a === 0 ? 0 : 1) : (a - b) / b);
+  const rows: Offset[] = [
+    { name: "单条字数(中位)", real: realFeatures.chars.p50, gen: genFeatures.chars.p50 },
+    { name: "单条字数(均值)", real: realFeatures.chars.mean, gen: genFeatures.chars.mean },
+    { name: "单条字数(p90)", real: realFeatures.chars.p90, gen: genFeatures.chars.p90 },
+    { name: "句号率", real: realFeatures.punctuation.period, gen: genFeatures.punctuation.period },
+    { name: "逗号率", real: realFeatures.punctuation.comma, gen: genFeatures.punctuation.comma },
+    { name: "无标点率", real: realFeatures.punctuation.none, gen: genFeatures.punctuation.none },
+    { name: "问号率", real: realFeatures.punctuation.question, gen: genFeatures.punctuation.question },
+    { name: "以问号结尾", real: realFeatures.endQuestion, gen: genFeatures.endQuestion },
+    { name: "以语气词结尾", real: realFeatures.endParticle, gen: genFeatures.endParticle },
+    { name: "含英文", real: realFeatures.latin, gen: genFeatures.latin },
+    { name: "含emoji", real: realFeatures.emoji, gen: genFeatures.emoji },
+    { name: "词汇离散度", real: realFeatures.lexicalDiversity, gen: genFeatures.lexicalDiversity },
+  ].map((r) => ({ ...r, delta: rel(r.gen, r.real) }));
+
+  console.log(`真实 ${late.length} 条  ·  生成 ${generated.length} 条\n`);
+  console.log("特征                 真实      生成      偏移");
+  for (const r of rows) {
+    const flag = Math.abs(r.delta) > 0.5 ? "  ⚠" : Math.abs(r.delta) > 0.25 ? "  ·" : "";
+    console.log(
+      `  ${r.name.padEnd(16)} ${r.real.toFixed(2).padStart(8)}  ${r.gen.toFixed(2).padStart(8)}  ` +
+        `${(r.delta >= 0 ? "+" : "") + (r.delta * 100).toFixed(0)}%${flag}`,
+    );
+  }
+
+  const meanAbs = rows.reduce((s, r) => s + Math.min(2, Math.abs(r.delta)), 0) / rows.length;
+  console.log(`\n**平均绝对偏移 ${(meanAbs * 100).toFixed(0)}%**（越低越像；<25% 算像，<10% 算难分）`);
+  const worst = [...rows].sort((a, b) => Math.abs(b.delta) - Math.abs(a.delta)).slice(0, 3);
+  console.log("最大偏差：" + worst.map((w) => `${w.name} ${(w.delta * 100).toFixed(0)}%`).join("，"));
+}
+
+main().catch((e) => { console.error(`[错误] ${(e as Error).message}`); process.exitCode = 1; });
