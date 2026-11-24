@@ -1,0 +1,265 @@
+{
+  "schema": 1,
+  "id": "virgo",
+  "_note": "所有 p ∈ [0,1]，是**频率**不是规则。运行时每轮真实采样；modifiers 是可解释的乘性系数。",
+  "turn": {
+    "_note": "每轮结构：发几条、单句多长",
+    "messageCount": {
+      "_model": "powerlaw_cutoff",
+      "_note": "P(k) ∝ k^-alpha · exp(-k/cutoff)，k=1..max，数值归一化。alpha 越小尾巴越重；cutoff 控制收敛速度。",
+      "alpha": 1.8,
+      "cutoff": 12,
+      "max": 30
+    },
+    "sentenceChars": {
+      "_note": "对数正态：median 是几何中位数，sigma 控制离散度，tailP 是长尾触发概率",
+      "median": 15,
+      "sigma": 0.45,
+      "min": 3,
+      "max": 120,
+      "tailP": 0.06,
+      "tailScale": 2.4
+    },
+    "messageCountBySignal": {
+      "_note": "命中第一个信号就用这组参数",
+      "userInputLong": {
+        "alpha": 1.4,
+        "cutoff": 18,
+        "max": 30
+      },
+      "energyLt30": {
+        "alpha": 2.8,
+        "cutoff": 3,
+        "max": 8
+      },
+      "withdrawalGt60": {
+        "alpha": 3.2,
+        "cutoff": 2,
+        "max": 5
+      }
+    }
+  },
+  "acts": {
+    "_note": "每个行为的基准频率 p。采样值 < p 则本轮触发。",
+    "askQuestion": 0.18,
+    "giveAdvice": 0.06,
+    "summarizeUser": 0.02,
+    "comfort": 0.55,
+    "disagree": 0.18,
+    "expressOwnFeeling": 0.32,
+    "useEmoji": 0.05,
+    "initiateTopic": 0.2,
+    "silence": 0.1,
+    "bringOwnThing": 0.22
+  },
+  "modifiers": {
+    "_note": "p' = clamp(p × Π(multiplier), bounds[act])；只作用于满足 when 的轮次",
+    "askQuestion": [
+      {
+        "when": "userNegative",
+        "x": 1.6
+      },
+      {
+        "when": "userAsked",
+        "x": 2.0
+      },
+      {
+        "when": "userInputLong",
+        "x": 1.3
+      },
+      {
+        "when": "intimacyGt50",
+        "x": 1.2
+      },
+      {
+        "when": "energyLt30",
+        "x": 0.3
+      },
+      {
+        "when": "withdrawalGt60",
+        "x": 0.1
+      },
+      {
+        "when": "consecutiveQGe2",
+        "x": 0.08
+      }
+    ],
+    "giveAdvice": [
+      {
+        "when": "userExplicitAsk",
+        "x": 8.0
+      },
+      {
+        "when": "userNegative",
+        "x": 0.4
+      },
+      {
+        "when": "withdrawalGt60",
+        "x": 0.2
+      }
+    ],
+    "summarizeUser": [
+      {
+        "when": "userInputLong",
+        "x": 0.5
+      }
+    ],
+    "comfort": [
+      {
+        "when": "userNegative",
+        "x": 2.2
+      },
+      {
+        "when": "userSad",
+        "x": 1.8
+      },
+      {
+        "when": "energyLt30",
+        "x": 0.6
+      },
+      {
+        "when": "withdrawalGt60",
+        "x": 0.4
+      }
+    ],
+    "disagree": [
+      {
+        "when": "userAsksValidation",
+        "x": 1.5
+      },
+      {
+        "when": "withdrawalGt60",
+        "x": 0.3
+      }
+    ],
+    "expressOwnFeeling": [
+      {
+        "when": "intimacyGt50",
+        "x": 1.6
+      },
+      {
+        "when": "energyLt30",
+        "x": 0.6
+      }
+    ],
+    "useEmoji": [
+      {
+        "when": "userNegative",
+        "x": 0.4
+      },
+      {
+        "when": "intimacyGt50",
+        "x": 1.4
+      }
+    ],
+    "initiateTopic": [
+      {
+        "when": "intimacyGt50",
+        "x": 1.8
+      },
+      {
+        "when": "userNegative",
+        "x": 0.2
+      },
+      {
+        "when": "userAsked",
+        "x": 0.2
+      },
+      {
+        "when": "withdrawalGt60",
+        "x": 0.1
+      }
+    ],
+    "silence": [
+      {
+        "when": "userAsked",
+        "x": 0.0
+      },
+      {
+        "when": "userExplicitAsk",
+        "x": 0.0
+      },
+      {
+        "when": "userNegative",
+        "x": 0.0
+      },
+      {
+        "when": "userSad",
+        "x": 0.0
+      },
+      {
+        "when": "withdrawalGt60",
+        "x": 3.5
+      },
+      {
+        "when": "energyLt30",
+        "x": 1.4
+      }
+    ],
+    "bringOwnThing": [
+      {
+        "when": "userNegative",
+        "x": 0.3
+      },
+      {
+        "when": "userInputLong",
+        "x": 1.3
+      },
+      {
+        "when": "withdrawalGt60",
+        "x": 0.2
+      }
+    ]
+  },
+  "bounds": {
+    "_note": "[min, max] 采样前的硬夹紧，防止调节后失真",
+    "askQuestion": [
+      0.0,
+      0.6
+    ],
+    "giveAdvice": [
+      0.0,
+      0.8
+    ],
+    "summarizeUser": [
+      0.0,
+      0.3
+    ],
+    "comfort": [
+      0.0,
+      0.95
+    ],
+    "disagree": [
+      0.0,
+      0.8
+    ],
+    "expressOwnFeeling": [
+      0.0,
+      0.8
+    ],
+    "useEmoji": [
+      0.0,
+      0.4
+    ],
+    "initiateTopic": [
+      0.0,
+      0.5
+    ],
+    "silence": [
+      0.0,
+      0.6
+    ],
+    "bringOwnThing": [
+      0.0,
+      0.65
+    ]
+  },
+  "lengthModifiers": {
+    "_note": "作用在 sentenceChars.median 上的倍数",
+    "energyLt20": 0.55,
+    "energyLt45": 0.8,
+    "userInputLong": 1.25,
+    "userAsked": 1.15,
+    "withdrawalGt60": 0.5
+  }
+}

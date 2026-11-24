@@ -1,0 +1,316 @@
+/**
+ * 参数化的行为模型。
+ *
+ * ★ 设计原则（用户要求）：
+ *   "所有法条都是概率" —— 行为写成 0–1 的频率，不是禁令。
+ *   每个行为有基准 p，情境用乘性系数调节，代码每轮真实采样。
+ *
+ * 与 src/expression.ts 的关系：
+ *   expression.ts 是写死在代码里的调参；这里是**数据驱动**的同一套机制，
+ *   每人一份 behavior.json。采样器复用 expression.ts 的启发式与 verbosity 漂移。
+ */
+
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+
+import { driftVerbosity, looksLikeQuestion, looksNegative } from "./expression.ts";
+import type { Affect, PersonaConfig } from "./types.ts";
+
+// ---------------------------------------------------------------- 类型
+
+export type ActName =
+  | "silence"
+  | "askQuestion"
+  | "giveAdvice"
+  | "summarizeUser"
+  | "comfort"
+  | "disagree"
+  | "expressOwnFeeling"
+  | "useEmoji"
+  | "initiateTopic"
+  | "bringOwnThing";
+
+/** 条数的分布参数：幂律 × 指数截断，无硬上限（max 只是数值安全边界） */
+export interface CountModel {
+  _model?: string;
+  alpha: number;
+  cutoff: number;
+  max: number;
+}
+
+export interface LengthSpec {
+  median: number;
+  sigma: number;
+  min: number;
+  max: number;
+  tailP: number;
+  tailScale: number;
+}
+
+export interface BehaviorSpec {
+  schema: number;
+  id: string;
+  turn: {
+    messageCount: CountModel;
+    messageCountBySignal?: Record<string, CountModel | string>;
+    sentenceChars: LengthSpec;
+  };
+  acts: Record<string, number>;
+  modifiers: Record<string, Array<{ when: string; x: number }>>;
+  bounds: Record<string, [number, number]>;
+  lengthModifiers: Record<string, number>;
+}
+
+export interface BehaviorContext {
+  userText: string;
+  energy: number;
+  affect: Affect;
+  consecutiveQuestions: number;
+  verbosity: number;
+}
+
+export interface TurnSample {
+  /** 本轮触发的行为 */
+  acts: Record<ActName, boolean>;
+  /** 采样时实际使用的概率（已应用 modifiers 与 bounds），便于调试与验证 */
+  probabilities: Record<ActName, number>;
+  messageCount: number;
+  sentenceChars: number;
+  /** 更新后的 verbosity，调用方存回 */
+  verbosity: number;
+  /** 本轮命中的情境标签，便于排查 */
+  signals: string[];
+}
+
+// ---------------------------------------------------------------- 加载
+
+export function loadBehavior(personaDir: string): BehaviorSpec {
+  const path = join(personaDir, "behavior.json");
+  return JSON.parse(readFileSync(path, "utf8")) as BehaviorSpec;
+}
+
+// ---------------------------------------------------------------- 情境判定
+
+/** 把当前情境算成一组布尔标签，供 modifiers 的 when 引用 */
+export function computeSignals(ctx: BehaviorContext): Set<string> {
+  const { userText, energy, affect } = ctx;
+  const text = userText;
+
+  const signals = new Set<string>();
+
+  if (looksNegative(text)) signals.add("userNegative");
+  if (/难过|想哭|崩溃|撑不住|难受|委屈|孤独|没意思/.test(text)) signals.add("userSad");
+  if (looksLikeQuestion(text)) signals.add("userAsked");
+  if (text.length > 40) signals.add("userInputLong");
+  if (/你说呢|我是不是|我该不该|你觉得我|我这样对吗|是不是我/.test(text)) {
+    signals.add("userAsksValidation");
+  }
+  if (/怎么办|该怎么|给点建议|你说我要|帮我想/.test(text)) {
+    signals.add("userExplicitAsk");
+  }
+  if (energy < 0.2) signals.add("energyLt20");
+  if (energy < 0.3) signals.add("energyLt30");
+  if (energy < 0.45) signals.add("energyLt45");
+  if (affect.withdrawal > 0.6) signals.add("withdrawalGt60");
+  if (affect.intimacy > 0.5) signals.add("intimacyGt50");
+  if (ctx.consecutiveQuestions >= 2) signals.add("consecutiveQGe2");
+
+  return signals;
+}
+
+// ---------------------------------------------------------------- 采样
+
+function applyModifiers(
+  base: number,
+  rules: ReadonlyArray<{ when: string; x: number }> | undefined,
+  signals: ReadonlySet<string>,
+  bounds: [number, number] | undefined,
+): number {
+  let p = base;
+  for (const rule of rules ?? []) {
+    if (signals.has(rule.when)) p *= rule.x;
+  }
+  const [lo, hi] = bounds ?? [0, 1];
+  return Math.min(hi, Math.max(lo, p));
+}
+
+/**
+ * 从幂律 + 指数截断分布采样条数。
+ *
+ * P(k) ∝ k^-alpha · exp(-k/cutoff)，k ∈ [1, max]
+ * 归一化后累积成 CDF，二分查找。
+ */
+export function sampleCount(model: CountModel, rng: () => number): number {
+  const { alpha, cutoff, max } = model;
+  const weights: number[] = [];
+  let total = 0;
+  for (let k = 1; k <= max; k++) {
+    const w = Math.pow(k, -alpha) * Math.exp(-k / cutoff);
+    weights.push(w);
+    total += w;
+  }
+  let roll = rng() * total;
+  for (let i = 0; i < weights.length; i++) {
+    roll -= weights[i] ?? 0;
+    if (roll <= 0) return i + 1;
+  }
+  return max;
+}
+
+/** 标准正态（Box–Muller） */
+function gaussian(rng: () => number): number {
+  let u = 0;
+  let v = 0;
+  while (u === 0) u = rng();
+  while (v === 0) v = rng();
+  return Math.sqrt(-2 * Math.log(u)) * Math.cos(2 * Math.PI * v);
+}
+
+export function sampleTurn(
+  spec: BehaviorSpec,
+  ctx: BehaviorContext,
+  rng: () => number,
+): TurnSample {
+  const signals = computeSignals(ctx);
+
+  // --- 每个 act 独立采样 ---
+  const acts = {} as Record<ActName, boolean>;
+  const probabilities = {} as Record<ActName, number>;
+  for (const [name, base] of Object.entries(spec.acts)) {
+    if (name.startsWith("_")) continue;
+    const act = name as ActName;
+    const p = applyModifiers(
+      base,
+      spec.modifiers[name],
+      signals,
+      spec.bounds[name],
+    );
+    probabilities[act] = p;
+    acts[act] = rng() < p;
+  }
+
+  // --- 沉默：一旦命中，本轮不发任何消息 ---
+  if (acts.silence) {
+    return {
+      acts,
+      probabilities,
+      messageCount: 0,
+      sentenceChars: 0,
+      verbosity: ctx.verbosity,
+      signals: [...signals],
+    };
+  }
+
+  // --- 条数：情境覆盖优先，幂律分布 ---
+  let countModel = spec.turn.messageCount;
+  for (const [signal, model] of Object.entries(
+    spec.turn.messageCountBySignal ?? {},
+  )) {
+    if (signal.startsWith("_")) continue;
+    if (signals.has(signal) && typeof model === "object") {
+      countModel = model;
+      break;
+    }
+  }
+  let messageCount = sampleCount(countModel, rng);
+
+  // --- 单句字数：对数正态 ---
+  const len = spec.turn.sentenceChars;
+  let median = len.median;
+  for (const [when, factor] of Object.entries(spec.lengthModifiers)) {
+    if (when.startsWith("_")) continue;
+    if (signals.has(when)) median *= factor;
+  }
+  let chars = Math.round(median * Math.exp(len.sigma * gaussian(rng)));
+  if (rng() < len.tailP) chars = Math.round(chars * len.tailScale);
+  chars = Math.min(len.max, Math.max(len.min, chars));
+
+  // 单句很长时，一条说完更自然
+  if (chars >= 55) messageCount = 1;
+
+  // --- verbosity 漂移（复用已有实现，让长度成簇） ---
+  const verbosity = driftVerbosity(
+    ctx.verbosity,
+    {
+      userTextLength: ctx.userText.length,
+      recentAvgChars: chars,
+      energy: ctx.energy,
+      moodDelta: ctx.affect.mood - ctx.affect.moodBaseline,
+      withdrawal: ctx.affect.withdrawal,
+    },
+    rng,
+  );
+
+  return {
+    acts,
+    probabilities,
+    messageCount,
+    sentenceChars: chars,
+    verbosity,
+    signals: [...signals],
+  };
+}
+
+// ---------------------------------------------------------------- 渲染
+
+function pct(p: number): string {
+  return `${(p * 100).toFixed(0)}%`;
+}
+
+/**
+ * 把采样结果渲染成给模型的指令。
+ *
+ * ★ 两件事分开：
+ *   - "是什么样的人" → persona.md（散文）
+ *   - "这一轮怎么做" → 这里（数字算出来的）
+ */
+export function renderDirective(sample: TurnSample): string {
+  const chars = sample.sentenceChars;
+  const lo = Math.max(3, Math.round(chars * 0.6));
+  const hi = Math.round(chars * 1.3);
+
+  const lines = [
+    "## 这一轮",
+    "",
+    `条数：${sample.messageCount} 条`,
+    `单句长度：约 ${lo}–${hi} 字（目标 ${chars} 字）`,
+  ];
+
+  const on: string[] = [];
+  const off: string[] = [];
+
+  const label: Record<ActName, string> = {
+    silence: "不回复",
+    askQuestion: "问一个具体的问题",
+    giveAdvice: "给建议",
+    summarizeUser: "总结他说的话",
+    comfort: "安慰他 / 说这件事很难",
+    disagree: "表明你不同意",
+    expressOwnFeeling: "说一点你自己的感受",
+    useEmoji: "可以带个表情",
+    initiateTopic: "起一个新话头",
+    bringOwnThing: "把你自己的某件事带进对话（不是在回应他）",
+  };
+
+  for (const [name, value] of Object.entries(sample.acts)) {
+    (value ? on : off).push(label[name as ActName]);
+  }
+
+  if (on.length > 0) lines.push(`本轮倾向：${on.join("；")}`);
+  if (off.length > 0) lines.push(`本轮不必：${off.join("；")}`);
+
+  lines.push(
+    "",
+    "（这些是从她的行为参数里采样出来的倾向，不是命令。）",
+    "（如果当场感觉不对，按你自己的判断来。）",
+  );
+
+  return lines.join("\n");
+}
+
+/** 调试用：把概率表压成一行 */
+export function summarizeProbabilities(sample: TurnSample): string {
+  return Object.entries(sample.probabilities)
+    .map(([k, v]) => `${k}=${pct(v)}`)
+    .join(" ");
+}

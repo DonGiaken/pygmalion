@@ -395,6 +395,16 @@
       addBubble(d.text, "agent", !!d.proactive);
     });
 
+    es.addEventListener("silent", () => {
+      const el = document.createElement("div");
+      el.className = "sys";
+      el.style.opacity = "0.55";
+      el.textContent = "已读";
+      log.appendChild(el);
+      scroll();
+      setBusy(false);
+    });
+
     es.addEventListener("problem", (e) => {
       addSys(JSON.parse(e.data).message, true);
       typing.classList.remove("on");

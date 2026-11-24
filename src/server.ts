@@ -147,6 +147,12 @@ async function handleSend(req: IncomingMessage, res: ServerResponse): Promise<vo
     const messages = await session.respond(text);
     if (messages.length === 0) {
       push("typing", { on: false });
+      // 她选择不回复，不是出错
+      if (session.lastTurnSilent) {
+        push("state", session.stateSummary());
+        push("silent", {});
+        return;
+      }
       push("problem", { message: "她这次没有输出" });
       return;
     }

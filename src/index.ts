@@ -152,7 +152,7 @@ async function main(): Promise<void> {
       }
 
       if (messages.length === 0) {
-        stdout.write("\n[她没有任何输出]\n");
+        stdout.write(session.lastTurnSilent ? "\n[她没回]\n" : "\n[她没有任何输出]\n");
         prompt();
         continue;
       }

@@ -26,13 +26,15 @@ import {
 } from "./affect.ts";
 import { Extractor, generateSelfNarrative } from "./extract.ts";
 import {
-  describeTurn,
-  looksLikeQuestion,
-  sampleTurnExpression,
-} from "./expression.ts";
+  loadBehavior,
+  renderDirective,
+  sampleTurn,
+  type BehaviorSpec,
+} from "./behavior.ts";
+import { looksLikeQuestion } from "./expression.ts";
 import { chat, type ChatMessage, type LlmConfig } from "./llm.ts";
 import { MemoryStore } from "./memory.ts";
-import { personaMemoryDir } from "./paths.ts";
+import { personaDir, personaMemoryDir } from "./paths.ts";
 import {
   buildSystemPrompt,
   loadExpressionBaseline,
@@ -53,6 +55,45 @@ const NARRATIVE_EVERY_TURNS = 10;
  * 把模型输出切成多条消息。
  * 见 prompts/expression.md —— 每条消息占一行。
  */
+/**
+ * 把模型输出调整成**采样出来的条数**。
+ *
+ * ★ 为什么需要这一步：
+ *   messageCount 是有概率分布的（1/2/3），但模型经常只写一行，
+ *   于是"条数"永远等于 1 —— 概率算了，从没兑现。
+ *   这里做的是把采样结果落实到发送层：不是改她的意图，是让条数真的发生。
+ *
+ * 规则：
+ *   - 条数够了：原样
+ *   - 条数超了：多余的行并进最后一条
+ *   - 条数不够：按句末标点切开，均匀分配到目标条数
+ */
+export function enforceMessageCount(lines: string[], target: number): string[] {
+  if (lines.length === 0) return lines;
+  if (target <= 1) return [lines.join("\n")];
+  if (lines.length >= target) {
+    if (lines.length === target) return lines;
+    const head = lines.slice(0, target - 1);
+    return [...head, lines.slice(target - 1).join("\n")];
+  }
+
+  // 条数不够：按句子切开重新分组
+  const sentences = lines
+    .join("\n")
+    .split(/(?<=[。！？!?…~～])/u)
+    .map((part) => part.trim())
+    .filter(Boolean);
+
+  if (sentences.length <= lines.length) return lines; // 切不动就保持原样
+
+  const groups: string[] = [];
+  const per = Math.ceil(sentences.length / target);
+  for (let i = 0; i < sentences.length; i += per) {
+    groups.push(sentences.slice(i, i + per).join(""));
+  }
+  return groups.slice(0, target);
+}
+
 export function splitMessages(raw: string): string[] {
   return raw
     .split("\n")
@@ -112,6 +153,10 @@ export class Session {
    * 见 src/expression.ts 的 driftVerbosity —— 这是"聊开了话变多"的实现。
    */
   private verbosity = Number(process.env["PYGMALION_VERBOSITY"] ?? 0.3);
+  /** 参数化行为模型（virgo/behavior.json） */
+  private behavior: BehaviorSpec;
+  /** 上一轮她是否选择了不回复（采样结果，不是出错） */
+  lastTurnSilent = false;
 
   constructor(personaId: string, llm: LlmConfig) {
     this.personaId = personaId;
@@ -135,6 +180,7 @@ export class Session {
     );
     this.archived = this.memory.applyForgetting(now);
 
+    this.behavior = loadBehavior(personaDir(personaId));
     this.extractor = new Extractor(llm);
     this.rng = rngFromEnv();
     this.messages = this.memory.recentTurns(HISTORY_REPLAY).map((turn) => ({
@@ -313,6 +359,7 @@ export class Session {
    * 回应用户。返回她要说的话（可能多条）。
    */
   async respond(userText: string): Promise<string[]> {
+    this.lastTurnSilent = false;
     await this.flush();
 
     const now = new Date();
@@ -322,18 +369,19 @@ export class Session {
     const config = this.persona.config;
     const energy = energyAt(now, config.chronotype, config.chronotypeDrift);
 
-    const expression = sampleTurnExpression({
-      persona: config,
-      affect: this.affect,
-      energy,
-      userText,
-      consecutiveQuestions: this.countConsecutiveQuestions(),
-      verbosity: this.verbosity,
-      recentAvgChars: this.recentAvgChars(),
-      rng: this.rng,
-    });
+    const sample = sampleTurn(
+      this.behavior,
+      {
+        userText,
+        energy,
+        affect: this.affect,
+        consecutiveQuestions: this.countConsecutiveQuestions(),
+        verbosity: this.verbosity,
+      },
+      this.rng,
+    );
     // 漂移后的值存回会话 —— 长度才有惯性
-    this.verbosity = expression.verbosity;
+    this.verbosity = sample.verbosity;
 
     const systemPrompt = buildSystemPrompt({
       persona: this.persona,
@@ -343,11 +391,20 @@ export class Session {
       affect: this.affect,
       query: userText,
       now,
-      turnDirective: describeTurn(expression),
+      turnDirective: renderDirective(sample),
     });
 
     this.messages.push({ role: "user", content: userText });
     this.memory.appendTurn({ role: "user", content: userText, at: now.toISOString() });
+
+    // ★ 采样结果是她这轮选择不回复：不调用模型，但消息已读、状态照常更新
+    if (sample.messageCount === 0) {
+      this.lastTurnSilent = true;
+      this.affect = applyUserTurn(this.affect, 0, now);
+      this.save();
+      this.memory.saveHistory();
+      return [];
+    }
 
     // 结构性状态立即生效（不依赖抽取结果）
     this.affect = applyUserTurn(this.affect, 0, now);
@@ -369,8 +426,10 @@ export class Session {
 
     this.messages.push({ role: "assistant", content: reply });
 
-    const result = splitMessages(reply);
-    if (result.length === 0) return [];
+    const raw = splitMessages(reply);
+    if (raw.length === 0) return [];
+    // ★ 兑现采样出的条数：模型只写一行时按句子切开
+    const result = enforceMessageCount(raw, sample.messageCount);
 
     const agentText = result.join("\n");
     this.memory.appendTurn({
