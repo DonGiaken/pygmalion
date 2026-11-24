@@ -38,7 +38,8 @@ export function describeFeatures(f: StyleFeatures): string {
 
   lines.push(
     `单条消息长度：中位数 ${f.chars.p50} 字，多数落在 ${f.chars.p25}–${f.chars.p75} 字之间，` +
-      `偶尔会到 ${f.chars.p90} 字。**不要写得比这更长。**`,
+      `偶尔会到 ${f.chars.p90} 字，甚至更长 —— 大约每十条里有一条是长消息，` +
+      `其余都很短。长短混着来才是他的节奏。`,
   );
 
   const punct: string[] = [];
@@ -90,6 +91,18 @@ export function sampleTargetChars(
     return lengths[Math.floor(rng() * lengths.length)] ?? f.chars.p50;
   }
   return f.chars.p50;
+}
+
+/**
+ * 采样"这条要不要完全不使用标点"。
+ *
+ * ★ 为什么逐条决定而不是写进提示词：
+ *   和长度一样，"25% 的消息不打标点"这种概率描述对模型没有约束力，
+ *   实测生成里无标点率只有 10%（真人 25%）。
+ *   改成逐条掷一枚硬币，命中就明确要求"这条不要用任何标点"。
+ */
+export function sampleNoPunct(f: StyleFeatures, rng: () => number = Math.random): boolean {
+  return rng() < f.punctuation.none;
 }
 
 /** 从真实消息构建残像档案 */
@@ -148,7 +161,7 @@ export async function generateAsMira(
   llm: LlmConfig,
   profile: MiraProfile,
   prompt: string,
-  options: { temperature?: number; targetChars?: number } = {},
+  options: { temperature?: number; targetChars?: number; noPunct?: boolean } = {},
 ): Promise<string[]> {
   const targetChars = options.targetChars;
   const system = [
@@ -162,6 +175,9 @@ export async function generateAsMira(
     targetChars !== undefined
       ? `★ 这一条的长度要接近 ${targetChars} 字（他这条就该这么长）。`
       : "",
+    options.noPunct
+      ? "★ 这一条完全不用标点符号。不打句号、逗号、问号，就像随手打几个字发出去。"
+      : "",
     `根据这些，用**他的方式**说下面这句话的回应。只输出他会发出的内容，不要解释。`,
   ].join("\n");
 
@@ -174,8 +190,14 @@ export async function generateAsMira(
     { temperature: options.temperature ?? 1.0 },
   );
 
-  return reply
+  const lines = reply
     .split("\n")
     .map((l) => l.replace(/^\s*\d+[.、)]\s*/, "").trim())
     .filter((l) => l.length > 0);
+
+  // ★ 提示词管不住标点，就在代码里执行。
+  //   实测要求"不要用标点"后仍有 13% 落空（真人 25%），模型还是会补上句号。
+  return options.noPunct
+    ? lines.map((l) => l.replace(/[。，、；：！？,;:!?]/g, "").trim()).filter(Boolean)
+    : lines;
 }

@@ -12,13 +12,13 @@
       "max": 30
     },
     "sentenceChars": {
-      "_note": "对数正态：median 是几何中位数，sigma 控制离散度，tailP 是长尾触发概率",
-      "median": 15,
-      "sigma": 0.45,
+      "_note": "中位仍短，但每四条里有一条明显更长（p90 目标 ~55 字）",
+      "median": 14,
+      "sigma": 0.55,
       "min": 3,
-      "max": 120,
-      "tailP": 0.06,
-      "tailScale": 2.4
+      "max": 300,
+      "tailP": 0.25,
+      "tailScale": 3.2
     },
     "messageCountBySignal": {
       "_note": "命中第一个信号就用这组参数",
@@ -37,7 +37,9 @@
         "cutoff": 2,
         "max": 5
       }
-    }
+    },
+    "barePunctuationRate": 0.22,
+    "_bareNote": "这一比例的消息完全不打标点（真人 24%）；模型不会自觉不打，必须代码执行"
   },
   "acts": {
     "_note": "每个行为的基准频率 p。采样值 < p 则本轮触发。",

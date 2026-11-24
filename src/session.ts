@@ -167,6 +167,8 @@ export class Session {
   private behavior: BehaviorSpec;
   /** 上一轮她是否选择了不回复（采样结果，不是出错） */
   lastTurnSilent = false;
+  /** 上一轮采样出的目标字数（调试用） */
+  lastTurnTargetChars = 0;
   /** 余念：没当场说出来的后续想法 */
   private mind: Mind;
 
@@ -418,7 +420,10 @@ export class Session {
     this.lastTurnSilent = false;
     await this.flush();
 
-    const now = new Date();
+    // 允许测试锚定时间，否则同样的配置在白天和半夜测出来的长度差一倍
+  const now = process.env["PYGMALION_NOW"]
+    ? new Date(process.env["PYGMALION_NOW"] as string)
+    : new Date();
     // 时间流逝造成的回落，每轮都算一次
     this.affect = applyDecay(this.affect, now);
 
@@ -438,6 +443,7 @@ export class Session {
     );
     // 漂移后的值存回会话 —— 长度才有惯性
     this.verbosity = sample.verbosity;
+    this.lastTurnTargetChars = sample.sentenceChars;
 
     // ★ 余念：到点且掷中，就让她说自己的事，不必回应这句
     this.mind = tickMind(this.mind, now);
@@ -509,12 +515,47 @@ export class Session {
       throw error;
     }
 
+    // ★ 长度欠交时重试一次。
+    //   实测：目标是 67 字时会写成 8 字，模型把"话少"的设定当成硬约束。
+    //   提示词里写长度没用，必须在生成后检查并补救。只重试一次，避免拖长延迟。
+    if (!spill && sample.sentenceChars >= 40 && reply.trim().length < sample.sentenceChars * 0.6) {
+      try {
+        reply = await chat(this.llm, [
+          {
+            role: "system",
+            content:
+              systemPrompt +
+              `\n\n★ 你刚才那条只有 ${reply.trim().length} 字，太短了。` +
+              `这一条请说到 ${sample.sentenceChars} 字左右，把话说透 —— 不是变啰嗦，是这次她真的有话要说。`,
+          },
+          ...this.messages,
+        ]);
+      } catch {
+        /* 重试失败就用原来的 */
+      }
+    }
+
     this.messages.push({ role: "assistant", content: reply });
 
     const raw = splitMessages(reply);
     if (raw.length === 0) return [];
     // ★ 兑现采样出的条数：模型只写一行时按句子切开
     let result = enforceMessageCount(raw, sample.messageCount);
+
+    // ★ 有些消息本来就不该带标点。
+    //   真人 24% 的消息完全不打标点，而模型几乎总会补上句号（实测 100% 带句号），
+    //   这一条读起来非常"机器"。概率采样 + 代码执行。
+    if (sample.barePunctuation) {
+      result = result
+        .map((m) =>
+          m
+            .replace(/[，、；：]/g, " ")
+            .replace(/[。！？!?.,]+$/g, "")
+            .replace(/\s+/g, " ")
+            .trim(),
+        )
+        .filter(Boolean);
+    }
     // 溢出但没独占整轮：把那件事加在最前面，再接她的回应
     if (spill) result = [spill.text, ...result];
 

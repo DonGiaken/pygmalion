@@ -53,6 +53,8 @@ export interface BehaviorSpec {
   turn: {
     messageCount: CountModel;
     messageCountBySignal?: Record<string, CountModel | string>;
+    /** 完全不打标点的消息比例 */
+    barePunctuationRate?: number;
     sentenceChars: LengthSpec;
   };
   acts: Record<string, number>;
@@ -80,6 +82,8 @@ export interface TurnSample {
   verbosity: number;
   /** 本轮命中的情境标签，便于排查 */
   signals: string[];
+  /** 这一轮要不要完全不打标点 */
+  barePunctuation: boolean;
 }
 
 // ---------------------------------------------------------------- 加载
@@ -198,6 +202,7 @@ export function sampleTurn(
       sentenceChars: 0,
       verbosity: ctx.verbosity,
       signals: [...signals],
+      barePunctuation: false,
     };
   }
 
@@ -248,6 +253,9 @@ export function sampleTurn(
     sentenceChars: chars,
     verbosity,
     signals: [...signals],
+    barePunctuation:
+      ctx.userText.trim().length > 0 &&
+      rng() < (spec.turn.barePunctuationRate ?? 0),
   };
 }
 
@@ -273,7 +281,7 @@ export function renderDirective(sample: TurnSample): string {
     "## 这一轮",
     "",
     `条数：${sample.messageCount} 条`,
-    `单句长度：约 ${lo}–${hi} 字（目标 ${chars} 字）`,
+    `单句长度：目标 ${chars} 字（可接受 ${lo}–${hi} 字）`,
   ];
 
   const on: string[] = [];
@@ -301,8 +309,8 @@ export function renderDirective(sample: TurnSample): string {
 
   lines.push(
     "",
-    "（这些是从她的行为参数里采样出来的倾向，不是命令。）",
-    "（如果当场感觉不对，按你自己的判断来。）",
+    "（按这个来。除非当场明显不合适，否则不要偏离。）",
+    "（长度是硬指标：明显短于目标会显得敷衍。）",
   );
 
   return lines.join("\n");

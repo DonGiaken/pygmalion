@@ -15,7 +15,7 @@
 import { readFileSync } from "node:fs";
 
 import { readLlmConfig } from "../src/llm.ts";
-import { buildMiraProfile, generateAsMira, sampleTargetChars } from "../src/mira.ts";
+import { buildMiraProfile, generateAsMira, sampleNoPunct, sampleTargetChars } from "../src/mira.ts";
 import { extractStyle, type StyledMessage } from "../src/style.ts";
 
 type Json = Record<string, unknown>;
@@ -66,6 +66,7 @@ async function main(): Promise<void> {
     const out = await generateAsMira(llm, profile, topic, {
       temperature: 1.0,
       targetChars: sampleTargetChars(profile.features, profile.lengths),
+      noPunct: sampleNoPunct(profile.features),
     });
     if (out[0]) generated.push(out[0]);
   }

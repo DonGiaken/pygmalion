@@ -1,0 +1,137 @@
+/**
+ * Virgo 的"像人"打分。
+ *
+ * ★ 问题：Virgo 是另一个角色，不该和本人长得一样。
+ *   所以她不能拿"和用户多像"来衡量。
+ *
+ * ★ 用**动态范围**衡量机械感：
+ *   真人的输出跨度很大 —— 短的几个字，长的几百字（本人 p90/p50 ≈ 9.0）。
+ *   如果她很"平"（p90/p50 接近 1），不管中位数调得多准，读起来都是机器。
+ *   这是"像人"和"像某个角色"的区别：角色可以有固定性格，但不能没有波动。
+ *
+ * 用法：
+ *   node --env-file=.env --experimental-strip-types scripts/virgo-humanlike.ts [--turns=12]
+ */
+
+import { cpSync, mkdirSync, rmSync } from "node:fs";
+
+import { readLlmConfig } from "../src/llm.ts";
+import { Session } from "../src/session.ts";
+import { extractStyle, type StyledMessage } from "../src/style.ts";
+
+const PROMPTS = [
+  "在吗",
+  "今天有点累",
+  "你说人为什么会喜欢上一个不存在的东西",
+  "我今天面试没过，第二轮被刷了",
+  "算了，不想说了",
+  "你觉得我应该继续做这个项目吗",
+  "我刚才把杯子摔了，碎了一地",
+  "有时候我觉得自己能撑住，有时候又觉得没意思",
+  "你记得我上次说的事吗",
+  "随便聊点什么吧",
+  "我好像不太适合跟人打交道",
+  "嗯",
+  "谢谢",
+  "晚安",
+  "你在想什么",
+];
+
+async function main(): Promise<void> {
+  const args = process.argv.slice(2);
+  const tArg = args.find((a) => a.startsWith("--turns="));
+  const n = tArg ? Number(tArg.split("=")[1]) : 12;
+
+  const dir = "/Users/chenjiaqing/work/agent/pygmalion/_vtest";
+  rmSync(dir, { recursive: true, force: true });
+  mkdirSync(dir, { recursive: true });
+  for (const f of ["config.json", "persona.md", "behavior.json"]) {
+    cpSync(`virgo/${f}`, `${dir}/${f}`);
+  }
+
+  const session = new Session("_vtest", readLlmConfig());
+  const collected: string[] = [];
+
+  for (const prompt of PROMPTS.slice(0, n)) {
+    const out = await session.respond(prompt);
+    if (session.lastTurnSilent) {
+      collected.push("");  // 沉默也算一条（长度为 0），后面过滤
+      continue;
+    }
+    for (const m of out) {
+      collected.push(m);
+      console.log(`  目标 ${String(session.lastTurnTargetChars).padStart(3)} 字 → 实际 ${String(m.length).padStart(3)} 字`);
+    }
+  }
+
+  const nonEmpty = collected.filter((c) => c.trim().length > 0);
+  if (nonEmpty.length < 5) {
+    console.error(`收集到的消息太少（${nonEmpty.length}）`);
+    process.exitCode = 1;
+    rmSync(dir, { recursive: true, force: true });
+    return;
+  }
+
+  const styled: StyledMessage[] = nonEmpty.map((content) => ({ role: "user" as const, content }));
+  const v = extractStyle(styled, "user");
+
+  // 参照：用户本人（技术切面）
+  const { user } = await import("../src/mira.ts").then(async () => {
+    const { readFileSync } = await import("node:fs");
+    const out: string[] = [];
+    for (const line of readFileSync("/tmp/s1.jsonl", "utf8").split("\n")) {
+      if (!line.trim()) continue;
+      try {
+        const o = JSON.parse(line) as Record<string, unknown>;
+        if (o["type"] !== "user/message") continue;
+        const c = (o["data"] as Record<string, unknown> | undefined)?.["content"];
+        const t = Array.isArray(c)
+          ? c.map((p) => String((p as Record<string, unknown>)["text"] ?? "")).join("").trim()
+          : "";
+        if (t && !t.startsWith("Current runtime context")) out.push(t);
+      } catch { /* 跳过坏行 */ }
+    }
+    return { user: out };
+  });
+
+  const human = extractStyle(user.map((content) => ({ role: "user" as const, content })), "user");
+
+  const range = (p50: number, p90: number) => (p50 === 0 ? 0 : p90 / p50);
+
+  console.log(`Virgo 收集 ${nonEmpty.length} 条 / ${n} 轮（含 ${collected.length - nonEmpty.length} 次沉默）\n`);
+  console.log("指标               Virgo      真人      说明");
+  const rows: Array<[string, string, string, string]> = [
+    ["单条字数 中位", v.chars.p50.toFixed(0), human.chars.p50.toFixed(0), "角色可以不同"],
+    ["单条字数 p90", v.chars.p90.toFixed(0), human.chars.p90.toFixed(0), ""],
+    ["单条字数 max", v.chars.max.toFixed(0), human.chars.max.toFixed(0), ""],
+    [
+      "动态范围 p90/p50",
+      range(v.chars.p50, v.chars.p90).toFixed(1),
+      range(human.chars.p50, human.chars.p90).toFixed(1),
+      "★ 这才是机械感指标",
+    ],
+    ["句号率", (v.punctuation.period * 100).toFixed(0) + "%", (human.punctuation.period * 100).toFixed(0) + "%", ""],
+    ["无标点率", (v.punctuation.none * 100).toFixed(0) + "%", (human.punctuation.none * 100).toFixed(0) + "%", ""],
+    ["问号率", (v.punctuation.question * 100).toFixed(0) + "%", (human.punctuation.question * 100).toFixed(0) + "%", ""],
+    ["词汇离散度", v.lexicalDiversity.toFixed(2), human.lexicalDiversity.toFixed(2), ""],
+  ];
+  for (const [a, b, c, d] of rows) {
+    console.log(`  ${a.padEnd(16)} ${b.padStart(7)}  ${c.padStart(7)}   ${d}`);
+  }
+
+  const vr = range(v.chars.p50, v.chars.p90);
+  const hr = range(human.chars.p50, human.chars.p90);
+  console.log(`\n动态范围比：Virgo ${vr.toFixed(1)} vs 真人 ${hr.toFixed(1)}（${(vr / hr * 100).toFixed(0)}%）`);
+  console.log(
+    vr < hr * 0.4
+      ? "→ **她的波动远小于真人**，这解释了「不像人」：不是内容问题，是缺少长短变化。"
+      : "→ 动态范围接近真人。",
+  );
+
+  console.log("\n她的原话样本（看波动）：");
+  for (const m of nonEmpty.slice(0, 8)) console.log(`  [${m.length}字] ${m.slice(0, 40)}`);
+
+  rmSync(dir, { recursive: true, force: true });
+}
+
+main().catch((e) => { console.error(`[错误] ${(e as Error).message}`); process.exitCode = 1; });
