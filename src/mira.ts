@@ -21,6 +21,8 @@ export interface MiraProfile {
   exemplars: string[];
   /** 从特征生成的可读约束 */
   constraints: string;
+  /** 真实的单条长度（用于 bootstrap 采样目标长度） */
+  lengths: number[];
 }
 
 const pct = (x: number) => `${Math.round(x * 100)}%`;
@@ -69,6 +71,27 @@ export function describeFeatures(f: StyleFeatures): string {
   return lines.join("\n");
 }
 
+/**
+ * 从真实长度分布里采样一个目标长度。
+ *
+ * ★ 为什么必须在生成前采样：
+ *   实测把分布写进提示词不管用 —— 模型默认写到约 60 字，而真人中位数是 31。
+ *   改成逐条给一个具体目标，才有约束力。
+ */
+export function sampleTargetChars(
+  f: StyleFeatures,
+  lengths: readonly number[] = [],
+  rng: () => number = Math.random,
+): number {
+  // ★ bootstrap：直接从真实长度里抽一个。
+  //   比拟合对数正态准得多 —— 真实分布是"多数很短 + 极少数极长"的混合，
+  //   用单一对数正态去拟合会把长尾压掉（实测 p90 差 64%）。
+  if (lengths.length > 0) {
+    return lengths[Math.floor(rng() * lengths.length)] ?? f.chars.p50;
+  }
+  return f.chars.p50;
+}
+
 /** 从真实消息构建残像档案 */
 export function buildMiraProfile(
   messages: readonly StyledMessage[],
@@ -78,15 +101,45 @@ export function buildMiraProfile(
   const features = extractStyle(messages, "user");
   const real = messages.filter((m) => m.role === "user").map((m) => m.content.trim()).filter(Boolean);
 
-  // 均匀取样，覆盖整段对话而不是只取开头
-  const step = Math.max(1, Math.floor(real.length / exemplarCount));
-  const exemplars = real.filter((_, i) => i % step === 0).slice(0, exemplarCount);
+  // ★ 分层取样：均匀抽样会漏掉两端的样本，
+  //   而"极短无标点"和"很长"恰恰是最好认的特征。
+  const buckets: Record<string, string[]> = {
+    tiny: [],   // < 15 字
+    short: [],  // 15–40
+    mid: [],    // 40–100
+    long: [],   // > 100
+    bare: [],   // 完全无标点
+  };
+  for (const t of real) {
+    const n = t.length;
+    if (n < 15) buckets["tiny"]?.push(t);
+    else if (n < 40) buckets["short"]?.push(t);
+    else if (n < 100) buckets["mid"]?.push(t);
+    else buckets["long"]?.push(t);
+    if (!/[。，,！!？?、；;：:]/.test(t) && n > 3) buckets["bare"]?.push(t);
+  }
+
+  const take = (arr: string[] | undefined, k: number): string[] => {
+    if (!arr || arr.length === 0) return [];
+    const step = Math.max(1, Math.floor(arr.length / k));
+    return arr.filter((_, i) => i % step === 0).slice(0, k);
+  };
+
+  const per = Math.max(1, Math.floor(exemplarCount / 5));
+  const exemplars = [
+    ...take(buckets["tiny"], per),
+    ...take(buckets["bare"], per),   // 无标点的优先展示
+    ...take(buckets["short"], per),
+    ...take(buckets["mid"], per),
+    ...take(buckets["long"], per),
+  ].slice(0, exemplarCount + 2);
 
   return {
     facet,
     features,
     exemplars,
     constraints: describeFeatures(features),
+    lengths: real.map((t) => t.length),
   };
 }
 
@@ -95,8 +148,9 @@ export async function generateAsMira(
   llm: LlmConfig,
   profile: MiraProfile,
   prompt: string,
-  options: { temperature?: number } = {},
+  options: { temperature?: number; targetChars?: number } = {},
 ): Promise<string[]> {
+  const targetChars = options.targetChars;
   const system = [
     `你在复现一个人说话的方式。下面是他的实测风格参数：`,
     ``,
@@ -105,6 +159,9 @@ export async function generateAsMira(
     `他的真实原话（只学说话方式，不要复用内容）：`,
     ...profile.exemplars.map((e) => `· ${e}`),
     ``,
+    targetChars !== undefined
+      ? `★ 这一条的长度要接近 ${targetChars} 字（他这条就该这么长）。`
+      : "",
     `根据这些，用**他的方式**说下面这句话的回应。只输出他会发出的内容，不要解释。`,
   ].join("\n");
 
