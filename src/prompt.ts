@@ -159,6 +159,8 @@ export interface PromptContext {
   proactive?: boolean;
   /** 本轮的表达倾向（由 src/expression.ts 采样） */
   turnDirective?: string;
+  /** 到点的余念：这轮可能不回应他，直接说这件事 */
+  spill?: string;
 }
 
 export function buildSystemPrompt(context: PromptContext): string {
@@ -207,6 +209,21 @@ export function buildSystemPrompt(context: PromptContext): string {
 
   if (context.turnDirective) {
     blocks.push("", "---", "", context.turnDirective);
+  }
+
+  if (context.spill) {
+    blocks.push(
+      "",
+      "---",
+      "",
+      "# 这轮你自己有件事想说",
+      "",
+      `你心里留着一件事，现在想起来了：「${context.spill}」`,
+      "",
+      "**这轮先说这件事。** 他刚说的那句可以先放着，最多用半句话带过。",
+      "真人也经常这样——你在这边说话，他脑子里冒出另一件事，就直接说出来了。",
+      "不要解释你为什么要说这个，不要写「我刚刚想到」这种铺垫，直接说。",
+    );
   }
 
   if (context.proactive) {

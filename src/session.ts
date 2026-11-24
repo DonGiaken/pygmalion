@@ -11,7 +11,7 @@
  *   - 主动搭话的判断
  */
 
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import {
@@ -33,8 +33,18 @@ import {
 } from "./behavior.ts";
 import { looksLikeQuestion } from "./expression.ts";
 import { chat, type ChatMessage, type LlmConfig } from "./llm.ts";
+import {
+  addThought,
+  consumeThought,
+  dueThoughts,
+  loadMind,
+  sampleThoughtDelay,
+  saveMind,
+  tickMind,
+  type Mind,
+} from "./mind.ts";
 import { MemoryStore } from "./memory.ts";
-import { personaDir, personaMemoryDir } from "./paths.ts";
+import { PROJECT_ROOT, personaDir, personaMemoryDir } from "./paths.ts";
 import {
   buildSystemPrompt,
   loadExpressionBaseline,
@@ -157,6 +167,8 @@ export class Session {
   private behavior: BehaviorSpec;
   /** 上一轮她是否选择了不回复（采样结果，不是出错） */
   lastTurnSilent = false;
+  /** 余念：没当场说出来的后续想法 */
+  private mind: Mind;
 
   constructor(personaId: string, llm: LlmConfig) {
     this.personaId = personaId;
@@ -181,6 +193,8 @@ export class Session {
     this.archived = this.memory.applyForgetting(now);
 
     this.behavior = loadBehavior(personaDir(personaId));
+    this.mind = tickMind(loadMind(this.memoryDir), now);
+    saveMind(this.memoryDir, this.mind);
     this.extractor = new Extractor(llm);
     this.rng = rngFromEnv();
     this.messages = this.memory.recentTurns(HISTORY_REPLAY).map((turn) => ({
@@ -263,6 +277,48 @@ export class Session {
   }
 
   // ------------------------------------------------------------ 抽取
+
+/**
+   * 对话结束后，可能留下一个"余念"。
+   *
+   * ★ 关键：它不在这轮说出来，而是排到 20 分钟–6 小时之后。
+   *   到点之后，她可能不接你当前的话，直接说这件事。
+   */
+  private scheduleAfterthought(userText: string, agentText: string): void {
+    if (this.rng() > 0.4) return; // 不是每轮都留
+
+    void (async () => {
+      try {
+        const prompt = readFileSync(
+          join(PROJECT_ROOT, "prompts", "afterthought.md"),
+          "utf8",
+        );
+        const raw = await chat(
+          this.llm,
+          [
+            { role: "system", content: prompt },
+            { role: "user", content: `他：${userText}\n\n她：${agentText}` },
+          ],
+          { temperature: 1.0 },
+        );
+        const text = raw.trim().replace(/^["「]|["」]$/g, "");
+        if (!text || text.includes("[无]") || text.length > 60) return;
+
+        this.mind = addThought(
+          this.mind,
+          {
+            text,
+            source: userText,
+            delayMs: sampleThoughtDelay(this.rng),
+          },
+          new Date(),
+        );
+        saveMind(this.memoryDir, this.mind);
+      } catch {
+        /* 余念生成失败不影响对话 */
+      }
+    })();
+  }
 
   private scheduleExtraction(userText: string, agentText: string): void {
     this.pendingExtraction = (async () => {
@@ -383,6 +439,19 @@ export class Session {
     // 漂移后的值存回会话 —— 长度才有惯性
     this.verbosity = sample.verbosity;
 
+    // ★ 余念：到点且掷中，就让她说自己的事，不必回应这句
+    this.mind = tickMind(this.mind, now);
+    const due = dueThoughts(this.mind, now);
+        const spillP = Number(process.env["PYGMALION_SPILL_P"] ?? 0.6);
+    const spill = due.length > 0 && this.rng() < spillP ? (due[0] ?? null) : null;
+    if (spill) {
+      this.mind = consumeThought(this.mind, spill.id);
+      saveMind(this.memoryDir, this.mind);
+    }
+    // ★ 溢出内容由代码强制发出，不跟"回应他"抢同一个生成调用 ——
+    //   实测提示词怎么改，模型都优先回答问题。
+    const pureSpill = spill !== null && this.rng() < 0.4;
+
     const systemPrompt = buildSystemPrompt({
       persona: this.persona,
       personaId: this.personaId,
@@ -391,11 +460,27 @@ export class Session {
       affect: this.affect,
       query: userText,
       now,
-      turnDirective: renderDirective(sample),
+      // ★ 溢出轮不注入常规倾向：那份"本轮不必"里会写着"不必说自己的事"，
+      //   和溢出指令直接打架，模型会听前者。
+      turnDirective: spill ? undefined : renderDirective(sample),
+      spill: spill ? spill.text : undefined,
     });
 
     this.messages.push({ role: "user", content: userText });
     this.memory.appendTurn({ role: "user", content: userText, at: now.toISOString() });
+
+    // ★ 纯溢出：这轮只说她自己的事，不回应
+    if (pureSpill && spill) {
+      this.affect = applyUserTurn(this.affect, 0, now);
+      this.save();
+      this.memory.appendTurn({
+        role: "agent",
+        content: spill.text,
+        at: now.toISOString(),
+      });
+      this.memory.saveHistory();
+      return [spill.text];
+    }
 
     // ★ 采样结果是她这轮选择不回复：不调用模型，但消息已读、状态照常更新
     if (sample.messageCount === 0) {
@@ -429,7 +514,9 @@ export class Session {
     const raw = splitMessages(reply);
     if (raw.length === 0) return [];
     // ★ 兑现采样出的条数：模型只写一行时按句子切开
-    const result = enforceMessageCount(raw, sample.messageCount);
+    let result = enforceMessageCount(raw, sample.messageCount);
+    // 溢出但没独占整轮：把那件事加在最前面，再接她的回应
+    if (spill) result = [spill.text, ...result];
 
     const agentText = result.join("\n");
     this.memory.appendTurn({
@@ -443,6 +530,7 @@ export class Session {
 
     // 抽取放到后台，与用户打字的时间重叠
     this.scheduleExtraction(userText, agentText);
+    this.scheduleAfterthought(userText, agentText);
 
     // 网页版不会"退出"结束会话，所以定期重算自我描述
     if (this.userTurns % NARRATIVE_EVERY_TURNS === 0) {
