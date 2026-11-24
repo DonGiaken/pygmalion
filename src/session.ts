@@ -466,6 +466,11 @@ export class Session {
     );
     // 漂移后的值存回会话 —— 长度才有惯性
     this.verbosity = sample.verbosity;
+
+    // 测试用：强制指定本轮目标长度，用来单独测"长目标服从度"，
+    // 不受采样运气影响。
+    const forced = process.env["PYGMALION_FORCE_CHARS"];
+    if (forced) sample.sentenceChars = Number(forced);
     this.lastTurnTargetChars = sample.sentenceChars;
 
     // ★ 余念：到点且掷中，就让她说自己的事，不必回应这句

@@ -106,6 +106,8 @@ export function computeSignals(ctx: BehaviorContext): Set<string> {
   if (/难过|想哭|崩溃|撑不住|难受|委屈|孤独|没意思/.test(text)) signals.add("userSad");
   if (looksLikeQuestion(text)) signals.add("userAsked");
   if (text.length > 40) signals.add("userInputLong");
+  // 你说的是一句招呼或一个语气词时，她不该长篇大论
+  if (text.trim().length < 8) signals.add("userInputTiny");
   if (/你说呢|我是不是|我该不该|你觉得我|我这样对吗|是不是我/.test(text)) {
     signals.add("userAsksValidation");
   }
@@ -273,11 +275,30 @@ function pct(p: number): string {
  *   真人写 60 字是"三个短句放在同一条里"，不是"一个 60 字的句子"。
  *   所以这里要同时给出**总长度**和**句子数**。
  */
-function sentenceGuide(chars: number, lo: number, hi: number, messageCount: number): string {
+function sentenceGuide(
+  chars: number,
+  lo: number,
+  hi: number,
+  messageCount: number,
+): string {
   const multi = messageCount > 1;
   const suffix = multi
     ? `（${messageCount} 条里至少有一条是这个长度，其余可以短）`
     : "（写在同一条里，不要拆成多条发）";
+
+  // ★ 长消息给骨架，不给数字。
+  //   实测只给"目标 96 字"时，模型写到 42 就停 —— 它不知道能长在哪。
+  //   给出三层结构，等于告诉它"长在这三件事上"。
+  if (chars >= 45) {
+    const sentences = Math.max(3, Math.round(chars / 20));
+    return [
+      `最长那条约 ${chars} 字（${lo}–${hi} 字），分三层说，写成 ${sentences} 句左右的连续段落：`,
+      `① 一句判断 —— 你怎么看这件事。不要复述他说的话。`,
+      `② 一个具体观察 —— 从他刚说的话里抓一个细节，说出他没说的那半句。`,
+      `③ 一句收口 —— 可以是断言、也可以是问题。不要总结，不要安慰。`,
+      `三层连在一起写在同一条里，不要加序号，不要分段发。${suffix}`,
+    ].join("\n");
+  }
 
   if (chars <= 20) {
     return `最长那条约 ${chars} 字（${lo}–${hi} 字），一两句话${suffix}。`;
