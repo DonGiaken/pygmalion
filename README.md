@@ -6,6 +6,7 @@
 
 > 想先看现状？读 [docs/STATUS.md](docs/STATUS.md) —— 一页读完，数字、边界、已知缺陷。
 > 想知道卡在哪？读 [docs/DECISIONS.md](docs/DECISIONS.md) —— 需要你拍板的事。
+> 要接手？读 [docs/HANDOVER.md](docs/HANDOVER.md) —— 刻意的选择、真实的妥协、我推翻过但你可以重新考虑的。
 
 ---
 

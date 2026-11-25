@@ -202,3 +202,4 @@ AUC 0.983 全部由长度解释。需要真人负样本才能修。
 | 主体四层 | `docs/spec-subject.md` |
 | 表达基线 | `docs/spec-expression-baseline.md` |
 | 待你决定的事 | `docs/DECISIONS.md` |
+| **接手须知（刻意的选择与妥协）** | `docs/HANDOVER.md` |
