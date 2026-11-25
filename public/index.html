@@ -389,10 +389,39 @@
       scroll();
     });
 
+
+    // ── 照见：每 6 轮问一次，有值得说的才显示 ──
+    //   不显示分数，只显示"你最近 vs 你平时"的变化（docs/mira-spec.md §14）
+    let turnCount = 0;
+    let mirrorBusy = false;
+    async function maybeMirror() {
+      if (turnCount % 6 !== 0 || mirrorBusy) return;
+      mirrorBusy = true;
+      try {
+        const r = await fetch("/api/mirror");
+        const d = await r.json();
+        if (d && d.line) {
+          const el = document.createElement("div");
+          el.className = "sys";
+          el.style.opacity = "0.7";
+          el.style.fontStyle = "italic";
+          el.textContent = "〔" + d.line + "〕";
+          log.appendChild(el);
+          scroll();
+        }
+      } catch {
+        /* 照见失败不影响对话 */
+      } finally {
+        mirrorBusy = false;
+      }
+    }
+
     es.addEventListener("message", (e) => {
       const d = JSON.parse(e.data);
       if (d.proactive && d.first) addSys("她先开口了");
       addBubble(d.text, "agent", !!d.proactive);
+      turnCount++;
+      maybeMirror();
     });
 
     es.addEventListener("silent", () => {

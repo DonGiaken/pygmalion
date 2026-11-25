@@ -11,9 +11,11 @@
  *   - 她的多条消息按真人节奏逐条推送（复用 src/session.ts 的延迟函数）
  */
 
+import { existsSync, readFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
-import { readFileSync } from "node:fs";
 import { join } from "node:path";
+
+import { mirrorLine, shouldMirror } from "./mirror.ts";
 import { networkInterfaces } from "node:os";
 
 import { readLlmConfig } from "./llm.ts";
@@ -163,6 +165,49 @@ async function handleSend(req: IncomingMessage, res: ServerResponse): Promise<vo
   }
 }
 
+
+// ---------------------------------------------------------------- 照见
+
+/**
+ * 语料只读一次。找不到就静默关闭照见功能 ——
+ * 宁可没有镜子，也不要给一个错的镜子。
+ */
+let corpusCache: string[] | null = null;
+function loadCorpus(): string[] {
+  if (corpusCache) return corpusCache;
+  const path = process.env["MIRA_CORPUS"] ?? join(PROJECT_ROOT, "mira", "corpus.jsonl");
+  if (!existsSync(path)) {
+    corpusCache = [];
+    return corpusCache;
+  }
+  const out: string[] = [];
+  for (const line of readFileSync(path, "utf8").split("\n")) {
+    if (!line.trim()) continue;
+    try {
+      const obj = JSON.parse(line) as Record<string, unknown>;
+      if (obj["type"] !== "user/message") continue;
+      const c = (obj["data"] as Record<string, unknown> | undefined)?.["content"];
+      const t = Array.isArray(c)
+        ? c.map((x) => String((x as Record<string, unknown>)["text"] ?? "")).join("").trim()
+        : "";
+      if (t && !t.startsWith("Current runtime context")) out.push(t);
+    } catch {
+      /* 跳过坏行 */
+    }
+  }
+  corpusCache = out;
+  return out;
+}
+
+/** 最近 n 条用户消息（从会话历史里取） */
+function recentUserMessages(n: number): string[] {
+  const out: string[] = [];
+  for (const turn of session.recentTurns(n * 2)) {
+    if (turn.role === "user") out.push(turn.content);
+  }
+  return out.slice(-n);
+}
+
 const server = createServer((req, res) => {
   const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
 
@@ -200,6 +245,15 @@ const server = createServer((req, res) => {
     });
 
     void maybeReachOut();
+    return;
+  }
+
+  if (req.method === "GET" && url.pathname === "/api/mirror") {
+    const latest = recentUserMessages(1)[0] ?? "";
+    const line = shouldMirror(latest)
+      ? mirrorLine(recentUserMessages(8), loadCorpus())
+      : null;
+    json(res, 200, { line });
     return;
   }
 

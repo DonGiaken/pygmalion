@@ -241,6 +241,11 @@ export class Session {
     return this.busy;
   }
 
+  /** 最近若干轮对话（供照见逻辑取"你最近说的话"） */
+  recentTurns(n: number) {
+    return this.memory.recentTurns(n);
+  }
+
   stateSummary(): SessionState {
     const config = this.persona.config;
     const energy = this.energyNow();

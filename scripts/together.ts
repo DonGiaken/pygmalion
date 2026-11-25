@@ -19,7 +19,7 @@ import { createInterface } from "node:readline/promises";
 
 import { readLlmConfig } from "../src/llm.ts";
 import { Session } from "../src/session.ts";
-import { extractStyle, type StyledMessage } from "../src/style.ts";
+import { mirrorLine, shouldMirror } from "../src/mirror.ts";
 
 type Json = Record<string, unknown>;
 
@@ -35,51 +35,6 @@ function loadUser(path: string): string[] {
     if (t && !t.startsWith("Current runtime context")) out.push(t);
   }
   return out;
-}
-
-/** 明显的痛苦信号 —— 出现时这一轮不给镜子 */
-const DISTRESS = /难受|撑不住|崩溃|绝望|想死|活着没意思|好痛|受不了|哭|不想活/;
-
-const styleOf = (msgs: readonly string[]) =>
-  extractStyle(msgs.map((content) => ({ role: "user" as const, content })), "user");
-
-/**
- * 生成一句"照见"。
- *
- * 只说变化，不说水平；不做判断，不下结论。
- */
-function mirrorLine(recent: readonly string[], baseline: readonly string[]): string | null {
-  if (recent.length < 4) return null;
-  const r = styleOf(recent);
-  const b = styleOf(baseline);
-  if (b.messages < 20) return null;
-
-  const notes: string[] = [];
-
-  // 长度变化用**中位数**：均值会被少数长消息拉高
-  // （实测"平时 113 字"里有一半是几段长自述贡献的）
-  const ratio = r.chars.p50 / Math.max(1, b.chars.p50);
-  if (ratio < 0.6) notes.push(`你最近话变短了：中位 ${r.chars.p50} 字，你平时是 ${b.chars.p50} 字`);
-  else if (ratio > 1.6) notes.push(`你最近说得多了：中位 ${r.chars.p50} 字，平时 ${b.chars.p50} 字`);
-
-  // 标点变化
-  const bareDelta = r.punctuation.none - b.punctuation.none;
-  if (Math.abs(bareDelta) > 0.2) {
-    notes.push(
-      bareDelta > 0
-        ? `最近 ${(r.punctuation.none * 100).toFixed(0)}% 的消息没打标点（平时 ${(b.punctuation.none * 100).toFixed(0)}%）`
-        : `最近你开始打标点了（平时 ${(b.punctuation.none * 100).toFixed(0)}% 不打）`,
-    );
-  }
-
-  // 提问变化
-  const qDelta = r.punctuation.question - b.punctuation.question;
-  if (qDelta < -0.05 && b.punctuation.question > 0.1) {
-    notes.push(`最近你很少提问了（平时 ${(b.punctuation.question * 100).toFixed(0)}% 的消息里有问号）`);
-  }
-
-  if (notes.length === 0) return null;
-  return notes[0] ?? null;
 }
 
 async function main(): Promise<void> {
@@ -134,7 +89,7 @@ async function main(): Promise<void> {
 
     // ★ 照见：每 N 轮一次，且只在你不处于明显痛苦时给。
     //   顺序不能反 —— 还在崩的时候照镜子，只会看见自己碎掉的样子。
-    if (turns % every === 0 && !DISTRESS.test(line)) {
+    if (turns % every === 0 && shouldMirror(line)) {
       const mirror = mirrorLine(recent.slice(-8), corpus);
       if (mirror) console.log(`〔${mirror}〕\n`);
     }
