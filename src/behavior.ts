@@ -61,6 +61,8 @@ export interface BehaviorSpec {
   modifiers: Record<string, Array<{ when: string; x: number }>>;
   bounds: Record<string, [number, number]>;
   lengthModifiers: Record<string, number>;
+  /** 她反复用的词（真人会有口头禅，模型倾向于换着说法） */
+  lexicon?: string[];
 }
 
 export interface BehaviorContext {
@@ -317,7 +319,7 @@ function sentenceGuide(
  *   - "是什么样的人" → persona.md（散文）
  *   - "这一轮怎么做" → 这里（数字算出来的）
  */
-export function renderDirective(sample: TurnSample): string {
+export function renderDirective(sample: TurnSample, spec?: BehaviorSpec): string {
   const chars = sample.sentenceChars;
   const lo = Math.max(3, Math.round(chars * 0.6));
   const hi = Math.round(chars * 1.3);
@@ -351,6 +353,16 @@ export function renderDirective(sample: TurnSample): string {
 
   if (on.length > 0) lines.push(`本轮倾向：${on.join("；")}`);
   if (off.length > 0) lines.push(`本轮不必：${off.join("；")}`);
+
+  if ((spec?.lexicon?.length ?? 0) > 0) {
+    lines.push(
+      "",
+      `# 你的口头禅`,
+      "",
+      `你反复用这几个词，不换说法：${spec!.lexicon!.join("、")}`,
+      `真人会一直用同样的词，不会为了显得有文化就换同义词。**允许重复。**`,
+    );
+  }
 
   lines.push(
     "",

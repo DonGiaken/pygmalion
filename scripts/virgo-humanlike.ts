@@ -113,7 +113,22 @@ async function main(): Promise<void> {
     return { user: out };
   });
 
-  const human = extractStyle(user.map((content) => ({ role: "user" as const, content })), "user");
+  const humanAll = user;
+  const human = extractStyle(humanAll.map((content) => ({ role: "user" as const, content })), "user");
+
+  // ★ 词汇离散度依赖样本量：样本越少，重复机会越少，离散度天然越高。
+  //   拿 55 条真人 vs 7 条 Virgo 比是无效的。
+  //   这里把真人也抽到和 Virgo 相同的条数，重复 40 次取均值。
+  const sameN = (n: number): number => {
+    if (humanAll.length < n) return human.lexicalDiversity;
+    const runs: number[] = [];
+    for (let i = 0; i < 40; i++) {
+      const sample = Array.from({ length: n }, () => humanAll[Math.floor(Math.random() * humanAll.length)] as string);
+      runs.push(extractStyle(sample.map((content) => ({ role: "user" as const, content })), "user").lexicalDiversity);
+    }
+    return runs.reduce((a, b) => a + b, 0) / runs.length;
+  };
+  const humanDiversityAtN = sameN(nonEmpty.length);
 
   const range = (p50: number, p90: number) => (p50 === 0 ? 0 : p90 / p50);
 
@@ -132,7 +147,7 @@ async function main(): Promise<void> {
     ["句号率", (v.punctuation.period * 100).toFixed(0) + "%", (human.punctuation.period * 100).toFixed(0) + "%", ""],
     ["无标点率", (v.punctuation.none * 100).toFixed(0) + "%", (human.punctuation.none * 100).toFixed(0) + "%", ""],
     ["问号率", (v.punctuation.question * 100).toFixed(0) + "%", (human.punctuation.question * 100).toFixed(0) + "%", ""],
-    ["词汇离散度", v.lexicalDiversity.toFixed(2), human.lexicalDiversity.toFixed(2), ""],
+    ["词汇离散度", v.lexicalDiversity.toFixed(2), humanDiversityAtN.toFixed(2), "★ 已按同条数校准"],
   ];
   for (const [a, b, c, d] of rows) {
     console.log(`  ${a.padEnd(16)} ${b.padStart(7)}  ${c.padStart(7)}   ${d}`);

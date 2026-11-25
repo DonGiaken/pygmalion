@@ -496,7 +496,7 @@ export class Session {
       now,
       // ★ 溢出轮不注入常规倾向：那份"本轮不必"里会写着"不必说自己的事"，
       //   和溢出指令直接打架，模型会听前者。
-      turnDirective: spill ? undefined : renderDirective(sample),
+      turnDirective: spill ? undefined : renderDirective(sample, this.behavior),
       spill: spill ? spill.text : undefined,
     });
 
