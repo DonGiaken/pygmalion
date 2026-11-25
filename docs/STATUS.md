@@ -25,6 +25,7 @@ pnpm mira         # 所有测量工具
 pnpm mira test    # 43 项端到端冒烟
 pnpm mira unit    # 43 项单元（Mira）
 pnpm mira memory  # 20 项单元（记忆）
+pnpm mira persona # 21 项单元（人格生成）
 pnpm mira longrun # 23 项长跑边界
 ```
 
@@ -78,7 +79,7 @@ pnpm mira longrun # 23 项长跑边界
 
 ## 已验证 / 未验证
 
-**已验证（129 项自动化 + 多轮人工测量）**
+**已验证（150 项自动化 + 多轮人工测量）**
 
 - 记忆抽取、跨会话恢复、归档、人格隔离
 - 沉默 / 纯溢出 / 空回复三条路径都不丢抽取

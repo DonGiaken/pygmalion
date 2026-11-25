@@ -98,6 +98,11 @@ const COMMANDS: Record<string, Command> = {
     summary: "长跑边界测试（12 项）：2000 轮后状态是否越界、队列是否膨胀",
     note: "抓到过亲密度 17 小时顶满的问题",
   },
+  persona: {
+    script: "test-persona.ts",
+    summary: "人格生成器单元测试（21 项）：确定性 / 分布 / 取值范围 / 渲染",
+    note: "365 行决定「她是谁」，此前零测试",
+  },
   memory: {
     script: "test-memory.ts",
     summary: "记忆单元测试（20 项）：去重 / 改口标记 / 遗忘 / 持久化 / 检索",
