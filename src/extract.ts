@@ -82,6 +82,9 @@ export function coerceExtraction(parsed: unknown): ExtractionResult {
 }
 
 export class Extractor {
+  /** 两次都失败才计数（诊断用） */
+  failures = 0;
+
   llm: LlmConfig;
   prompt: string;
 
@@ -103,12 +106,22 @@ export class Extractor {
       },
     ];
 
-    try {
-      const raw = await chat(this.llm, messages, { temperature: 0 });
-      return coerceExtraction(parseJsonLoose(raw));
-    } catch {
-      return EMPTY;
+    // ★ 重试一次再放弃。
+    //   原来一次失败就返回 EMPTY，等于永久丢掉这段记忆 ——
+    //   对陪伴产品来说，丢一次记忆比多花一次请求贵得多。
+    //   实测冒烟测试偶发「抽取到 3 条事实，实际 2 条」就是这里吞掉的。
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const raw = await chat(this.llm, messages, { temperature: 0 });
+        return coerceExtraction(parseJsonLoose(raw));
+      } catch {
+        if (attempt === 1) {
+          this.failures += 1;
+          return EMPTY;
+        }
+      }
     }
+    return EMPTY;
   }
 }
 

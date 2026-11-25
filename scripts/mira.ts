@@ -89,8 +89,13 @@ const COMMANDS: Record<string, Command> = {
   // ── 自检 ──
   test: {
     script: "../scripts/smoke-test.sh",
-    summary: "端到端冒烟测试（31 项，不需要 API key）",
+    summary: "端到端冒烟测试（31 项，需要 mock LLM，不用 API key）",
     note: "改完任何东西都应该跑一遍 —— 它抓出过 26 项全红的回归",
+  },
+  unit: {
+    script: "test-mira.ts",
+    summary: "Mira 单元测试（43 项，纯函数，秒级，不需要任何 key）",
+    note: "风格提取 / 切面 / 照见 / 判别器 / 余念 / 消息整形 / 条数分布",
   },
   check: {
     script: "check-behavior.ts",

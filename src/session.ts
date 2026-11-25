@@ -363,23 +363,49 @@ export class Session {
     })();
   }
 
+  /**
+   * 抽取记忆 —— 异步，不阻塞回复。
+   *
+   * ★ 必须**串成链**，不能每轮覆盖句柄。
+   *   原来是 this.pendingExtraction = new Promise(...)：连说三轮只保留最后一个，
+   *   flush() 只等最后一个，退出时前两轮的抽取被丢掉。
+   *   实测冒烟测试偶发「抽取到 3 条事实，实际 1 条」——
+   *   偶发的原因是前两轮有时刚好跑完了。
+   *
+   *   这是真 bug，不是测试问题：聊完立刻关掉，她记住的事会丢。
+   */
   private scheduleExtraction(userText: string, agentText: string): void {
-    this.pendingExtraction = (async () => {
-      const result = await this.extractor.extract(userText, agentText);
-      if (result.facts.length > 0) this.memory.addFacts(result.facts);
-      if (result.moodDelta !== 0) {
-        this.affect = applyMoodDelta(this.affect, result.moodDelta);
-        this.save();
-      }
-    })().catch(() => {
-      /* 抽取失败不该打断聊天 */
-    });
+    const previous = this.pendingExtraction ?? Promise.resolve();
+    this.pendingExtraction = previous
+      .then(async () => {
+        const result = await this.extractor.extract(userText, agentText);
+        if (result.facts.length > 0) this.memory.addFacts(result.facts);
+        if (result.moodDelta !== 0) {
+          this.affect = applyMoodDelta(this.affect, result.moodDelta);
+          this.save();
+        }
+      })
+      .catch(() => {
+        /* 抽取失败不该打断聊天 */
+      });
   }
 
+  /**
+   * 排空所有在途抽取。
+   *
+   * ★ 必须是循环，不能只 await 一次。
+   *   await 期间可能有新的抽取被排进来（例如 narration 或其他路径），
+   *   原来那句 `this.pendingExtraction = null` 会把它抹掉 ——
+   *   表现为偶发「抽取到 3 条事实，实际 2 条」。
+   *
+   *   只有当 await 结束后句柄**没变**，才说明真的排空了。
+   */
   async flush(): Promise<void> {
-    if (this.pendingExtraction) {
-      await this.pendingExtraction;
-      this.pendingExtraction = null;
+    for (;;) {
+      const current = this.pendingExtraction;
+      if (!current) return;
+      await current;
+      if (this.pendingExtraction === current) this.pendingExtraction = null;
     }
   }
 

@@ -50,7 +50,14 @@ echo "启动 mock 服务…"
 MOCK_DUMP_DIR="$DUMP" node scripts/mock-llm.mjs > /tmp/pygmalion-smoke-mock.log 2>&1 &
 MOCK_PID=$!
 trap 'kill $MOCK_PID ${WEB_PID:-} 2>/dev/null; rm -rf "$SMOKE_PERSONA"' EXIT
-sleep 1.2
+
+# ★ 等 mock 真正就绪，不要用固定 sleep。
+#   固定 sleep 1.2 在机器忙的时候会等不到 —— 头几轮的抽取请求打空，
+#   表现为「抽取到 3 条事实，实际 1 条」这种偶发失败。
+for _ in $(seq 1 50); do
+  if curl -s -o /dev/null -m 1 "http://127.0.0.1:8899/v1/models" 2>/dev/null; then break; fi
+  sleep 0.2
+done
 
 echo
 echo "── 1. 首次对话：记忆抽取与落盘 ──"
