@@ -20,6 +20,7 @@ import {
   applyIgnoredOutreach,
   applyMoodDelta,
   applyUserTurn,
+  intimacyCeiling,
   loadAffect,
   saveAffect,
   shouldReachOut,
@@ -555,7 +556,7 @@ export class Session {
 
     // ★ 纯溢出：这轮只说她自己的事，不回应
     if (pureSpill && spill) {
-      this.affect = applyUserTurn(this.affect, 0, now);
+      this.affect = applyUserTurn(this.affect, 0, now, intimacyCeiling(this.persona.config.createdAt, now));
       this.save();
       this.memory.appendTurn({
         role: "agent",
@@ -572,7 +573,7 @@ export class Session {
     // ★ 采样结果是她这轮选择不回复：不调用模型，但消息已读、状态照常更新
     if (sample.messageCount === 0) {
       this.lastTurnSilent = true;
-      this.affect = applyUserTurn(this.affect, 0, now);
+      this.affect = applyUserTurn(this.affect, 0, now, intimacyCeiling(this.persona.config.createdAt, now));
       this.save();
       this.memory.saveHistory();
       // ★ 沉默不等于没听见。
@@ -584,7 +585,7 @@ export class Session {
     }
 
     // 结构性状态立即生效（不依赖抽取结果）
-    this.affect = applyUserTurn(this.affect, 0, now);
+    this.affect = applyUserTurn(this.affect, 0, now, intimacyCeiling(this.persona.config.createdAt, now));
     this.save();
 
     this.userEngaged = true;

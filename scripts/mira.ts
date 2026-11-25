@@ -93,6 +93,11 @@ const COMMANDS: Record<string, Command> = {
     summary: "端到端冒烟测试（31 项，需要 mock LLM，不用 API key）",
     note: "改完任何东西都应该跑一遍 —— 它抓出过 26 项全红的回归",
   },
+  longrun: {
+    script: "test-longrun.ts",
+    summary: "长跑边界测试（12 项）：2000 轮后状态是否越界、队列是否膨胀",
+    note: "抓到过亲密度 17 小时顶满的问题",
+  },
   unit: {
     script: "test-mira.ts",
     summary: "Mira 单元测试（43 项，纯函数，秒级，不需要任何 key）",

@@ -88,10 +88,30 @@ export function applyDecay(affect: Affect, now: Date): Affect {
  * ★ 修复期：她不会因为用户回来就立刻满血复活。
  *   退缩每次只降一点，且降到底部仍有残留。
  */
+/**
+ * 亲密度上限：由**认识多久**决定。
+ *
+ * ★ 为什么需要：
+ *   原来每轮 +0.01，100 轮（约 17 小时）就顶到 1.0 然后再也不变。
+ *   对一个"长期关系型"产品，等于 17 小时走完一辈子的关系进度，
+ *   之后所有依赖亲密度的行为调节永远生效 —— 又变回常数。
+ *   （用户的原则："常数就是 AI 味本身"）
+ *
+ * 曲线：1 - e^(-days/30)
+ *   1 天 ≈ 0.07    一周 ≈ 0.39    两周 ≈ 0.63    一个月 ≈ 0.88
+ */
+export function intimacyCeiling(createdAt: string | undefined, now: Date): number {
+  if (!createdAt) return 1;
+  const days = (now.getTime() - Date.parse(createdAt)) / 86_400_000;
+  if (!Number.isFinite(days) || days < 0) return 0.05;
+  return 1 - Math.exp(-days / 14);
+}
+
 export function applyUserTurn(
   affect: Affect,
   moodDelta: number,
   now: Date,
+  ceiling: number = 1,
 ): Affect {
   const next: Affect = { ...affect };
   const wasWithdrawn = affect.withdrawal > 0.2;
@@ -110,9 +130,10 @@ export function applyUserTurn(
     next.mood = clamp(next.mood * 0.85 + affect.mood * 0.15, -1, 1);
   }
 
-  // 亲密度：陪伴是累积的，一次对话只加一点
+  // 亲密度：陪伴是累积的，一次对话只加一点。
+  // 但不能快过"认识的时间"允许的范围。
   const gained = wasWithdrawn ? 0.004 : 0.01;
-  next.intimacy = clamp(affect.intimacy + gained, 0, 1);
+  next.intimacy = clamp(Math.min(affect.intimacy + gained, ceiling), 0, 1);
 
   // 隔了很久才回来，亲密度损失已经由 applyDecay 处理。
   // ★ 注意：首次对话时 lastUserAt 为 null，"很久没见"不成立，不能扣情绪。

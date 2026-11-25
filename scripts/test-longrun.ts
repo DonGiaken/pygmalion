@@ -1,0 +1,222 @@
+/**
+ * 长时间运行的边界测试。
+ *
+ * ★ 为什么需要：
+ *   前面 38 + 43 项测试都是"短时间正确"，没有任何一项验证
+ *   "连跑几百轮之后还正常吗"。
+ *   而陪伴产品最典型的失效方式就是慢性漂移：
+ *     - mood 慢慢飘出边界
+ *     - 记忆无限膨胀
+ *     - 余念队列只进不出
+ *     - 亲密度单调上升直到永远满分
+ *
+ * 全部不需要 API key。
+ */
+
+import {
+  intimacyCeiling,
+  applyAgentTurn,
+  applyDecay,
+  applyIgnoredOutreach,
+  applyMoodDelta,
+  applyUserTurn,
+  defaultAffect,
+} from "../src/affect.ts";
+import {
+  addThought,
+  dueThoughts,
+  sampleThoughtDelay,
+  tickMind,
+  type Mind,
+} from "../src/mind.ts";
+
+let pass = 0;
+let fail = 0;
+const ok = (n: string) => { pass++; console.log(`  ✓ ${n}`); };
+const bad = (n: string, d: string) => { fail++; console.log(`  ✗ ${n} — ${d}`); };
+
+const finite = (x: number) => Number.isFinite(x);
+const within = (x: number, lo: number, hi: number) => finite(x) && x >= lo && x <= hi;
+
+/** 可复现随机 */
+function mk(seed: number): () => number {
+  let s = seed >>> 0;
+  return () => {
+    s = (s + 0x6d2b79f5) >>> 0;
+    let t = s;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+// ---------------------------------------------------------------- 情绪漂移
+
+console.log("\n── 情绪：2000 轮随机对话后是否还在边界内 ──");
+{
+  const rng = mk(42);
+  let affect = defaultAffect(0.075);
+  let now = new Date("2026-11-24T15:00:00Z");
+
+  const MOOD_LO = -1;
+  const MOOD_HI = 1;
+  let violations = 0;
+  let minMood = Infinity;
+  let maxMood = -Infinity;
+
+  for (let i = 0; i < 2000; i++) {
+    // 随机推进 1 分钟到 6 小时
+    now = new Date(now.getTime() + (60 + rng() * 6 * 3600) * 1000);
+    affect = applyDecay(affect, now);
+    affect = applyUserTurn(affect, rng() < 0.3 ? -0.2 : 0, now);
+
+    if (rng() < 0.15) affect = applyMoodDelta(affect, (rng() - 0.5) * 0.6);
+    if (rng() < 0.5) affect = applyAgentTurn(affect, now);
+    if (rng() < 0.05) affect = applyIgnoredOutreach(affect, now);
+
+    if (!within(affect.mood, MOOD_LO, MOOD_HI)) violations++;
+    if (!within(affect.intimacy, 0, 1)) violations++;
+    if (!within(affect.withdrawal, 0, 1)) violations++;
+    minMood = Math.min(minMood, affect.mood);
+    maxMood = Math.max(maxMood, affect.mood);
+  }
+
+  console.log(`    mood 区间 [${minMood.toFixed(3)}, ${maxMood.toFixed(3)}]  最终 ${affect.mood.toFixed(3)}`);
+  console.log(`    亲密度 ${affect.intimacy.toFixed(3)}  退缩 ${affect.withdrawal.toFixed(3)}`);
+
+  if (violations === 0) ok("2000 轮后所有状态量都在边界内");
+  else bad("2000 轮后所有状态量都在边界内", `${violations} 次越界`);
+
+  if (finite(affect.mood) && finite(affect.intimacy) && finite(affect.withdrawal)) ok("没有出现 NaN/Infinity");
+  else bad("没有出现 NaN/Infinity", `${affect.mood}, ${affect.intimacy}, ${affect.withdrawal}`);
+}
+
+console.log("\n── 极端输入：连续 500 次大幅正向 / 负向 ──");
+{
+  let up = defaultAffect(0.0);
+  for (let i = 0; i < 500; i++) up = applyMoodDelta(up, 0.5);
+  if (within(up.mood, -1, 1)) ok(`连续正向不越界（${up.mood.toFixed(2)}）`);
+  else bad("连续正向不越界", String(up.mood));
+
+  let down = defaultAffect(0.0);
+  for (let i = 0; i < 500; i++) down = applyMoodDelta(down, -0.5);
+  if (within(down.mood, -1, 1)) ok(`连续负向不越界（${down.mood.toFixed(2)}）`);
+  else bad("连续负向不越界", String(down.mood));
+}
+
+// ---------------------------------------------------------------- 余念队列
+
+console.log("\n── 余念：只进不出会无限膨胀吗 ──");
+{
+  const rng = mk(7);
+  let mind: Mind = { lastTick: new Date("2026-01-01T00:00:00Z").toISOString(), thoughts: [] };
+  let now = new Date("2026-01-01T00:00:00Z");
+
+  let peak = 0;
+  for (let i = 0; i < 500; i++) {
+    now = new Date(now.getTime() + (30 + rng() * 3 * 3600) * 1000);
+    mind = addThought(
+      mind,
+      { text: `想法 ${i}`, source: "x", delayMs: sampleThoughtDelay(rng) },
+      now,
+    );
+    // 每轮把到点的消费掉
+    for (const t of dueThoughts(mind, now)) {
+      mind = { ...mind, thoughts: mind.thoughts.filter((x) => x.id !== t.id) };
+    }
+    peak = Math.max(peak, mind.thoughts.length);
+  }
+
+  console.log(`    500 轮后队列长度 ${mind.thoughts.length}，峰值 ${peak}`);
+  if (peak < 200) ok("队列规模有界（没有只进不出）");
+  else bad("队列规模有界", `峰值 ${peak}`);
+
+  // 7 天以上的必须被丢弃
+  const ancient: Mind = {
+    lastTick: new Date("2026-01-01T00:00:00Z").toISOString(),
+    thoughts: [
+      {
+        id: "old",
+        text: "很久以前的事",
+        source: "x",
+        createdAt: new Date("2025-12-01T00:00:00Z").toISOString(),
+        dueAt: new Date("2025-12-01T00:00:00Z").toISOString(),
+      },
+    ],
+  };
+  const cleaned = tickMind(ancient, new Date("2026-01-10T00:00:00Z"));
+  if (cleaned.thoughts.length === 0) ok("超过 7 天的余念被丢弃");
+  else bad("超过 7 天的余念被丢弃", `还剩 ${cleaned.thoughts.length}`);
+}
+
+// ---------------------------------------------------------------- 亲密度是否单调
+
+console.log("\n── 亲密度：是否单调上升到永远满分 ──");
+{
+  const rng = mk(99);
+  let affect = defaultAffect(0.075);
+  let now = new Date("2026-11-24T15:00:00Z");
+  const samples: number[] = [];
+
+  for (let i = 0; i < 800; i++) {
+    now = new Date(now.getTime() + (60 + rng() * 3600) * 1000);
+    affect = applyDecay(affect, now);
+    affect = applyUserTurn(affect, 0, now);
+    affect = applyAgentTurn(affect, now);
+    if (i % 100 === 0) samples.push(affect.intimacy);
+  }
+  console.log(`    亲密度采样：${samples.map((x) => x.toFixed(2)).join(" → ")}`);
+
+  const capped = samples[samples.length - 1] ?? 0;
+  if (capped <= 1) ok("亲密度没有超过 1");
+  else bad("亲密度没有超过 1", String(capped));
+
+  // 长期不互动应该能回落，否则"关系"就没有变化了
+  const before = affect.intimacy;
+  let idle = affect;
+  let t = now;
+  for (let i = 0; i < 30; i++) {
+    t = new Date(t.getTime() + 24 * 3600 * 1000);
+    idle = applyDecay(idle, t);
+  }
+  if (idle.intimacy <= before) ok(`长期不联系会回落（${before.toFixed(2)} → ${idle.intimacy.toFixed(2)}）`);
+  else bad("长期不联系会回落", `${before.toFixed(2)} → ${idle.intimacy.toFixed(2)}`);
+}
+
+// ---------------------------------------------------------------- 亲密度上限
+
+console.log("\n── 亲密度上限：不能快过认识的时间 ──");
+{
+  // 回归：原来每轮 +0.01，100 轮（约 17 小时）就顶到 1.0 然后再也不变。
+  // 对"长期关系型"产品等于 17 小时走完一辈子的进度。
+  const createdAt = "2026-11-24T00:00:00Z";
+  let a = defaultAffect(0.075);
+  let now = new Date("2026-11-24T00:10:00Z");
+
+  for (let i = 0; i < 200; i++) {
+    now = new Date(now.getTime() + 10 * 60 * 1000);
+    const cap = intimacyCeiling(createdAt, now);
+    a = applyDecay(a, now);
+    a = applyUserTurn(a, 0, now, cap);
+    a = applyAgentTurn(a, now);
+  }
+  // 200 轮 ≈ 33 小时 ≈ 1.4 天
+  console.log(`    200 轮（约 33 小时）后亲密度 ${a.intimacy.toFixed(3)}`);
+  if (a.intimacy < 0.15) ok("33 小时不会把亲密度顶满");
+  else bad("33 小时不会把亲密度顶满", a.intimacy.toFixed(3));
+
+  const week = intimacyCeiling(createdAt, new Date("2026-12-01T00:00:00Z"));
+  if (week > 0.3 && week < 0.5) ok(`认识一周上限约 ${week.toFixed(2)}（合理区间 0.3–0.5）`);
+  else bad("认识一周上限在 0.3–0.5", week.toFixed(3));
+
+  const quarter = intimacyCeiling(createdAt, new Date("2027-02-22T00:00:00Z"));
+  if (quarter > 0.9) ok(`认识三个月上限约 ${quarter.toFixed(2)}`);
+  else bad("认识三个月上限 > 0.9", quarter.toFixed(3));
+
+  if (intimacyCeiling(undefined, new Date()) === 1) ok("没有 createdAt 时不限制（向后兼容）");
+  else bad("没有 createdAt 时不限制", "返回了非 1");
+}
+
+console.log(`\n════════════════════════════`);
+console.log(`  通过 ${pass} · 失败 ${fail}`);
+if (fail > 0) process.exitCode = 1;
