@@ -5,6 +5,7 @@
 情感陪伴型机器人。**长期关系型**，单用户，数据本地。
 
 > 想先看现状？读 [docs/STATUS.md](docs/STATUS.md) —— 一页读完，数字、边界、已知缺陷。
+> 想知道卡在哪？读 [docs/DECISIONS.md](docs/DECISIONS.md) —— 需要你拍板的事。
 
 ---
 
