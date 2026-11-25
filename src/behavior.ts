@@ -345,6 +345,17 @@ function sentenceGuide(
   // ★ 长消息给骨架，不给数字。
   //   实测只给"目标 96 字"时，模型写到 42 就停 —— 它不知道能长在哪。
   //   给出三层结构，等于告诉它"长在这三件事上"。
+  // ★ 真人的长消息常常不是"一条长消息"，而是"先应一声，再展开一段"。
+  //   所以多条的时候不要让她每条都长 —— 第一条短，第二条才是展开。
+  if (chars >= 45 && messageCount > 1) {
+    const sentences = Math.max(3, Math.round(chars / 20));
+    return [
+      `发 ${messageCount} 条：**第一条只要几个字**（应一声："嗯"/"行"/"这样"），`,
+      `**第二条约 ${chars} 字**（${lo}–${hi} 字），由 ${sentences} 句组成，把话说完。`,
+      `这是真人最自然的样子：先应一声，再展开。`,
+    ].join("\n");
+  }
+
   if (chars >= 45) {
     const sentences = Math.max(3, Math.round(chars / 20));
     return [

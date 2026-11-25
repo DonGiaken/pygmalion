@@ -7,7 +7,7 @@
  *
  *   而现在的延迟有三层叠加：
  *     1. 真实 LLM 调用
- *     2. thinkDelayMs(energy) —— 刻意的"看到消息、想一下"
+ *     2. thinkDelayMs(energy, replyChars) —— 刻意的"看到消息、想一下"
  *     3. interMessageDelayMs(text) —— 多条消息之间的打字间隔
  *
  *   从来没有量过总时长。
