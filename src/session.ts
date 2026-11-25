@@ -475,8 +475,13 @@ export class Session {
 
     // ★ 余念：到点且掷中，就让她说自己的事，不必回应这句
     this.mind = tickMind(this.mind, now);
-    const due = dueThoughts(this.mind, now);
-        const spillP = Number(process.env["PYGMALION_SPILL_P"] ?? 0.6);
+    // 测试钩子：强制把所有余念视为到期（会话持有内存中的 mind，改磁盘不生效）
+    const due = process.env["PYGMALION_SPILL_FORCE_DUE"]
+      ? this.mind.thoughts
+      : dueThoughts(this.mind, now);
+        const spillP = process.env["PYGMALION_SPILL_FORCE_DUE"]
+      ? 1
+      : Number(process.env["PYGMALION_SPILL_P"] ?? 0.6);
     const spill = due.length > 0 && this.rng() < spillP ? (due[0] ?? null) : null;
     if (spill) {
       this.mind = consumeThought(this.mind, spill.id);
