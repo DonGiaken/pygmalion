@@ -16,6 +16,7 @@ import { readFileSync } from "node:fs";
 import { createInterface } from "node:readline/promises";
 
 import { chat, readLlmConfig } from "../src/llm.ts";
+import { FACET_LABELS, facetConfidence, groupByFacet, type Facet } from "../src/facets.ts";
 import { buildMiraProfile, generateAsMira, sampleNoPunct, sampleTargetChars } from "../src/mira.ts";
 import type { StyledMessage } from "../src/style.ts";
 
@@ -48,13 +49,43 @@ async function main(): Promise<void> {
   if (user.length < 20) { console.error(`样本不足：${user.length}`); process.exitCode = 1; return; }
 
   const half = args.find((a) => a.startsWith("--half="))?.split("=")[1] ?? "early";
+  const facetArg = args.find((a) => a.startsWith("--facet="))?.split("=")[1] as Facet | undefined;
+
   const mid = Math.floor(user.length / 2);
-  const corpus = half === "late" ? user.slice(mid) : user.slice(0, mid);
+  // --half=all 用全部数据；指定切面时通常应该用 all，否则每个切面都不够 15 条
+  let corpus =
+    half === "all" ? user : half === "late" ? user.slice(mid) : user.slice(0, mid);
+
+  // ★ 多切面：不指定就提示有哪些面可以选。
+  //   实测同一个人的切面间中位长度跨度 6.8 倍，合并建档案会得到一个谁都不是的平均值。
+  if (facetArg) {
+    const group = groupByFacet(corpus).find((g) => g.facet === facetArg);
+    if (!group || group.messages.length === 0) {
+      console.error(`这个切面没有消息：${facetArg}`);
+      process.exitCode = 1;
+      return;
+    }
+    const conf = facetConfidence(group.messages.length);
+    if (conf === "insufficient") {
+      console.error(`这个切面只有 ${group.messages.length} 条，不足以建档案（需要 ≥15）。`);
+      process.exitCode = 1;
+      return;
+    }
+    corpus = group.messages;
+    console.log(`切面：${FACET_LABELS[facetArg]}（${group.messages.length} 条，置信度 ${conf}）`);
+  } else {
+    const groups = groupByFacet(corpus);
+    console.log("可用切面（用 --facet=xxx 指定，不指定则混合）：");
+    for (const g of groups) {
+      if (g.messages.length === 0) continue;
+      console.log(`  --facet=${g.facet.padEnd(10)} ${FACET_LABELS[g.facet].padEnd(8)} ${g.messages.length} 条 · ${facetConfidence(g.messages.length)}`);
+    }
+  }
 
   const styled: StyledMessage[] = corpus.map((content) => ({ role: "user" as const, content }));
-  const profile = buildMiraProfile(styled, half, 10);
+  const profile = buildMiraProfile(styled, facetArg ?? half, 10);
 
-  console.log(`用你 ${corpus.length} 条真实消息建了残像（${half}）。`);
+  console.log(`用你 ${corpus.length} 条真实消息建了残像（${facetArg ?? half}）。`);
   console.log(profile.constraints.split("\n").map((l) => "  " + l).join("\n"));
   console.log(`\n输入 /quit 退出。\n`);
 
