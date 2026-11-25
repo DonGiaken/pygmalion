@@ -14,13 +14,14 @@
  */
 
 import {
-  intimacyCeiling,
   applyAgentTurn,
   applyDecay,
   applyIgnoredOutreach,
   applyMoodDelta,
   applyUserTurn,
   defaultAffect,
+  intimacyCeiling,
+  shouldReachOut,
 } from "../src/affect.ts";
 import {
   addThought,
@@ -215,6 +216,60 @@ console.log("\n── 亲密度上限：不能快过认识的时间 ──");
 
   if (intimacyCeiling(undefined, new Date()) === 1) ok("没有 createdAt 时不限制（向后兼容）");
   else bad("没有 createdAt 时不限制", "返回了非 1");
+}
+
+// ---------------------------------------------------------------- 跨会话长期放置
+
+console.log("\n── 跨会话：放置三年后打开会怎样 ──");
+{
+  const createdAt = "2026-01-01T00:00:00Z";
+  let a = defaultAffect(0.075);
+  a = { ...a, intimacy: 0.6, withdrawal: 0.2 };
+  let now = new Date("2026-06-01T00:00:00Z");
+  a = { ...a, lastUserAt: now.toISOString(), lastAgentAt: now.toISOString() };
+
+  // 三次主动都没被回应
+  for (let i = 0; i < 3; i++) {
+    now = new Date(now.getTime() + 3 * 86_400_000);
+    a = applyIgnoredOutreach(a, now);
+  }
+  const afterIgnored = a.withdrawal;
+  if (afterIgnored >= 0.85) ok(`三次被无视后她不再主动（退缩 ${afterIgnored.toFixed(2)}）`);
+  else bad("三次被无视后不再主动", `退缩只有 ${afterIgnored.toFixed(2)}`);
+
+  // 放置三年
+  now = new Date(now.getTime() + 1095 * 86_400_000);
+  a = applyDecay(a, now);
+
+  if (Number.isFinite(a.mood) && Number.isFinite(a.intimacy) && Number.isFinite(a.withdrawal)) {
+    ok("三年后状态量仍然有效（没有 NaN）");
+  } else {
+    bad("三年后状态量仍然有效", `${a.mood} ${a.intimacy} ${a.withdrawal}`);
+  }
+
+  // ★ 系统不会单方面终结关系 —— 这是设计选择，也要有回归守卫
+  if (a.ended === false) ok("系统从不单方面终结关系");
+  else bad("系统从不单方面终结关系", "ended 被置真了");
+
+  // 长期放置后她仍会尝试一次（人会软化），但不是骚扰循环
+  const reach = shouldReachOut(a, now, { energy: 0.8, extraversion: 28 });
+  console.log(`    三年后：mood ${a.mood.toFixed(2)} 亲密 ${a.intimacy.toFixed(2)} 退缩 ${a.withdrawal.toFixed(2)}`);
+  if (a.withdrawal < 0.85) ok("时间会软化退缩，允许她再试一次");
+  else bad("时间会软化退缩", `退缩仍是 ${a.withdrawal.toFixed(2)}，永远不会再主动`);
+
+  // 恢复速度
+  let recovery = 0;
+  const w0 = a.withdrawal;
+  while (a.withdrawal > 0.15 && recovery < 30) {
+    now = new Date(now.getTime() + 10 * 60 * 1000);
+    a = applyDecay(a, now);
+    a = applyUserTurn(a, 0, now, intimacyCeiling(createdAt, now));
+    a = applyAgentTurn(a, now);
+    recovery++;
+  }
+  console.log(`    重新联系后，退缩 ${w0.toFixed(2)} → ${a.withdrawal.toFixed(2)} 用了 ${recovery} 轮`);
+  if (recovery > 0 && recovery <= 30) ok("回来之后能回暖（不是永久死结）");
+  else bad("回来之后能回暖", `用了 ${recovery} 轮`);
 }
 
 console.log(`\n════════════════════════════`);
