@@ -54,8 +54,19 @@ export interface StyleFeatures {
   digits: number;
   /** 以问号结尾的比例 */
   endQuestion: number;
-  /** 以单个语气词结尾的比例（啊/吧/呢/吗/了/的） */
+  /**
+   * 以语气词结尾的比例（合并口径，保留兼容）。
+   *
+   * ★ 这个口径有问题：它把**软化词**（吧呢啊哦呀）和**语法词**（了的吗）混在一起。
+   *   真人的 7% 里主要的是了/的/吗；生成端多出来的才是吧/呢/啊。
+   *   拿合并口径去要求生成端，会逼着模型写不通顺的句子（"我吃过"→"我吃"）。
+   *   拆分见 endSoftening / endGrammatical。
+   */
   endParticle: number;
+  /** 以**软化**语气词结尾（吧呢啊哦呀嘛哈诶欸喔）—— 这个才是"AI 语气" */
+  endSoftening: number;
+  /** 以**语法/疑问**语气词结尾（了的吗）—— 这个是正常中文 */
+  endGrammatical: number;
 
   /** 高频二元组（中文按字切），只保留前 20，用于看语言指纹 */
   topBigrams: Array<[string, number]>;
@@ -156,6 +167,8 @@ export function extractStyle(
   let digits = 0;
   let endQuestion = 0;
   let endParticle = 0;
+  let endSoftening = 0;
+  let endGrammatical = 0;
 
   const gramCount = new Map<string, number>();
   let gramTotal = 0;
@@ -173,6 +186,8 @@ export function extractStyle(
     if (DIGITS_RE.test(t)) digits++;
     if (/[?？]$/.test(t)) endQuestion++;
     if (PARTICLE_RE.test(t)) endParticle++;
+    if (/[吧呢啊哦呀嘛哈诶欸喔]$/u.test(t)) endSoftening++;
+    if (/[了的吗]$/u.test(t)) endGrammatical++;
 
     const grams = bigrams(t);
     gramTotal += grams.length;
@@ -204,6 +219,8 @@ export function extractStyle(
     digits: ratio(digits, n),
     endQuestion: ratio(endQuestion, n),
     endParticle: ratio(endParticle, n),
+    endSoftening: ratio(endSoftening, n),
+    endGrammatical: ratio(endGrammatical, n),
     topBigrams,
     lexicalDiversity: gramTotal === 0 ? 0 : gramCount.size / gramTotal,
   };

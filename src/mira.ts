@@ -105,6 +105,32 @@ export function sampleNoPunct(f: StyleFeatures, rng: () => number = Math.random)
   return rng() < f.punctuation.none;
 }
 
+
+/**
+ * 剥掉句尾的**软化语气词**（吧/呢/啊/哦/呀/嘛/哈/诶/欸/喔）。
+ *
+ * ★ 为什么必须代码执行：
+ *   实测真实语料 110 条里以语气词结尾的只有 14 条，而且全是
+ *   了:6 吗:4 的:3 吧:1 —— **呢/啊/哦/呀 一次都没有**。
+ *   而生成端是 20%，多出来的全是"吧/呢/啊"这种软化词。
+ *
+ *   了的吗 必须保留（语法和疑问），只剥软化词。
+ */
+// ★ 必须容忍"语气词 + 句尾标点"：'就早点睡吧。' 的最后一个字符是「。」，
+//   只匹配行尾会让剥离完全失效（实测剥离后仍有 13% 以软化词结尾）。
+const SOFTENING = /([吧呢啊哦呀嘛哈诶欸喔]+)([。！？!?.,，…]*)$/u;
+
+export function stripSofteningParticles(text: string): string {
+  const trimmed = text.replace(SOFTENING, "$2").trim();
+  // 别把整句剥没了
+  return trimmed.length > 0 ? trimmed : text;
+}
+
+/** 这条要不要保留软化语气词（真实使用率约 1%，所以默认剥） */
+export function keepParticle(rng: () => number = Math.random): boolean {
+  return rng() < 0.05;
+}
+
 /** 从真实消息构建残像档案 */
 export function buildMiraProfile(
   messages: readonly StyledMessage[],
@@ -161,7 +187,12 @@ export async function generateAsMira(
   llm: LlmConfig,
   profile: MiraProfile,
   prompt: string,
-  options: { temperature?: number; targetChars?: number; noPunct?: boolean } = {},
+  options: {
+    temperature?: number;
+    targetChars?: number;
+    noPunct?: boolean;
+    keepParticle?: boolean;
+  } = {},
 ): Promise<string[]> {
   const targetChars = options.targetChars;
   const system = [

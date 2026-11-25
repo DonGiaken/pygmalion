@@ -15,7 +15,7 @@
 import { readFileSync } from "node:fs";
 
 import { readLlmConfig } from "../src/llm.ts";
-import { buildMiraProfile, generateAsMira, sampleNoPunct, sampleTargetChars } from "../src/mira.ts";
+import { buildMiraProfile, generateAsMira, keepParticle, sampleNoPunct, sampleTargetChars } from "../src/mira.ts";
 import { extractStyle, type StyledMessage } from "../src/style.ts";
 
 type Json = Record<string, unknown>;
@@ -67,6 +67,7 @@ async function main(): Promise<void> {
       temperature: 1.0,
       targetChars: sampleTargetChars(profile.features, profile.lengths),
       noPunct: sampleNoPunct(profile.features),
+      keepParticle: keepParticle(),
     });
     if (out[0]) generated.push(out[0]);
   }
@@ -110,7 +111,16 @@ async function main(): Promise<void> {
     { name: "无标点率", real: realFeatures.punctuation.none, gen: genFeatures.punctuation.none },
     { name: "问号率", real: realFeatures.punctuation.question, gen: genFeatures.punctuation.question },
     { name: "以问号结尾", real: realFeatures.endQuestion, gen: genFeatures.endQuestion },
-    { name: "以语气词结尾", real: realFeatures.endParticle, gen: genFeatures.endParticle },
+    {
+      name: "以软化词结尾",
+      real: realFeatures.endSoftening,
+      gen: genFeatures.endSoftening,
+    },
+    {
+      name: "以语法词结尾",
+      real: realFeatures.endGrammatical,
+      gen: genFeatures.endGrammatical,
+    },
     { name: "含英文", real: realFeatures.latin, gen: genFeatures.latin },
     { name: "含emoji", real: realFeatures.emoji, gen: genFeatures.emoji },
     {
@@ -123,17 +133,38 @@ async function main(): Promise<void> {
   console.log(`真实 ${late.length} 条  ·  生成 ${generated.length} 条\n`);
   console.log("特征                 真实      生成      偏移");
   for (const r of rows) {
-    const flag = Math.abs(r.delta) > 0.5 ? "  ⚠" : Math.abs(r.delta) > 0.25 ? "  ·" : "";
+    const isLen = r.name.includes("字数");
+    const diff = isLen ? `${(r.gen - r.real >= 0 ? "+" : "") + (r.gen - r.real).toFixed(0)} 字` : `${(r.gen - r.real >= 0 ? "+" : "") + ((r.gen - r.real) * 100).toFixed(0)} pp`;
+    const flag = isLen
+      ? Math.abs(r.gen - r.real) > 40 ? "  ⚠" : ""
+      : Math.abs(r.gen - r.real) > 0.1 ? "  ⚠" : Math.abs(r.gen - r.real) > 0.05 ? "  ·" : "";
     console.log(
-      `  ${r.name.padEnd(16)} ${r.real.toFixed(2).padStart(8)}  ${r.gen.toFixed(2).padStart(8)}  ` +
-        `${(r.delta >= 0 ? "+" : "") + (r.delta * 100).toFixed(0)}%${flag}`,
+      `  ${r.name.padEnd(16)} ${r.real.toFixed(2).padStart(8)}  ${r.gen.toFixed(2).padStart(8)}  ${diff.padStart(9)}${flag}`,
     );
   }
 
-  const meanAbs = rows.reduce((s, r) => s + Math.min(2, Math.abs(r.delta)), 0) / rows.length;
-  console.log(`\n**平均绝对偏移 ${(meanAbs * 100).toFixed(0)}%**（越低越像；<25% 算像，<10% 算难分）`);
-  const worst = [...rows].sort((a, b) => Math.abs(b.delta) - Math.abs(a.delta)).slice(0, 3);
-  console.log("最大偏差：" + worst.map((w) => `${w.name} ${(w.delta * 100).toFixed(0)}%`).join("，"));
+  // ★ 旧口径（平均相对偏移）不稳：稀有事件的比值会爆炸。
+  //   例：软化词 1% → 10% 记作 +887%，一条就吃掉整个平均值的大半。
+  //   改成：比率看**百分点差**，长度看**字数差**，两者分开报。
+  const rateRows = rows.filter((r) => !r.name.includes("字数"));
+  const lenRows = rows.filter((r) => r.name.includes("字数"));
+
+  const meanPP =
+    rateRows.reduce((acc, r) => acc + Math.abs(r.gen - r.real) * 100, 0) /
+    Math.max(1, rateRows.length);
+  const meanChars =
+    lenRows.reduce((acc, r) => acc + Math.abs(r.gen - r.real), 0) / Math.max(1, lenRows.length);
+
+  console.log(`\n**比率平均偏差 ${meanPP.toFixed(1)} 个百分点**（越低越像；<5 算像）`);
+  console.log(`**长度平均差 ${meanChars.toFixed(0)} 字**（越小越像）`);
+
+  const worst = [...rateRows]
+    .sort((a, b) => Math.abs(b.gen - b.real) - Math.abs(a.gen - a.real))
+    .slice(0, 3);
+  console.log(
+    "比率最大偏差：" +
+      worst.map((w) => `${w.name} ${((w.gen - w.real) * 100).toFixed(0)}pp`).join("，"),
+  );
 }
 
 main().catch((e) => { console.error(`[错误] ${(e as Error).message}`); process.exitCode = 1; });
