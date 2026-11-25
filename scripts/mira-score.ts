@@ -81,6 +81,25 @@ async function main(): Promise<void> {
     "user",
   );
 
+  // ★ 词汇离散度依赖样本量：样本越少，重复机会越少，离散度天然越高。
+  //   生成 20 条 vs 真实 74 条直接比是无效的（会凭空造出 84% 的偏差）。
+  //   这里把真人也抽到与生成相同的条数，重复 40 次取均值。
+  const realMsgs = late.map((content) => ({ role: "user" as const, content }));
+  const diversityAtSameN = (() => {
+    const n = generated.length;
+    if (late.length < n) return realFeatures.lexicalDiversity;
+    let sum = 0;
+    for (let i = 0; i < 40; i++) {
+      const pick: typeof realMsgs = [];
+      for (let k = 0; k < n; k++) {
+        pick.push(realMsgs[Math.floor(Math.random() * realMsgs.length)] as (typeof realMsgs)[number]);
+      }
+      sum += extractStyle(pick, "user").lexicalDiversity;
+    }
+    return sum / 40;
+  })();
+  realFeatures.lexicalDiversity = diversityAtSameN;
+
   const rel = (a: number, b: number) => (b === 0 ? (a === 0 ? 0 : 1) : (a - b) / b);
   const rows: Offset[] = [
     { name: "单条字数(中位)", real: realFeatures.chars.p50, gen: genFeatures.chars.p50 },
@@ -94,7 +113,11 @@ async function main(): Promise<void> {
     { name: "以语气词结尾", real: realFeatures.endParticle, gen: genFeatures.endParticle },
     { name: "含英文", real: realFeatures.latin, gen: genFeatures.latin },
     { name: "含emoji", real: realFeatures.emoji, gen: genFeatures.emoji },
-    { name: "词汇离散度", real: realFeatures.lexicalDiversity, gen: genFeatures.lexicalDiversity },
+    {
+      name: "词汇离散度(同条数)",
+      real: realFeatures.lexicalDiversity,
+      gen: genFeatures.lexicalDiversity,
+    },
   ].map((r) => ({ ...r, delta: rel(r.gen, r.real) }));
 
   console.log(`真实 ${late.length} 条  ·  生成 ${generated.length} 条\n`);
