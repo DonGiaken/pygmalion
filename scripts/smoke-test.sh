@@ -194,10 +194,29 @@ CODE="$(curl -s -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:$WEB_PO
   -H 'Content-Type: application/json' -d '{"text":""}')"
 check "空消息被拒绝" "$CODE" "400"
 
-sleep 4
-grep -q "event: ready" /tmp/pygmalion-smoke-sse.txt && ok "SSE 推送 ready" || bad "SSE 没有 ready"
-grep -q "event: message" /tmp/pygmalion-smoke-sse.txt && ok "SSE 推送 message" || bad "SSE 没有 message"
-grep -q "event: memory" /tmp/pygmalion-smoke-sse.txt && ok "SSE 推送 memory（抽取后补推）" || bad "SSE 没有 memory"
+# ★ 轮询而不是固定 sleep：回复生成 + 打字延迟在机器忙时会超过 4 秒，
+#   固定等待会让这条稳定偶发失败（实测约 1/3）。
+SSE_FILE=/tmp/pygmalion-smoke-sse.txt
+for _ in $(seq 1 100); do
+  grep -q "event: message" "$SSE_FILE" 2>/dev/null && break
+  sleep 0.25
+done
+# memory 事件是抽取后补推的，通常比 message 晚一点，再等一会儿
+for _ in $(seq 1 40); do
+  grep -q "event: memory" "$SSE_FILE" 2>/dev/null && break
+  sleep 0.25
+done
+grep -q "event: ready" "$SSE_FILE" && ok "SSE 推送 ready" || bad "SSE 没有 ready"
+# 她可能选择沉默（silence 基准概率 10%），那只有 silent 事件没有 message。
+# 两种都说明 SSE 管道通了，不能只认 message —— 否则这条会稳定偶发失败。
+if grep -q "event: message" "$SSE_FILE"; then
+  ok "SSE 推送 message"
+elif grep -q "event: silent" "$SSE_FILE"; then
+  ok "SSE 推送 silent（她这轮选择不回复，属正常）"
+else
+  bad "SSE 既没有 message 也没有 silent"
+fi
+grep -q "event: memory" "$SSE_FILE" && ok "SSE 推送 memory（抽取后补推）" || bad "SSE 没有 memory"
 
 # 删除记忆（用户纠正她记错的东西）
 FACT_ID="$(curl -s "http://127.0.0.1:$WEB_PORT/api/state" | python3 -c "
@@ -223,14 +242,44 @@ fi
 kill $WEB_PID 2>/dev/null
 wait $WEB_PID 2>/dev/null
 
+
 echo
-echo "── 10. 测试隔离 ──"
+echo "── 10. 新建人格可直接运行（回归守卫）──"
+# 回归：loadBehavior 曾在缺 behavior.json 时抛 ENOENT，
+# 而 new-persona 不创建该文件 —— 等于每个新生人格一启动就崩。
+NEW_PERSONA="_smoke_new"
+rm -rf "$NEW_PERSONA"
+node --experimental-strip-types src/new-persona.ts "$NEW_PERSONA" --seed=7 --force > /dev/null 2>&1
+if [ -f "$NEW_PERSONA/config.json" ]; then ok "新人格生成成功"; else bad "新人格没生成"; fi
+NEW_OUT="$(printf '你好\n/exit\n' | \
+  PYGMALION_PERSONA="$NEW_PERSONA" \
+  LLM_BASE_URL=http://127.0.0.1:8899/v1 LLM_API_KEY=test LLM_MODEL=mock PYGMALION_DELAY=0 \
+  node --experimental-strip-types src/index.ts 2>&1)"
+echo "$NEW_OUT" | grep -q "致命错误" && bad "新生人格启动即崩" || ok "新生人格能启动"
+echo "$NEW_OUT" | grep -q "已保存" && ok "新生人格能落盘" || bad "新生人格没有落盘"
+
+echo
+echo "── 11. 人格之间记忆互不污染 ──"
+# 往 A 里记一件事，B 里不能出现
+printf '我叫Giaken，养了一只叫团子的猫\n/exit\n' | \
+  PYGMALION_PERSONA="$SMOKE_PERSONA" \
+  LLM_BASE_URL=http://127.0.0.1:8899/v1 LLM_API_KEY=test LLM_MODEL=mock PYGMALION_DELAY=0 \
+  node --experimental-strip-types src/index.ts > /dev/null 2>&1
+# 注意：grep -c 无匹配时会输出 0 但返回非零，不能写 || echo 0（会拼出两个 0）
+A_HAS="$(grep -c 团子 "$SMOKE_PERSONA/memory/facts.jsonl" 2>/dev/null)"; A_HAS="${A_HAS:-0}"
+B_HAS="$(grep -c 团子 "$NEW_PERSONA/memory/facts.jsonl" 2>/dev/null)"; B_HAS="${B_HAS:-0}"
+check "A 人格记住了团子" "$A_HAS" "1"
+check "B 人格没有串味" "$B_HAS" "0"
+rm -rf "$NEW_PERSONA"
+
+echo
+echo "── 12. 测试隔离 ──"
 VIRGO_FACTS_AFTER="$(cat virgo/memory/facts.jsonl 2>/dev/null | shasum | cut -d' ' -f1)"
 check "没有污染 virgo/memory" "$VIRGO_FACTS_AFTER" "$VIRGO_FACTS_BEFORE"
 rm -rf "$SMOKE_PERSONA"
 
 echo
-echo "── 11. 类型安全 ──"
+echo "── 13. 类型安全 ──"
 if pnpm typecheck > /dev/null 2>&1; then ok "tsc 无错误"; else bad "tsc 报错"; fi
 
 echo

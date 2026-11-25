@@ -563,6 +563,9 @@ export class Session {
         at: now.toISOString(),
       });
       this.memory.saveHistory();
+      // ★ 就算这轮她只说自己的事，你刚才那句话也必须被抽取。
+      //   早期返回漏掉这一步的后果是：你说的东西永远不会进记忆。
+      this.scheduleExtraction(userText, spill.text);
       return [spill.text];
     }
 
@@ -572,6 +575,11 @@ export class Session {
       this.affect = applyUserTurn(this.affect, 0, now);
       this.save();
       this.memory.saveHistory();
+      // ★ 沉默不等于没听见。
+      //   原来这里直接 return，scheduleExtraction 永远不执行 ——
+      //   她每次选择不回复，你那句话就被永久丢掉。
+      //   实测：冒烟测试「抽取到 3 条事实，实际 2 条」就是这么来的。
+      this.scheduleExtraction(userText, "");
       return [];
     }
 

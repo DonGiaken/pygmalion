@@ -80,6 +80,9 @@ const server = createServer((req, res) => {
     if (system.includes("记忆抽取器")) {
       kind = "extract";
       content = extractReply(lastUser);
+      // 诊断：打印这次返回了几条事实、匹配到哪句
+      const parsed = JSON.parse(content);
+      console.log(`[mock]   extract → ${parsed.facts.length} 条  ← ${lastUser.slice(0, 40).replace(/\n/g, " ")}`);
     } else if (system.includes("自我描述")) {
       kind = "narrative";
       content = "最近话少了一些。\n他没再提那件事，我也没问。\n其实有点在意。\n就这样吧。";
