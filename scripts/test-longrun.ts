@@ -13,6 +13,7 @@
  * 全部不需要 API key。
  */
 
+import { describeEnergy, energyAt } from "../src/state.ts";
 import {
   applyAgentTurn,
   applyDecay,
@@ -270,6 +271,59 @@ console.log("\n── 跨会话：放置三年后打开会怎样 ──");
   console.log(`    重新联系后，退缩 ${w0.toFixed(2)} → ${a.withdrawal.toFixed(2)} 用了 ${recovery} 轮`);
   if (recovery > 0 && recovery <= 30) ok("回来之后能回暖（不是永久死结）");
   else bad("回来之后能回暖", `用了 ${recovery} 轮`);
+}
+
+// ---------------------------------------------------------------- 精力曲线
+
+console.log("\n── 精力曲线：作息是否合理 ──");
+{
+  const at = (h: number) => new Date(2026, 10, 24, h, 0, 0);
+
+  // 边界：全天都不越界
+  let bad1 = 0;
+  for (const c of ["morning", "night"] as const) {
+    for (let h = 0; h < 24; h++) {
+      const e = energyAt(at(h), c);
+      if (!within(e, 0, 1)) bad1++;
+    }
+  }
+  if (bad1 === 0) ok("两种作息 24 小时都在 [0,1]");
+  else bad("两种作息 24 小时都在 [0,1]", `${bad1} 次越界`);
+
+  // 晨型：上午高、深夜低
+  const m10 = energyAt(at(10), "morning");
+  const m2 = energyAt(at(2), "morning");
+  if (m10 > 0.8 && m2 < 0.1) ok(`晨型上午高深夜低（10h ${m10.toFixed(2)} / 2h ${m2.toFixed(2)}）`);
+  else bad("晨型上午高深夜低", `10h ${m10.toFixed(2)} / 2h ${m2.toFixed(2)}`);
+
+  // 夜型：深夜高、清晨低
+  const n22 = energyAt(at(22), "night");
+  const n7 = energyAt(at(7), "night");
+  if (n22 > 0.85 && n7 < 0.1) ok(`夜型深夜高清晨低（22h ${n22.toFixed(2)} / 7h ${n7.toFixed(2)}）`);
+  else bad("夜型深夜高清晨低", `22h ${n22.toFixed(2)} / 7h ${n7.toFixed(2)}`);
+
+  // 整点插值不能跳变
+  let maxJump = 0;
+  for (let h = 0; h < 23; h++) {
+    const a = energyAt(new Date(2026, 10, 24, h, 59, 0), "night");
+    const b = energyAt(new Date(2026, 10, 24, h + 1, 0, 0), "night");
+    maxJump = Math.max(maxJump, Math.abs(a - b));
+  }
+  if (maxJump < 0.05) ok(`整点过渡平滑（最大跳变 ${maxJump.toFixed(3)}）`);
+  else bad("整点过渡平滑", `跳变 ${maxJump.toFixed(3)}`);
+
+  // 漂移：应该整体移动
+  const base = energyAt(at(10), "morning");
+  const drifted = energyAt(at(10), "morning", 3);
+  if (Math.abs(base - drifted) > 0.1) ok("driftHours 会让曲线移动");
+  else bad("driftHours 会让曲线移动", `${base.toFixed(2)} vs ${drifted.toFixed(2)}`);
+
+  // describeEnergy 在不同档位应给出不同指引
+  const d1 = describeEnergy(0.1);
+  const d2 = describeEnergy(0.5);
+  const d3 = describeEnergy(0.9);
+  if (d1 !== d2 && d2 !== d3) ok("不同精力档给出不同指引");
+  else bad("不同精力档给出不同指引", "有重复");
 }
 
 console.log(`\n════════════════════════════`);

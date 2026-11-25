@@ -98,6 +98,16 @@ const COMMANDS: Record<string, Command> = {
     summary: "长跑边界测试（12 项）：2000 轮后状态是否越界、队列是否膨胀",
     note: "抓到过亲密度 17 小时顶满的问题",
   },
+  memory: {
+    script: "test-memory.ts",
+    summary: "记忆单元测试（20 项）：去重 / 改口标记 / 遗忘 / 持久化 / 检索",
+    note: "318 行的逻辑一直只有间接断言",
+  },
+  coverage: {
+    script: "check-coverage.ts",
+    summary: "列出从没在任何测试里出现过的源文件（--changed 只看最近一次提交）",
+    note: "不是覆盖率，是「缺单元断言」清单",
+  },
   unit: {
     script: "test-mira.ts",
     summary: "Mira 单元测试（43 项，纯函数，秒级，不需要任何 key）",
