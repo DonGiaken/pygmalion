@@ -192,6 +192,8 @@ export class Session {
   lastTurnSilent = false;
   /** 上一轮采样出的目标字数（调试用） */
   lastTurnTargetChars = 0;
+  /** 上一轮是否命中"不打标点"（调试用） */
+  lastTurnBare = false;
   /** 余念统计：尝试 / 有效 / 被判无 */
   afterthoughtStats = { attempts: 0, valid: 0, discarded: 0 };
   /** 余念：没当场说出来的后续想法 */
@@ -488,6 +490,7 @@ export class Session {
     const forced = process.env["PYGMALION_FORCE_CHARS"];
     if (forced) sample.sentenceChars = Number(forced);
     this.lastTurnTargetChars = sample.sentenceChars;
+    this.lastTurnBare = sample.barePunctuation;
 
     // ★ 余念：到点且掷中，就让她说自己的事，不必回应这句
     this.mind = tickMind(this.mind, now);
