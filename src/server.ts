@@ -16,6 +16,8 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import { join } from "node:path";
 
 import { mirrorLine, shouldMirror } from "./mirror.ts";
+import { buildMiraProfile, generateAsMira, sampleNoPunct, sampleTargetChars } from "./mira.ts";
+import type { StyledMessage } from "./style.ts";
 import { networkInterfaces } from "node:os";
 
 import { readLlmConfig } from "./llm.ts";
@@ -126,8 +128,11 @@ async function pushMessages(messages: string[], proactive = false): Promise<void
 async function handleSend(req: IncomingMessage, res: ServerResponse): Promise<void> {
   const raw = await readBody(req);
   let text = "";
+  let mode = "virgo";
   try {
-    text = String((JSON.parse(raw) as { text?: unknown }).text ?? "").trim();
+    const body = JSON.parse(raw) as { text?: unknown; mode?: unknown };
+    text = String(body.text ?? "").trim();
+    mode = String(body.mode ?? "virgo");
   } catch {
     json(res, 400, { error: "请求体不是合法 JSON" });
     return;
@@ -137,6 +142,35 @@ async function handleSend(req: IncomingMessage, res: ServerResponse): Promise<vo
     json(res, 400, { error: "空消息" });
     return;
   }
+
+  // ── 镜子模式：用你自己的说话方式回应你 ──
+  if (mode === "mira") {
+    const mira = loadMira();
+    if (!mira.ready) {
+      json(res, 200, { ok: false, reason: mira.reason });
+      return;
+    }
+    json(res, 202, { ok: true });
+    try {
+      push("typing", { on: true });
+      const out = await generateAsMira(llm, mira.profile, text, {
+        temperature: 1.0,
+        targetChars: sampleTargetChars(mira.profile.features, mira.profile.lengths),
+        noPunct: sampleNoPunct(mira.profile.features),
+      });
+      push("typing", { on: false });
+      if (out.length === 0) {
+        push("problem", { message: "镜子这次没有输出" });
+        return;
+      }
+      for (const m of out) push("message", { text: m, mira: true });
+    } catch (error) {
+      push("typing", { on: false });
+      push("problem", { message: (error as Error).message });
+    }
+    return;
+  }
+
   if (session.isBusy) {
     json(res, 409, { error: "她还在说上一条" });
     return;
@@ -206,6 +240,33 @@ function recentUserMessages(n: number): string[] {
     if (turn.role === "user") out.push(turn.content);
   }
   return out.slice(-n);
+}
+
+/**
+ * Mira 档案 —— 启动时用本地语料建一次。
+ *
+ * ★ 没有语料就没有镜子。宁可没有，也不要给一个错的镜子（沿用 /api/mirror 的原则）。
+ */
+type MiraState =
+  | { ready: true; profile: ReturnType<typeof buildMiraProfile>; facet: string }
+  | { ready: false; reason: string };
+
+let miraState: MiraState | null = null;
+
+function loadMira(): MiraState {
+  if (miraState) return miraState;
+  const corpus = loadCorpus();
+  if (corpus.length < 30) {
+    miraState = {
+      ready: false,
+      reason: `语料不够（${corpus.length} 条，至少 30 条）。把对话记录放到 mira/corpus.jsonl。`,
+    };
+    return miraState;
+  }
+  const styled: StyledMessage[] = corpus.map((content) => ({ role: "user" as const, content }));
+  const profile = buildMiraProfile(styled, "all", 10);
+  miraState = { ready: true, profile, facet: "all" };
+  return miraState;
 }
 
 const server = createServer((req, res) => {

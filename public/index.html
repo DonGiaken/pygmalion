@@ -208,6 +208,7 @@
   <i class="dot"></i>
   <span class="name" id="name">…</span>
   <span class="meta" id="meta"></span>
+  <button id="mode" title="切换：跟她说话 / 跟自己的残像说话">她</button>
   <button id="toggle">状态</button>
 </header>
 
@@ -247,11 +248,17 @@
     }
   }
 
-  function addBubble(text, role, proactive) {
+  function addBubble(text, role, proactive, mira) {
     const row = document.createElement("div");
     row.className = "row " + role;
     const bubble = document.createElement("div");
-    bubble.className = "bubble" + (proactive ? " proactive" : "");
+    // 镜子说的话用虚线和略低的透明度，一眼能分开"她"和"我"
+    bubble.className =
+      "bubble" + (proactive ? " proactive" : "") + (mira ? " mira" : "");
+    if (mira) {
+      bubble.style.borderStyle = "dashed";
+      bubble.style.opacity = "0.85";
+    }
     bubble.textContent = text;
     row.appendChild(bubble);
     log.appendChild(row);
@@ -291,8 +298,15 @@
       const res = await fetch("/api/send", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ text }),
+        body: JSON.stringify({ text, mode }),
       });
+      // 镜子没有语料时，服务端返回 200 + ok:false
+      const bodyPeek = await res.clone().json().catch(() => ({}));
+      if (bodyPeek && bodyPeek.ok === false) {
+        addSys(bodyPeek.reason || "镜子还建不起来", true);
+        setBusy(false);
+        return;
+      }
       if (!res.ok && res.status !== 202) {
         const body = await res.json().catch(() => ({}));
         addSys(body.error || ("请求失败 " + res.status), true);
@@ -416,10 +430,22 @@
       }
     }
 
+    // ── 模式：她 / 我（镜子）──
+    //   "跟自己的残像说话"不是另一个助手，它的目标不是有用，
+    //   是让你看见自己怎么说话（docs/mira-spec.md §1）。
+    let mode = "virgo";
+    const modeBtn = document.getElementById("mode");
+    modeBtn.addEventListener("click", () => {
+      mode = mode === "virgo" ? "mira" : "virgo";
+      modeBtn.textContent = mode === "virgo" ? "她" : "我";
+      modeBtn.style.opacity = mode === "virgo" ? "1" : "0.7";
+      addSys(mode === "virgo" ? "切回她了" : "现在是镜子：她用你的方式说话");
+    });
+
     es.addEventListener("message", (e) => {
       const d = JSON.parse(e.data);
       if (d.proactive && d.first) addSys("她先开口了");
-      addBubble(d.text, "agent", !!d.proactive);
+      addBubble(d.text, "agent", !!d.proactive, !!d.mira);
       turnCount++;
       maybeMirror();
     });
