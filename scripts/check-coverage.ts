@@ -26,6 +26,7 @@ const TEST_FILES = [
   "scripts/test-memory.ts",
   "scripts/test-persona.ts",
   "scripts/test-prompt.ts",
+  "scripts/test-impression.ts",
 ];
 
 function listSources(): string[] {

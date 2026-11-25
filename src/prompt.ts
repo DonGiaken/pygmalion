@@ -161,6 +161,8 @@ export interface PromptContext {
   turnDirective?: string;
   /** 到点的余念：这轮可能不回应他，直接说这件事 */
   spill?: string;
+  /** 她在外面看到的（只有印象，没有原文） */
+  impressions?: string;
 }
 
 export function buildSystemPrompt(context: PromptContext): string {
@@ -209,6 +211,12 @@ export function buildSystemPrompt(context: PromptContext): string {
 
   if (context.turnDirective) {
     blocks.push("", "---", "", context.turnDirective);
+  }
+
+  // 外部见闻：放在记忆之前、权重很低。
+  // spec §2.2 —— 外部只能轻轻影响状态，不能改变她是谁。
+  if (context.impressions) {
+    blocks.push("", "---", "", context.impressions);
   }
 
   if (context.spill) {

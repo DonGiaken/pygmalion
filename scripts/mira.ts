@@ -108,6 +108,16 @@ const COMMANDS: Record<string, Command> = {
     summary: "上下文组装测试（18 项）：记忆归属 / 条件块 / 空记忆提示",
     note: "含「我失眠」那个真实 bug 的回归守卫",
   },
+  social: {
+    script: "social-read.ts",
+    summary: "让她出去看一圈，留下印象（B 站热门 + 真实评论）",
+    note: "加 --dry 只看不存；--source=hackernews 换源",
+  },
+  impression: {
+    script: "test-impression.ts",
+    summary: "印象层单元测试（11 项）：detail 为空 / 衰减 / 情绪上限",
+    note: "外部输入只影响情绪，永不写事实——这条有守卫",
+  },
   persona: {
     script: "test-persona.ts",
     summary: "人格生成器单元测试（21 项）：确定性 / 分布 / 取值范围 / 渲染",

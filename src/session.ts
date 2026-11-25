@@ -25,6 +25,11 @@ import {
   saveAffect,
   shouldReachOut,
 } from "./affect.ts";
+import {
+  aggregateMoodDelta,
+  describeImpressions,
+  loadImpressions,
+} from "./impression.ts";
 import { Extractor, generateSelfNarrative } from "./extract.ts";
 import {
   loadBehavior,
@@ -238,6 +243,14 @@ export class Session {
     this.archived = this.memory.applyForgetting(now);
 
     this.behavior = loadBehavior(personaDir(personaId));
+    // ★ 外部见闻：只在会话开始时施加一次极小的情绪偏移。
+    //   每轮都施加会累积，那就不是"轻轻影响"了。
+    //   spec §2.2：外部互动只能写 state，永远不写 identity / facts。
+    const impressions = loadImpressions(this.memoryDir);
+    if (impressions.length > 0) {
+      const delta = aggregateMoodDelta(impressions, now);
+      if (delta !== 0) this.affect = applyMoodDelta(this.affect, delta);
+    }
     this.mind = tickMind(loadMind(this.memoryDir), now);
     saveMind(this.memoryDir, this.mind);
     this.extractor = new Extractor(llm);
@@ -563,6 +576,7 @@ export class Session {
       // ★ 溢出轮不注入常规倾向：那份"本轮不必"里会写着"不必说自己的事"，
       //   和溢出指令直接打架，模型会听前者。
       turnDirective: spill ? undefined : renderDirective(sample, this.behavior),
+      impressions: describeImpressions(loadImpressions(this.memoryDir), now),
       spill: spill ? spill.text : undefined,
     });
 
