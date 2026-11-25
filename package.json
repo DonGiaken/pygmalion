@@ -8,7 +8,8 @@
     "chat": "node --env-file=.env --experimental-strip-types src/index.ts",
     "new-persona": "node --experimental-strip-types src/new-persona.ts",
     "typecheck": "tsc --noEmit",
-    "web": "node --env-file=.env --experimental-strip-types src/server.ts"
+    "web": "node --env-file=.env --experimental-strip-types src/server.ts",
+    "mira": "node --experimental-strip-types scripts/mira.ts"
   },
   "devDependencies": {
     "@types/node": "^22.10.2",

@@ -240,3 +240,66 @@ src/
 - 「皮格马利翁效应」（罗森塔尔与雅各布森，1968）
 - IPIP 大五人格题库：[ipip.ori.org](https://ipip.ori.org/)
 - 中国神话对照：女娲造人、画中人母题、《聊斋志异·画壁》、《列子·汤问》偃师造倡
+
+---
+
+## 怎么用
+
+### 聊天
+
+```bash
+pnpm web      # 网页：http://127.0.0.1:8787
+pnpm chat     # 命令行
+```
+
+网页里每 6 轮会出现一句**照见**（淡的斜体 `〔…〕`），
+把你自己最近的变化还给你 —— 不评分，只说你比平时短了/长了/少提问了。
+
+### Mira：你自己的残像
+
+先在 `mira/corpus.jsonl` 放一份对话记录（默认已 gitignore）。
+格式是 DSH 会话的 JSONL；也可以用 `scripts/mira-profile.ts` 支持的简化格式。
+
+```bash
+pnpm mira                       # 列出所有命令
+pnpm mira facets mira/corpus.jsonl   # 你有哪些说话切面
+pnpm mira chat   mira/corpus.jsonl --half=all --facet=emotional
+```
+
+### 一次典型的测量流程
+
+```bash
+# 1. 你有哪些切面，差异多大
+pnpm mira facets mira/corpus.jsonl
+
+# 2. 你和你自己差多少（判别的噪声地板）
+pnpm mira floor  mira/corpus.jsonl --n=10
+
+# 3. 残像离你多远（确定性指标，越低越像）
+pnpm mira score  mira/corpus.jsonl --n=30
+
+# 4. Virgo 像不像人（动态范围 + 标点）
+PYGMALION_NOW="2026-11-24T15:00:00" pnpm mira virgo --turns=30
+
+# 5. 余念通道有没有在工作
+pnpm mira afterthought --turns=10
+```
+
+### 已知的数字（2026-11）
+
+| 项 | 值 | 说明 |
+|---|---|---|
+| 残像分布偏移 | **32%** | 首次 67%；<25% 算像 |
+| 噪声地板 | **60%** | 你跨时间认出自己 |
+| 切面间长度跨度 | **6.8×** | 情绪 189 字 / 闲聊 28 字 |
+| Virgo 动态范围 | **2.3–3.7** | 真人 5.7 |
+| Virgo 句号率 | **63–86%** | 真人 61% |
+| Virgo 无标点率 | **14–31%** | 真人 24% |
+
+### 测量时容易踩的坑（都是实际踩过的）
+
+- **不锚定时间就测** —— 她是夜型，半夜的长度只有白天一半。用 `PYGMALION_NOW`
+- **两边样本量不对齐就比** —— 分布型指标全部受此影响
+- **n 太小** —— 14 轮时同一配置能跑出 27% 和 47%
+- **异步副作用没等落地就断言** —— 余念读盘读到的"少"是自己的时序问题
+- **LLM 当裁判** —— 实测自洽率只有 50%，且有"永远说不同"的偏见

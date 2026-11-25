@@ -1,0 +1,143 @@
+/**
+ * Mira 统一入口。
+ *
+ * 十二轮下来脚本散成十几个，过两周自己都记不住哪个干什么。
+ * 这里只做分发，不重写任何逻辑 —— 出问题好定位。
+ *
+ * 用法：
+ *   pnpm mira                 # 列出所有命令
+ *   pnpm mira <命令> [参数]   # 转给对应脚本
+ */
+
+import { spawnSync } from "node:child_process";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const HERE = dirname(fileURLToPath(import.meta.url));
+const ROOT = join(HERE, "..");
+
+interface Command {
+  script: string;
+  summary: string;
+  /** 是否需要传语料路径 */
+  needsCorpus?: boolean;
+  note?: string;
+}
+
+const COMMANDS: Record<string, Command> = {
+  // ── 看自己 ──
+  profile: {
+    script: "mira-profile.ts",
+    summary: "提取你的风格特征（长度/标点/英文比例/高频词）",
+    needsCorpus: true,
+  },
+  facets: {
+    script: "mira-facets.ts",
+    summary: "按说话状态切分：情绪 / 技术 / 闲聊，看每面长什么样",
+    needsCorpus: true,
+  },
+  chat: {
+    script: "mira-chat.ts",
+    summary: "和你的残像对话（可加 --half=all --facet=emotional）",
+    needsCorpus: true,
+  },
+
+  // ── 量保真 ──
+  score: {
+    script: "mira-score.ts",
+    summary: "分布级偏移打分（确定性；越低越像）",
+    needsCorpus: true,
+    note: "首次基线 67%，当前 32%",
+  },
+  floor: {
+    script: "mira-floor.ts",
+    summary: "噪声地板：你跨时间认出自己的判对率",
+    needsCorpus: true,
+    note: "实测 60% —— 生成文本低于它才算分不出来",
+  },
+  l1: {
+    script: "mira-l1.ts",
+    summary: "L1 归属判别的交叉验证（已知是长度检测器）",
+    needsCorpus: true,
+    note: "AUC 0.983 是假象，见 docs/mira-spec.md §5.1.1",
+  },
+  eval: {
+    script: "mira-eval.ts",
+    summary: "L2 成对判别（已知裁判自洽率仅 50%）",
+    needsCorpus: true,
+    note: "单条粒度噪声大，结论以 score 为准",
+  },
+
+  // ── 量 Virgo ──
+  virgo: {
+    script: "virgo-humanlike.ts",
+    summary: "Virgo 的像人程度（动态范围 + 标点 + 长目标达标率）",
+    note: "建议加 PYGMALION_NOW 锚定时间，否则半夜测得只有一半",
+  },
+  afterthought: {
+    script: "virgo-afterthought.ts",
+    summary: "余念通道：生成率、溢出率、引文准确性",
+  },
+
+  // ── 一起用 ──
+  together: {
+    script: "together.ts",
+    summary: "Virgo 陪着 + Mira 照见（命令行版）",
+    needsCorpus: true,
+  },
+
+  // ── 自检 ──
+  check: {
+    script: "check-behavior.ts",
+    summary: "验证 behavior.json 的概率与实测频率一致",
+  },
+};
+
+function printHelp(): void {
+  console.log("Mira 统一入口\n");
+  console.log("用法：pnpm mira <命令> [参数]\n");
+  console.log("命令：");
+  const width = Math.max(...Object.keys(COMMANDS).map((k) => k.length));
+  for (const [name, cmd] of Object.entries(COMMANDS)) {
+    console.log(`  ${name.padEnd(width)}  ${cmd.summary}`);
+    if (cmd.note) console.log(`  ${" ".repeat(width)}  ↳ ${cmd.note}`);
+  }
+  console.log("\n需要语料的命令：第一个参数传 JSONL 路径。");
+  console.log("例如：pnpm mira facets mira/corpus.jsonl");
+}
+
+function main(): void {
+  const [name, ...rest] = process.argv.slice(2);
+
+  if (!name || name === "help" || name === "--help" || name === "-h") {
+    printHelp();
+    return;
+  }
+
+  const cmd = COMMANDS[name];
+  if (!cmd) {
+    console.error(`没有这个命令：${name}\n`);
+    printHelp();
+    process.exitCode = 1;
+    return;
+  }
+
+  if (cmd.needsCorpus) {
+    const hasCorpus = rest.some((a) => !a.startsWith("--"));
+    if (!hasCorpus) {
+      console.error(`${name} 需要语料路径。\n例如：pnpm mira ${name} mira/corpus.jsonl`);
+      process.exitCode = 1;
+      return;
+    }
+  }
+
+  const target = join(HERE, cmd.script);
+  const result = spawnSync(
+    process.execPath,
+    ["--env-file=.env", "--experimental-strip-types", target, ...rest],
+    { stdio: "inherit", cwd: ROOT },
+  );
+  process.exitCode = result.status ?? 1;
+}
+
+main();
