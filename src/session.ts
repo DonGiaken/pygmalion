@@ -624,7 +624,12 @@ export class Session {
     this.messages.push({ role: "assistant", content: reply });
 
     const raw = splitMessages(reply);
-    if (raw.length === 0) return [];
+    if (raw.length === 0) {
+      // ★ 模型偶尔会返回空。这时候同样不能丢抽取 ——
+      //   和沉默路径是同一个坑：提前返回必须先把该做的事做完。
+      this.scheduleExtraction(userText, "");
+      return [];
+    }
     // ★ 兑现采样出的条数：模型只写一行时按句子切开
     let result = enforceMessageCount(raw, sample.messageCount);
 

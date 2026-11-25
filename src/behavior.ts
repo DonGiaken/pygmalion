@@ -251,7 +251,8 @@ export function sampleTurn(
   }
 
   // --- 沉默：一旦命中，本轮不发任何消息 ---
-  if (acts.silence) {
+  // 测试钩子：强制沉默，用来验证"沉默时也不能丢抽取"
+  if (acts.silence || process.env["PYGMALION_FORCE_SILENCE"] === "1") {
     return {
       acts,
       probabilities,

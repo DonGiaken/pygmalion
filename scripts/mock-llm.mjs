@@ -94,6 +94,10 @@ const server = createServer((req, res) => {
     } else if (system.includes("这次是你先开口的")) {
       kind = "proactive";
       content = "在干嘛";
+    } else if (lastUser.includes("__EMPTY__")) {
+      // 测试用：触发"模型返回空字符串"这条路径
+      kind = "chat-empty";
+      content = "";
     } else {
       kind = "chat";
       const reply = CHAT_REPLIES[chatCursor % CHAT_REPLIES.length] ?? "嗯";

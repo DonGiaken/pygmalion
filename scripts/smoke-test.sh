@@ -272,14 +272,41 @@ check "A 人格记住了团子" "$A_HAS" "1"
 check "B 人格没有串味" "$B_HAS" "0"
 rm -rf "$NEW_PERSONA"
 
+
 echo
-echo "── 12. 测试隔离 ──"
+echo "── 12. 不回复时也不能丢抽取（三条丢失路径）──"
+# 这三个 bug 都藏了两轮才被发现，而且都伪装成"测试偶发失败"。
+# 共同形状：提前返回之前忘了把该做的事做完。
+LOSS_PERSONA="_smoke_loss"
+rm -rf "$LOSS_PERSONA"
+node --experimental-strip-types src/new-persona.ts "$LOSS_PERSONA" --seed=3 --force > /dev/null 2>&1
+
+# 路径 A：她选择沉默
+printf '我叫Giaken，养了一只叫团子的猫\n/exit\n' | \
+  PYGMALION_PERSONA="$LOSS_PERSONA" PYGMALION_FORCE_SILENCE=1 \
+  LLM_BASE_URL=http://127.0.0.1:8899/v1 LLM_API_KEY=test LLM_MODEL=mock PYGMALION_DELAY=0 \
+  node --experimental-strip-types src/index.ts > /dev/null 2>&1
+A="$(grep -c 团子 "$LOSS_PERSONA/memory/facts.jsonl" 2>/dev/null)"; A="${A:-0}"
+check "沉默时仍然抽取了记忆" "$A" "1"
+
+# 路径 B：模型返回空字符串
+rm -rf "$LOSS_PERSONA/memory"
+printf '我叫Giaken，养了一只叫团子的猫 __EMPTY__\n/exit\n' | \
+  PYGMALION_PERSONA="$LOSS_PERSONA" \
+  LLM_BASE_URL=http://127.0.0.1:8899/v1 LLM_API_KEY=test LLM_MODEL=mock PYGMALION_DELAY=0 \
+  node --experimental-strip-types src/index.ts > /dev/null 2>&1
+B="$(grep -c 团子 "$LOSS_PERSONA/memory/facts.jsonl" 2>/dev/null)"; B="${B:-0}"
+check "模型返回空时仍然抽取" "$B" "1"
+rm -rf "$LOSS_PERSONA"
+
+echo
+echo "── 13. 测试隔离 ──"
 VIRGO_FACTS_AFTER="$(cat virgo/memory/facts.jsonl 2>/dev/null | shasum | cut -d' ' -f1)"
 check "没有污染 virgo/memory" "$VIRGO_FACTS_AFTER" "$VIRGO_FACTS_BEFORE"
 rm -rf "$SMOKE_PERSONA"
 
 echo
-echo "── 13. 类型安全 ──"
+echo "── 14. 类型安全 ──"
 if pnpm typecheck > /dev/null 2>&1; then ok "tsc 无错误"; else bad "tsc 报错"; fi
 
 echo
