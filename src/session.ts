@@ -138,8 +138,23 @@ export function splitMessages(raw: string): string[] {
 }
 
 /** 她"看到消息、想一下"的时间。精力越低越慢。 */
-export function thinkDelayMs(energy: number): number {
-  return 400 + (1 - energy) * 2600;
+/**
+ * "看到消息、想一下"的时间。
+ *
+ * ★ 必须和**要说的内容量**有关。
+ *   原来只跟精力有关（固定 400 + (1-energy)*2600 ≈ 3 秒），
+ *   结果是回一个"在"也要等 3.75 秒 —— 那是很明显的机器感。
+ *   真人回一个字是 1 秒，回一段话才是 5 秒。
+ *
+ *   实测（第 36 轮）：感知延迟 p50 4.82s，其中 70% 是这个模拟延迟，
+ *   而不是真实的模型调用（p50 1.33s）。
+ */
+export function thinkDelayMs(energy: number, replyChars = 20): number {
+  // 基础思考：精力越低越慢（午饭后、临睡前反应慢是真的）
+  const base = 280 + (1 - energy) * 900;
+  // 内容越长需要组织的时间越多，但有上限
+  const composing = Math.min(2600, replyChars * 45);
+  return Math.round(base + composing);
 }
 
 /** 两条消息之间的间隔，约等于打字时间 */

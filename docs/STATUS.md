@@ -29,6 +29,7 @@ pnpm mira prompt           # 18 项 上下文组装
 pnpm mira persona          # 21 项 人格生成
 pnpm mira longrun          # 23 项 长跑边界
 pnpm mira coverage         # 哪些源文件从没被测试碰过
+pnpm mira latency          # 端到端延迟（调用 vs 模拟延迟）
 ```
 
 **测试全部不需要 API key**（用内置 mock）。
@@ -83,6 +84,7 @@ pnpm mira coverage         # 哪些源文件从没被测试碰过
 | 长目标达标率 | 86–100% | — | 强制 90 字，7 轮 |
 | 余念生成率 | ≈ attemptRate（0.8） | — | 丢弃率接近 0 |
 | 余念溢出率 | 100% | — | 到点后必然说出 |
+| **感知延迟** p50 | **4.5s** | — | 含模拟延迟；LLM 调用本身 1.7s |
 
 ### 时间维度
 

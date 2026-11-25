@@ -102,7 +102,7 @@ async function pushMessages(messages: string[], proactive = false): Promise<void
   const energy = session.energyNow();
 
   push("typing", { on: true });
-  if (SIMULATE_DELAY) await sleep(thinkDelayMs(energy));
+  if (SIMULATE_DELAY) await sleep(thinkDelayMs(energy, messages.join("").length));
 
   for (const [index, message] of messages.entries()) {
     if (index > 0 && SIMULATE_DELAY) {

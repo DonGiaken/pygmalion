@@ -35,7 +35,7 @@ async function printAsHuman(messages: string[]): Promise<void> {
     return;
   }
 
-  await sleep(thinkDelayMs(session.energyNow()));
+  await sleep(thinkDelayMs(session.energyNow(), messages.join("").length));
   for (const [index, message] of messages.entries()) {
     if (index > 0) await sleep(interMessageDelayMs(message));
     stdout.write(`\n${message}\n`);

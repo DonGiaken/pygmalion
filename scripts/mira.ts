@@ -98,6 +98,11 @@ const COMMANDS: Record<string, Command> = {
     summary: "长跑边界测试（12 项）：2000 轮后状态是否越界、队列是否膨胀",
     note: "抓到过亲密度 17 小时顶满的问题",
   },
+  latency: {
+    script: "measure-latency.ts",
+    summary: "端到端延迟：LLM 调用 vs 模拟延迟，各自占多少",
+    note: "实测模拟延迟曾占 70%，且与内容长短无关",
+  },
   prompt: {
     script: "test-prompt.ts",
     summary: "上下文组装测试（18 项）：记忆归属 / 条件块 / 空记忆提示",

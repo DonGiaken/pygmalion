@@ -13,6 +13,7 @@
  * 全部不需要 API key。
  */
 
+import { thinkDelayMs } from "../src/session.ts";
 import { describeEnergy, energyAt } from "../src/state.ts";
 import {
   applyAgentTurn,
@@ -324,6 +325,36 @@ console.log("\n── 精力曲线：作息是否合理 ──");
   const d3 = describeEnergy(0.9);
   if (d1 !== d2 && d2 !== d3) ok("不同精力档给出不同指引");
   else bad("不同精力档给出不同指引", "有重复");
+}
+
+// ---------------------------------------------------------------- 延迟
+
+console.log("\n── 模拟延迟：必须随内容长短变化 ──");
+{
+  // 回归：原来 thinkDelayMs 只看精力，回一个"在"也要等 3.75 秒。
+  // 实测感知延迟 p50 4.82s，其中 70% 是这个模拟延迟。
+  const short = thinkDelayMs(0.8, 2);
+  const mid = thinkDelayMs(0.8, 30);
+  const long = thinkDelayMs(0.8, 120);
+
+  if (short < mid && mid < long) ok(`随字数递增（${short} / ${mid} / ${long} ms）`);
+  else bad("随字数递增", `${short} / ${mid} / ${long}`);
+
+  // 短回复要够快：真人回一个字大约 1–2 秒（这里只算模拟部分）
+  if (short < 1500) ok(`短回复的思考时间 < 1.5s（${short}ms）`);
+  else bad("短回复的思考时间 < 1.5s", `${short}ms`);
+
+  // 长回复也要有上限，不能无限涨
+  if (long <= 3600) ok(`长回复有上限（${long}ms）`);
+  else bad("长回复有上限", `${long}ms`);
+
+  // 精力低时可以更慢，但不能慢到离谱
+  const tired = thinkDelayMs(0.1, 30);
+  const fresh = thinkDelayMs(1.0, 30);
+  if (tired > fresh) ok("精力低时更慢");
+  else bad("精力低时更慢", `${tired} vs ${fresh}`);
+  if (tired < 6000) ok(`最慢也不超过 6s（${tired}ms）`);
+  else bad("最慢不超过 6s", `${tired}ms`);
 }
 
 console.log(`\n════════════════════════════`);
