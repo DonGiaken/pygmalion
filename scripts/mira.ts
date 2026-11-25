@@ -10,7 +10,8 @@
  */
 
 import { spawnSync } from "node:child_process";
-import { dirname, join } from "node:path";
+import { existsSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -133,9 +134,22 @@ function main(): void {
   }
 
   if (cmd.needsCorpus) {
-    const hasCorpus = rest.some((a) => !a.startsWith("--"));
-    if (!hasCorpus) {
+    const corpusArg = rest.find((a) => !a.startsWith("--"));
+    if (!corpusArg) {
       console.error(`${name} 需要语料路径。\n例如：pnpm mira ${name} mira/corpus.jsonl`);
+      process.exitCode = 1;
+      return;
+    }
+    // ★ 提前挡住"文件不存在"。
+    //   否则会抛一段 Node 堆栈，新用户完全不知道该怎么办。
+    const full = resolve(ROOT, corpusArg);
+    if (!existsSync(full)) {
+      console.error(
+        `找不到语料文件：${corpusArg}\n\n` +
+          `把一份对话记录放到 mira/corpus.jsonl —— 它是你的私人数据，\n` +
+          `已经在 .gitignore 里，不会被提交，也不会被上传到任何地方。\n\n` +
+          `支持的格式见 README 的「Mira：你自己的残像」一节。`,
+      );
       process.exitCode = 1;
       return;
     }
@@ -143,12 +157,17 @@ function main(): void {
 
   const target = join(HERE, cmd.script);
 
+  // ★ --env-file 只在文件存在时才传。
+  //   新克隆没有 .env，而 unit / check 这类命令根本不需要 API key ——
+  //   硬传会让它们以 "not found" 崩掉（实测 exit code 9）。
+  const envArgs = existsSync(join(ROOT, ".env")) ? ["--env-file=.env"] : [];
+
   // shell 脚本直接交给 bash，不用 node 跑
   const result = target.endsWith(".sh")
     ? spawnSync("bash", [target, ...rest], { stdio: "inherit", cwd: ROOT })
     : spawnSync(
         process.execPath,
-        ["--env-file=.env", "--experimental-strip-types", target, ...rest],
+        [...envArgs, "--experimental-strip-types", target, ...rest],
         { stdio: "inherit", cwd: ROOT },
       );
   process.exitCode = result.status ?? 1;

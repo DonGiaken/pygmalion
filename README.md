@@ -245,6 +245,20 @@ src/
 
 ## 怎么用
 
+### 刚克隆下来
+
+```bash
+pnpm install
+cp .env.example .env      # 填 LLM_API_KEY
+
+pnpm typecheck            # 类型检查（含 scripts/ 下 15 个文件）
+pnpm mira unit            # 43 项单元测试，不需要 key ✓
+pnpm mira test            # 38 项端到端冒烟，不需要 key ✓
+```
+
+**单元测试和冒烟测试都不需要 `.env`** —— 它们用内置的 mock 接口。
+只有真正聊天才需要 API key。
+
 ### 聊天
 
 ```bash
