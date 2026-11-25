@@ -10,7 +10,7 @@
  *   每人一份 behavior.json。采样器复用 expression.ts 的启发式与 verbosity 漂移。
  */
 
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { driftVerbosity, looksLikeQuestion, looksNegative } from "./expression.ts";
@@ -92,9 +92,60 @@ export interface TurnSample {
 
 // ---------------------------------------------------------------- 加载
 
+/**
+ * 缺省行为模型。
+ *
+ * ★ 为什么必须有默认值：
+ *   new-persona.ts 生成的新人格不带 behavior.json，
+ *   而 loadBehavior 原来直接抛 ENOENT —— 结果是**每个新生人格一启动就崩**。
+ *   实测冒烟测试 26 项全红，根因就是这里。
+ *
+ *   这些数来自 v1 的 expression.ts 常量，是"老行为"的等价复刻。
+ */
+export function defaultBehavior(): BehaviorSpec {
+  return {
+    schema: 1,
+    id: "default",
+    turn: {
+      // 条数是幂律模型（P(k) ∝ k^-α · e^(-k/κ)），不是离散表
+      messageCount: { alpha: 1.8, cutoff: 12, max: 30 },
+      sentenceChars: {
+        median: 15,
+        sigma: 0.45,
+        min: 3,
+        max: 120,
+        tailP: 0.06,
+        tailScale: 2.4,
+      },
+      barePunctuationRate: 0.1,
+    },
+    acts: {
+      silence: 0.1,
+      askQuestion: 0.18,
+      giveAdvice: 0.06,
+      summarizeUser: 0.02,
+      comfort: 0.55,
+      disagree: 0.12,
+      expressOwnFeeling: 0.25,
+      useEmoji: 0.05,
+      initiateTopic: 0.08,
+      bringOwnThing: 0.22,
+    },
+    modifiers: {},
+    bounds: {},
+    lengthModifiers: {},
+  };
+}
+
 export function loadBehavior(personaDir: string): BehaviorSpec {
   const path = join(personaDir, "behavior.json");
-  return JSON.parse(readFileSync(path, "utf8")) as BehaviorSpec;
+  if (!existsSync(path)) return defaultBehavior();
+  try {
+    return JSON.parse(readFileSync(path, "utf8")) as BehaviorSpec;
+  } catch {
+    // 文件坏了也不该让人格无法启动
+    return defaultBehavior();
+  }
 }
 
 // ---------------------------------------------------------------- 情境判定

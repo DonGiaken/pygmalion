@@ -83,6 +83,11 @@ const server = createServer((req, res) => {
     } else if (system.includes("自我描述")) {
       kind = "narrative";
       content = "最近话少了一些。\n他没再提那件事，我也没问。\n其实有点在意。\n就这样吧。";
+    } else if (system.includes("你在回忆刚才的对话")) {
+      // ★ 余念：测试里一律返回 [无]，保持确定性。
+      //   不处理的话它会落进 chat 分支，吃掉预设回复队列，导致后面全部错位。
+      kind = "afterthought";
+      content = "[无]";
     } else if (system.includes("这次是你先开口的")) {
       kind = "proactive";
       content = "在干嘛";

@@ -87,6 +87,11 @@ const COMMANDS: Record<string, Command> = {
   },
 
   // ── 自检 ──
+  test: {
+    script: "../scripts/smoke-test.sh",
+    summary: "端到端冒烟测试（31 项，不需要 API key）",
+    note: "改完任何东西都应该跑一遍 —— 它抓出过 26 项全红的回归",
+  },
   check: {
     script: "check-behavior.ts",
     summary: "验证 behavior.json 的概率与实测频率一致",
@@ -132,11 +137,15 @@ function main(): void {
   }
 
   const target = join(HERE, cmd.script);
-  const result = spawnSync(
-    process.execPath,
-    ["--env-file=.env", "--experimental-strip-types", target, ...rest],
-    { stdio: "inherit", cwd: ROOT },
-  );
+
+  // shell 脚本直接交给 bash，不用 node 跑
+  const result = target.endsWith(".sh")
+    ? spawnSync("bash", [target, ...rest], { stdio: "inherit", cwd: ROOT })
+    : spawnSync(
+        process.execPath,
+        ["--env-file=.env", "--experimental-strip-types", target, ...rest],
+        { stdio: "inherit", cwd: ROOT },
+      );
   process.exitCode = result.status ?? 1;
 }
 
