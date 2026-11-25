@@ -284,7 +284,7 @@
   ],
   "_lexiconNote": "她反复用的词。真人词汇离散度 0.54，模型 0.87 —— 差就差在不敢重复。",
   "afterthought": {
-    "_note": "attemptRate 是尝试率；约一半的尝试会返回[无]被丢弃，实测有效生成率约为它的一半",
+    "_note": "attemptRate 是尝试率。实测丢弃率接近 0，有效生成率 ≈ attemptRate。（早期注释写「约一半会被丢弃」，那是测试竞态导致的误判，已更正）",
     "attemptRate": 0.8,
     "maxLength": 60
   }
