@@ -305,8 +305,62 @@ VIRGO_FACTS_AFTER="$(cat virgo/memory/facts.jsonl 2>/dev/null | shasum | cut -d'
 check "没有污染 virgo/memory" "$VIRGO_FACTS_AFTER" "$VIRGO_FACTS_BEFORE"
 rm -rf "$SMOKE_PERSONA"
 
+
 echo
-echo "── 14. 类型安全 ──"
+echo "── 14. 镜子模式（mode: mira）──"
+# 回归守卫：web 端 Mira 是后加的，之前完全没有测试覆盖。
+# 注意：第 12 节已经把 $SMOKE_PERSONA 删了，这里必须重建。
+
+TMP_CORPUS="/tmp/pygmalion-smoke-corpus.jsonl"
+rm -rf "$SMOKE_PERSONA"
+node --experimental-strip-types src/new-persona.ts "$SMOKE_PERSONA" --seed=1 --force > /dev/null 2>&1
+
+python3 - "$TMP_CORPUS" <<'PYEOF'
+import json, sys
+lines = []
+msgs = ["这个 api 的端口配错了 我看下日志", "嗯 那就先这样吧",
+        "你说这个模型跑起来要多久", "我下午试了一下 感觉还行"]
+for i in range(40):
+    lines.append(json.dumps({"type": "user/message",
+        "data": {"content": [{"type": "text", "text": msgs[i % len(msgs)]}]}}, ensure_ascii=False))
+open(sys.argv[1], "w", encoding="utf-8").write("\n".join(lines))
+PYEOF
+if [ -s "$TMP_CORPUS" ]; then ok "临时语料已生成"; else bad "临时语料生成失败"; fi
+
+# (a) 语料缺失 → 必须明确拒绝，不能静默失败
+PYGMALION_PERSONA="$SMOKE_PERSONA" \
+  LLM_BASE_URL=http://127.0.0.1:8899/v1 LLM_API_KEY=test LLM_MODEL=mock \
+  PYGMALION_PORT=$((WEB_PORT + 1)) PYGMALION_DELAY=0 MIRA_CORPUS=/nonexistent.jsonl \
+  node --experimental-strip-types src/server.ts > /tmp/pygmalion-smoke-mira-a.log 2>&1 &
+MIRA_A=$!
+sleep 2
+NOCORPUS="$(curl -s -X POST "http://127.0.0.1:$((WEB_PORT + 1))/api/send" \
+  -H 'Content-Type: application/json' -d '{"text":"你好","mode":"mira"}')"
+echo "$NOCORPUS" | grep -q '"ok":false' && ok "无语料时明确拒绝" || bad "无语料时没有明确拒绝 ($NOCORPUS)"
+echo "$NOCORPUS" | grep -q "语料" && ok "提示里说明了原因" || bad "提示里没说原因"
+kill $MIRA_A 2>/dev/null; wait $MIRA_A 2>/dev/null
+
+# (b) 有语料 → SSE 收到带 mira 标记的消息
+PYGMALION_PERSONA="$SMOKE_PERSONA" \
+  LLM_BASE_URL=http://127.0.0.1:8899/v1 LLM_API_KEY=test LLM_MODEL=mock \
+  PYGMALION_PORT=$((WEB_PORT + 2)) PYGMALION_DELAY=0 MIRA_CORPUS="$TMP_CORPUS" \
+  node --experimental-strip-types src/server.ts > /tmp/pygmalion-smoke-mira-b.log 2>&1 &
+MIRA_B=$!
+sleep 2
+curl -sN "http://127.0.0.1:$((WEB_PORT + 2))/api/stream" > /tmp/pygmalion-smoke-mira-sse.txt 2>/dev/null &
+sleep 1
+CODE="$(curl -s -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:$((WEB_PORT + 2))/api/send" \
+  -H 'Content-Type: application/json' -d '{"text":"今天有点累","mode":"mira"}')"
+check "镜子模式返回 202" "$CODE" "202"
+for _ in $(seq 1 60); do
+  grep -q '"mira":true' /tmp/pygmalion-smoke-mira-sse.txt 2>/dev/null && break
+  sleep 0.25
+done
+grep -q '"mira":true' /tmp/pygmalion-smoke-mira-sse.txt && ok "SSE 收到带 mira 标记的消息" || bad "SSE 没收到 mira 消息"
+kill $MIRA_B 2>/dev/null; wait $MIRA_B 2>/dev/null
+rm -f "$TMP_CORPUS"
+
+echo "── 15. 类型安全 ──"
 if pnpm typecheck > /dev/null 2>&1; then ok "tsc 无错误"; else bad "tsc 报错"; fi
 
 echo

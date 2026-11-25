@@ -91,6 +91,10 @@ const server = createServer((req, res) => {
       //   不处理的话它会落进 chat 分支，吃掉预设回复队列，导致后面全部错位。
       kind = "afterthought";
       content = "[无]";
+    } else if (system.includes("你在复现一个人说话的方式")) {
+      // Mira（残像）生成。不消耗 chat 队列，保持确定性。
+      kind = "mira";
+      content = "这个我想过 大概是因为你不太想让别人看见你在意";
     } else if (system.includes("这次是你先开口的")) {
       kind = "proactive";
       content = "在干嘛";

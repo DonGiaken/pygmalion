@@ -22,7 +22,7 @@ pnpm web          # 网页版，http://127.0.0.1:8787
 pnpm chat         # 命令行版
 
 pnpm mira         # 所有测量工具
-pnpm mira test    # 38 项端到端冒烟
+pnpm mira test    # 43 项端到端冒烟
 pnpm mira unit    # 43 项单元
 pnpm mira longrun # 17 项长跑边界
 ```
@@ -77,7 +77,7 @@ pnpm mira longrun # 17 项长跑边界
 
 ## 已验证 / 未验证
 
-**已验证（98 项自动化 + 多轮人工测量）**
+**已验证（103 项自动化 + 多轮人工测量）**
 
 - 记忆抽取、跨会话恢复、归档、人格隔离
 - 沉默 / 纯溢出 / 空回复三条路径都不丢抽取
