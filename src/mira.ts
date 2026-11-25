@@ -60,7 +60,13 @@ export function describeFeatures(f: StyleFeatures): string {
   }
 
   if (f.endQuestion < 0.05) lines.push("很少用问号结尾提问。");
-  if (f.endParticle > 0.1) lines.push(`${pct(f.endParticle)} 的消息以语气词收尾（啊/吧/呢/了/的）。`);
+  // ★ 用拆分后的口径：软化词（吧呢啊）和语法词（了的吗）完全不是一回事。
+  //   混在一起写会让模型以为"少用了/的"就是像，那会把句子写坏。
+  if (f.endSoftening < 0.05) {
+    lines.push("几乎不用「吧 / 呢 / 啊」这类软化词收尾 —— 那是很容易露馅的习惯。");
+  } else {
+    lines.push(`约 ${pct(f.endSoftening)} 的消息会以「吧 / 呢 / 啊」收尾，别多也别少。`);
+  }
 
   // 只有真的存在多条成轮时才写这条，否则是噪声
   if (f.messagesPerTurn.p90 > 1 && f.turns > 1) {
@@ -148,6 +154,7 @@ export function buildMiraProfile(
     mid: [],    // 40–100
     long: [],   // > 100
     bare: [],   // 完全无标点
+    latin: [],  // 含英文（中英混写）
   };
   for (const t of real) {
     const n = t.length;
@@ -156,6 +163,9 @@ export function buildMiraProfile(
     else if (n < 100) buckets["mid"]?.push(t);
     else buckets["long"]?.push(t);
     if (!/[。，,！!？?、；;：:]/.test(t) && n > 3) buckets["bare"]?.push(t);
+    // ★ 中英混写是很强的个人特征：实测该用户 78% 的消息含拉丁字母，
+    //   而生成端只有 57%。均匀抽样会稀释掉这一类，单独分一层。
+    if (/[A-Za-z]/.test(t)) buckets["latin"]?.push(t);
   }
 
   const take = (arr: string[] | undefined, k: number): string[] => {
@@ -164,14 +174,15 @@ export function buildMiraProfile(
     return arr.filter((_, i) => i % step === 0).slice(0, k);
   };
 
-  const per = Math.max(1, Math.floor(exemplarCount / 5));
+  const per = Math.max(1, Math.floor(exemplarCount / 6));
   const exemplars = [
     ...take(buckets["tiny"], per),
     ...take(buckets["bare"], per),   // 无标点的优先展示
+    ...take(buckets["latin"], per + 1), // 中英混写单独给权重
     ...take(buckets["short"], per),
     ...take(buckets["mid"], per),
     ...take(buckets["long"], per),
-  ].slice(0, exemplarCount + 2);
+  ].slice(0, exemplarCount + 4);
 
   return {
     facet,

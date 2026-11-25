@@ -155,7 +155,35 @@ async function main(): Promise<void> {
   const meanChars =
     lenRows.reduce((acc, r) => acc + Math.abs(r.gen - r.real), 0) / Math.max(1, lenRows.length);
 
-  console.log(`\n**比率平均偏差 ${meanPP.toFixed(1)} 个百分点**（越低越像；<5 算像）`);
+  // ★ 噪声下限：比率的抽样误差。
+  //   在 n=30、p=0.78 时标准误约 7.6pp，两倍就是 ±15pp。
+  //   低于这个数的差异**不应该被解读为改进或退步**。
+  const se = (p: number, n: number) => (n <= 0 ? 0 : Math.sqrt(Math.max(0, p * (1 - p)) / n));
+  const noiseBound =
+    rateRows.reduce((acc, r) => {
+      const a = se(r.gen, generated.length);
+      const b = se(r.real, late.length);
+      return acc + Math.sqrt(a * a + b * b);
+    }, 0) / Math.max(1, rateRows.length) * 2 * 100;
+
+  console.log(`\n**噪声下限 ±${noiseBound.toFixed(1)} pp**（n=${generated.length} vs ${late.length}）`);
+  console.log(
+    `低于这个数的差异不能当结论 —— 想分辨更小的差别，需要生成 ${Math.ceil(
+      (2 * Math.sqrt(0.25 / (0.05 / 2) ** 2)),
+    )} 条以上（每多一条都消耗一次 API 调用）。`,
+  );
+
+  // ★ 别再用"<5 算像"这种绝对阈值：n=30 时噪声就有 ±13pp，
+  //   判读必须相对噪声下限来读。
+  const verdict =
+    meanPP <= noiseBound
+      ? "在噪声内 —— 测不出差别"
+      : meanPP <= noiseBound * 2
+        ? "略高于噪声，方向可信但幅度不可信"
+        : "明显偏离";
+  console.log(
+    `\n**比率平均偏差 ${meanPP.toFixed(1)} 个百分点** → ${verdict}`,
+  );
   console.log(`**长度平均差 ${meanChars.toFixed(0)} 字**（越小越像）`);
 
   const worst = [...rateRows]
