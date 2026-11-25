@@ -192,6 +192,8 @@ export class Session {
   lastTurnSilent = false;
   /** 上一轮采样出的目标字数（调试用） */
   lastTurnTargetChars = 0;
+  /** 余念统计：尝试 / 有效 / 被判无 */
+  afterthoughtStats = { attempts: 0, valid: 0, discarded: 0 };
   /** 余念：没当场说出来的后续想法 */
   private mind: Mind;
 
@@ -310,7 +312,11 @@ export class Session {
    *   到点之后，她可能不接你当前的话，直接说这件事。
    */
   private scheduleAfterthought(userText: string, agentText: string): void {
-    if (this.rng() > 0.4) return; // 不是每轮都留
+    // ★ attemptRate 是**尝试率**：约一半的尝试会返回 [无] 被丢弃，
+    //   所以有效生成率大约是它的一半。写 0.4 时实测只有 20%。
+    const attemptRate = this.behavior.afterthought?.attemptRate ?? 0.8;
+    if (this.rng() > attemptRate) return;
+    this.afterthoughtStats.attempts++;
 
     void (async () => {
       try {
@@ -327,7 +333,12 @@ export class Session {
           { temperature: 1.0 },
         );
         const text = raw.trim().replace(/^["「]|["」]$/g, "");
-        if (!text || text.includes("[无]") || text.length > 60) return;
+        const maxLength = this.behavior.afterthought?.maxLength ?? 60;
+        if (!text || text.includes("[无]") || text.length > maxLength) {
+          this.afterthoughtStats.discarded++;
+          return;
+        }
+        this.afterthoughtStats.valid++;
 
         this.mind = addThought(
           this.mind,

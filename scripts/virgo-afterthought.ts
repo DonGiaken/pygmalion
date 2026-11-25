@@ -72,14 +72,19 @@ async function main(): Promise<void> {
   let created = 0;
   let spilled = 0;
   const thoughts: string[] = [];
-  const spillTexts: string[] = [];
+  const sources: string[] = [];
+  const spilledSet = new Set<string>();
 
   for (let i = 0; i < n; i++) {
     const prompt = TURNS[i % TURNS.length] ?? "";
 
+    // ★ 余念是异步生成的，必须等它写盘后再读。
+    //   第一版没等，读到的条数远少于真实值（8 条有效只读到 2 条），
+    //   于是误判成"生成率只有一半"。
     const before = readThoughts().length;
     const pendingBefore = readThoughts();
     const out = await session.respond(prompt);
+    await new Promise((r) => setTimeout(r, 5000));
     const after = readThoughts();
 
     // ★ 溢出检测必须在轮内做：强制到期时，余念在当轮就会被消费掉，
@@ -87,15 +92,21 @@ async function main(): Promise<void> {
     const text = out.join(" / ");
     const used = pendingBefore.filter((t) => text.includes(t.text.slice(0, 10)));
     if (used.length > 0) {
-      spilled += used.length;
-      for (const u of used) spillTexts.push(u.text);
+      for (const u of used) {
+        if (spilledSet.has(u.text)) continue;
+        spilledSet.add(u.text);
+        spilled++;
+      }
       console.log(`  ⟳ 溢出：${used.map((u) => u.text).join("；")}`);
     }
 
     const fresh = after.slice(before);
     if (fresh.length > 0) {
       created++;
-      for (const t of fresh) thoughts.push(t.text);
+      for (const t of fresh) {
+        thoughts.push(t.text);
+        sources.push(prompt);
+      }
     }
 
     // 把到期时间拉到现在，下一轮必然可被取出
@@ -109,7 +120,11 @@ async function main(): Promise<void> {
   }
 
   console.log(`\n── 结果 ──`);
-  console.log(`  留下余念：${created}/${n} 轮 = ${((created / n) * 100).toFixed(0)}%（配置 40%）`);
+  const st = session.afterthoughtStats;
+  console.log(
+    `  余念尝试 ${st.attempts} 次 → 有效 ${st.valid} 条，被丢弃 ${st.discarded} 条（[无]/超长）`,
+  );
+  console.log(`  留下余念：${created}/${n} 轮 = ${((created / n) * 100).toFixed(0)}%`);
   console.log(`  溢出次数：${spilled} 次（强制到期模式下，每条余念下一轮必被取出）`);
 
   if (thoughts.length > 0) {
@@ -122,6 +137,29 @@ async function main(): Promise<void> {
         ? `  内容质量：没有空洞表述`
         : `  内容质量：${vague.length} 条偏空（${vague.map((v) => v.slice(0, 14)).join("；")}）`,
     );
+  }
+
+  // ── 引文核对：余念里引用的原话，是不是他真的说过 ──
+  //
+  // ★ 不用 LLM 当裁判：实测它把「读懂言外之意」也判成编造，有强烈偏见
+  //   （和噪声地板那次"永远说不同的人"是同一个毛病）。
+  //   改成确定性的：把引号里的内容拿去和他原话比对。
+  if (thoughts.length > 0) {
+    console.log(`\n引文核对（余念引用的原话是否真的出现过）：`);
+    let ok = 0;
+    for (let i = 0; i < thoughts.length; i++) {
+      const thought = thoughts[i] ?? "";
+      const source = (sources[i] ?? "").replace(/\s+/g, "");
+      const quotes = [...thought.matchAll(/[“「『]([^”」』]{2,20})[”」』]/g)].map((m) => m[1] ?? "");
+      if (quotes.length === 0) {
+        console.log(`  –  无引文  ${thought.slice(0, 30)}`);
+        continue;
+      }
+      const bad = quotes.filter((q) => !source.includes(q.replace(/\s+/g, "")));
+      if (bad.length === 0) ok++;
+      console.log(`  ${bad.length === 0 ? "✓ 引用属实" : `✗ 引文对不上: ${bad.join("、")}`}  ${thought.slice(0, 30)}`);
+    }
+    console.log(`  引文属实 ${ok}/${thoughts.length}`);
   }
 
   rmSync(DIR, { recursive: true, force: true });

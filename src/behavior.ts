@@ -63,6 +63,8 @@ export interface BehaviorSpec {
   lengthModifiers: Record<string, number>;
   /** 她反复用的词（真人会有口头禅，模型倾向于换着说法） */
   lexicon?: string[];
+  /** 余念配置 */
+  afterthought?: { attemptRate: number; maxLength: number };
 }
 
 export interface BehaviorContext {
