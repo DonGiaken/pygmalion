@@ -98,6 +98,11 @@ const COMMANDS: Record<string, Command> = {
     summary: "长跑边界测试（12 项）：2000 轮后状态是否越界、队列是否膨胀",
     note: "抓到过亲密度 17 小时顶满的问题",
   },
+  prompt: {
+    script: "test-prompt.ts",
+    summary: "上下文组装测试（18 项）：记忆归属 / 条件块 / 空记忆提示",
+    note: "含「我失眠」那个真实 bug 的回归守卫",
+  },
   persona: {
     script: "test-persona.ts",
     summary: "人格生成器单元测试（21 项）：确定性 / 分布 / 取值范围 / 渲染",
