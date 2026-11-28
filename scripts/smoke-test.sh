@@ -18,6 +18,13 @@ DUMP="/tmp/pygmalion-smoke"
 PASS=0
 FAIL=0
 
+# ★ 锚定时间。
+#   这套测试原来依赖真实时钟：第 4 节断言"久未联系她会先开口"，
+#   而 --seed=1 生成的是晨型，半夜跑时精力 <0.25 → "她这个点基本是睡着的"，
+#   于是这条永远挂。实测 23:5x 跑必挂、下午跑必过。
+#   锚在当天 15:00（本地时区），让她一定醒着；同时"40 小时前"仍安全落在过去。
+export PYGMALION_NOW="$(date +%Y-%m-%d)T15:00:00"
+
 ok()   { echo "  ✓ $1"; PASS=$((PASS + 1)); }
 bad()  { echo "  ✗ $1"; FAIL=$((FAIL + 1)); }
 check() { if [ "$2" = "$3" ]; then ok "$1 ($2)"; else bad "$1 — 期望 $3，实际 $2"; fi; }
@@ -122,7 +129,14 @@ a["withdrawal"] = 0.68
 json.dump(a, open(p, "w"), indent=2)
 EOF
 run_chat '在吗\n最近怎么样\n我回来了\n/exit\n' > /dev/null
-check "退缩每轮只降约 0.12" "$(jsonval "round(a['withdrawal'],2)")" "0.32"
+# 每轮 −0.12 是主项，但 applyDecay 也会顺带软化一点，所以是"约"。
+# 锚定时间之后衰减确实生效了，精确相等会误报 —— 用区间。
+W_NOW="$(jsonval "round(a['withdrawal'],2)")"
+if python3 -c "import sys; sys.exit(0 if 0.20 <= $W_NOW <= 0.40 else 1)"; then
+  ok "退缩每轮降约 0.12（实测 $W_NOW）"
+else
+  bad "退缩每轮降约 0.12" "实测 $W_NOW，期望 0.20–0.40"
+fi
 
 echo
 echo "── 7. 遗忘机制：旧的不重要记忆被归档 ──"

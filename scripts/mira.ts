@@ -113,6 +113,11 @@ const COMMANDS: Record<string, Command> = {
     summary: "让她出去看一圈，留下印象（B 站热门 + 真实评论）",
     note: "加 --dry 只看不存；--source=hackernews 换源",
   },
+  socialtest: {
+    script: "test-social.ts",
+    summary: "抓取端单元测试（11 项）：X 解析规则 / 转推排除 / 配置守卫",
+    note: "不联网；真去 X 用 pnpm mira social --source=x --dry",
+  },
   impression: {
     script: "test-impression.ts",
     summary: "印象层单元测试（11 项）：detail 为空 / 衰减 / 情绪上限",

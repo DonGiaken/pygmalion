@@ -7,7 +7,9 @@
  *   - 权重很低：这些只影响 state，永远不写 identity / facts
  *
  * 用法：
- *   node --env-file=.env --experimental-strip-types scripts/social-read.ts [--source=bilibili] [--dry]
+ *   node --env-file=.env --experimental-strip-types scripts/social-read.ts [--source=x|bilibili|hackernews] [--dry]
+ *
+ * X 需要 .x-cookies 里的 TWIKIT_AUTH_TOKEN / TWIKIT_CT0，以及 X_PROXY 指向代理。
  */
 
 import { chat, readLlmConfig } from "../src/llm.ts";
@@ -46,7 +48,7 @@ const IMPRESSION_PROMPT = `你在外面看了一圈（公开的视频、帖子�
 async function main(): Promise<void> {
   const args = process.argv.slice(2);
   const sourceArg = args.find((a) => a.startsWith("--source="))?.split("=")[1] as SourceName | undefined;
-  const source: SourceName = sourceArg ?? "bilibili";
+  const source: SourceName = sourceArg ?? "x";
   const dry = args.includes("--dry");
 
   console.log(`出去看一圈（${source}）…\n`);
@@ -58,7 +60,7 @@ async function main(): Promise<void> {
     return;
   }
 
-  // 取热度最高那条的评论 —— 内容本身不重要，"别人怎么反应"才重要
+  // 取热度最高那条的评论 —— 内容本身不重要，"别人怎么反应"才重要（B 站才有）
   let comments: Array<{ text: string; likes: number }> = [];
   const top = [...items].sort((a, b) => b.heat - a.heat)[0];
   if (source === "bilibili" && top?.oid) {
@@ -121,7 +123,7 @@ async function main(): Promise<void> {
       dir,
       {
         what,
-        who: source === "bilibili" ? "评论区" : "陌生人",
+        who: source === "bilibili" ? "评论区" : source === "x" ? "时间线上的人" : "陌生人",
         feel,
         intensity,
         source,

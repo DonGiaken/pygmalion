@@ -263,9 +263,23 @@ export class Session {
 
   // ------------------------------------------------------------ 查询
 
+  /**
+   * 当前时间 —— 统一入口。
+   *
+   * ★ 为什么不能直接用 new Date()：
+   *   PYGMALION_NOW 之前只在 respond() 里生效，而 energyNow() 还在用真实时钟。
+   *   结果测试锚定到 15:00 时，判断"她醒着吗"仍按真实时间（半夜）算 ——
+   *   于是"久未联系她会先开口"这条测试半夜必挂、下午必过。
+   *   时间锚点必须**所有地方一致**，否则等于没锚。
+   */
+  private clock(): Date {
+    const pinned = process.env["PYGMALION_NOW"];
+    return pinned ? new Date(pinned) : new Date();
+  }
+
   energyNow(): number {
     const config = this.persona.config;
-    return energyAt(new Date(), config.chronotype, config.chronotypeDrift);
+    return energyAt(this.clock(), config.chronotype, config.chronotypeDrift);
   }
 
   get isBusy(): boolean {
@@ -517,9 +531,7 @@ export class Session {
     await this.flush();
 
     // 允许测试锚定时间，否则同样的配置在白天和半夜测出来的长度差一倍
-  const now = process.env["PYGMALION_NOW"]
-    ? new Date(process.env["PYGMALION_NOW"] as string)
-    : new Date();
+  const now = this.clock();
     // 时间流逝造成的回落，每轮都算一次
     this.affect = applyDecay(this.affect, now);
 
