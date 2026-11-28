@@ -29,13 +29,13 @@ const SIMULATE_DELAY = (process.env["PYGMALION_DELAY"] ?? "1") !== "0";
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 /** 按真人节奏把多条消息打出来 */
-async function printAsHuman(messages: string[]): Promise<void> {
+async function printAsHuman(messages: string[], userText = ""): Promise<void> {
   if (!SIMULATE_DELAY) {
     for (const message of messages) stdout.write(`\n${message}\n`);
     return;
   }
 
-  await sleep(thinkDelayMs(session.energyNow(), messages.join("").length));
+  await sleep(thinkDelayMs(session.energyNow(), messages.join("").length, userText));
   for (const [index, message] of messages.entries()) {
     if (index > 0) await sleep(interMessageDelayMs(message));
     stdout.write(`\n${message}\n`);
@@ -80,7 +80,8 @@ async function main(): Promise<void> {
         const messages = await session.reachOut();
         if (messages.length > 0) {
           stdout.write("\n[她先开口了]\n");
-          await printAsHuman(messages);
+          // 主动搭话时没有"用户刚说的话"，传空串
+          await printAsHuman(messages, "");
         }
       } catch (error) {
         stdout.write(`\n[主动搭话失败] ${(error as Error).message}\n`);
@@ -157,7 +158,7 @@ async function main(): Promise<void> {
         continue;
       }
 
-      await printAsHuman(messages);
+      await printAsHuman(messages, input);
       prompt();
     }
   } finally {

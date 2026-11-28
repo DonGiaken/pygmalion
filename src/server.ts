@@ -16,6 +16,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import { join } from "node:path";
 
 import { mirrorLine, shouldMirror } from "./mirror.ts";
+import { TYPING_GRACE_MS, TYPING_IDLE_MS } from "./timing.ts";
 import { buildMiraProfile, generateAsMira, sampleNoPunct, sampleTargetChars } from "./mira.ts";
 import type { StyledMessage } from "./style.ts";
 import { networkInterfaces } from "node:os";
@@ -102,7 +103,12 @@ async function pushMessages(messages: string[], proactive = false): Promise<void
   const energy = session.energyNow();
 
   push("typing", { on: true });
-  if (SIMULATE_DELAY) await sleep(thinkDelayMs(energy, messages.join("").length));
+
+  // ★ 先等他打完 —— 他还在敲的时候插话是最不像人的地方
+  if (SIMULATE_DELAY) await waitForUserToStopTyping();
+
+  const replyChars = messages.join("").length;
+  if (SIMULATE_DELAY) await sleep(thinkDelayMs(energy, replyChars, lastUserText));
 
   for (const [index, message] of messages.entries()) {
     if (index > 0 && SIMULATE_DELAY) {
@@ -175,6 +181,9 @@ async function handleSend(req: IncomingMessage, res: ServerResponse): Promise<vo
     json(res, 409, { error: "她还在说上一条" });
     return;
   }
+
+  lastUserText = text;
+  lastUserTypingAt = 0; // 发出去了就不再算"正在输入"
 
   // 立刻返回，内容通过 SSE 推送 —— 手机端不用干等 HTTP 响应
   json(res, 202, { ok: true });
@@ -269,6 +278,29 @@ function loadMira(): MiraState {
   return miraState;
 }
 
+/**
+ * 用户最后一次敲键盘的时间。
+ *
+ * ★ 为什么放在服务端而不是前端自己等：
+ *   她"在不在打字"要影响**回复时机**。前端只知道自己的状态，
+ *   而决定何时发送的是服务端。所以前端只发心跳，等待由这边做。
+ */
+let lastUserTypingAt = 0;
+
+/** 用户最近那句话（用于判断"是不是还没说完"） */
+let lastUserText = "";
+
+async function waitForUserToStopTyping(): Promise<void> {
+  const startedAt = Date.now();
+  for (;;) {
+    const idleFor = Date.now() - lastUserTypingAt;
+    // 从没打过字，或已经停手，或等太久了
+    if (lastUserTypingAt === 0 || idleFor >= TYPING_IDLE_MS) return;
+    if (Date.now() - startedAt >= TYPING_GRACE_MS) return;
+    await new Promise((r) => setTimeout(r, 250));
+  }
+}
+
 const server = createServer((req, res) => {
   const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
 
@@ -315,6 +347,13 @@ const server = createServer((req, res) => {
       ? mirrorLine(recentUserMessages(8), loadCorpus())
       : null;
     json(res, 200, { line });
+    return;
+  }
+
+  if (req.method === "POST" && url.pathname === "/api/typing") {
+    // 心跳：前端每次输入都打一下，服务端据此判断"他还在打"
+    lastUserTypingAt = Date.now();
+    json(res, 200, { ok: true });
     return;
   }
 

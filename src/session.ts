@@ -14,6 +14,8 @@
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
+import { replyDelayMs } from "./timing.ts";
+
 import {
   applyAgentTurn,
   applyDecay,
@@ -154,15 +156,10 @@ export function splitMessages(raw: string): string[] {
  *   实测（第 36 轮）：感知延迟 p50 4.82s，其中 70% 是这个模拟延迟，
  *   而不是真实的模型调用（p50 1.33s）。
  */
-export function thinkDelayMs(energy: number, replyChars = 20): number {
-  // 基础思考：精力越低越慢（午饭后、临睡前反应慢是真的）
-  const base = 280 + (1 - energy) * 900;
-  // 内容越长需要组织的时间越多，但有上限
-  const composing = Math.min(2600, replyChars * 45);
-  return Math.round(base + composing);
+export function thinkDelayMs(energy: number, replyChars = 20, userText = ""): number {
+  return replyDelayMs({ energy, replyChars, userText });
 }
 
-/** 两条消息之间的间隔，约等于打字时间 */
 export function interMessageDelayMs(text: string): number {
   return 350 + text.length * 45;
 }

@@ -14,6 +14,7 @@
  */
 
 import { thinkDelayMs } from "../src/session.ts";
+import { looksIncomplete } from "../src/timing.ts";
 import { describeEnergy, energyAt } from "../src/state.ts";
 import {
   applyAgentTurn,
@@ -329,32 +330,62 @@ console.log("\n── 精力曲线：作息是否合理 ──");
 
 // ---------------------------------------------------------------- 延迟
 
-console.log("\n── 模拟延迟：必须随内容长短变化 ──");
+console.log("\n── 回复迟滞：5–12 秒，且该等的时候更久 ──");
 {
-  // 回归：原来 thinkDelayMs 只看精力，回一个"在"也要等 3.75 秒。
-  // 实测感知延迟 p50 4.82s，其中 70% 是这个模拟延迟。
-  const short = thinkDelayMs(0.8, 2);
-  const mid = thinkDelayMs(0.8, 30);
-  const long = thinkDelayMs(0.8, 120);
+  // 需求：不能秒回，至少 5–12 秒；用户话没说完要再等；用户在打字就等
+  const short = thinkDelayMs(0.8, 3, "在吗");
+  const long = thinkDelayMs(0.8, 80, "我在想一个挺复杂的问题，可能要说很多");
 
-  if (short < mid && mid < long) ok(`随字数递增（${short} / ${mid} / ${long} ms）`);
-  else bad("随字数递增", `${short} / ${mid} / ${long}`);
+  if (short >= 5000) ok(`短回复也不秒回（${(short / 1000).toFixed(1)}s）`);
+  else bad("短回复也不秒回", `${short}ms`);
 
-  // 短回复要够快：真人回一个字大约 1–2 秒（这里只算模拟部分）
-  if (short < 1500) ok(`短回复的思考时间 < 1.5s（${short}ms）`);
-  else bad("短回复的思考时间 < 1.5s", `${short}ms`);
+  if (long <= 12500) ok(`长回复不超过 12.5s（${(long / 1000).toFixed(1)}s）`);
+  else bad("长回复不超过 12.5s", `${long}ms`);
 
-  // 长回复也要有上限，不能无限涨
-  if (long <= 3600) ok(`长回复有上限（${long}ms）`);
-  else bad("长回复有上限", `${long}ms`);
+  if (long > short) ok("内容越长等得越久");
+  else bad("内容越长等得越久", `${long} vs ${short}`);
 
-  // 精力低时可以更慢，但不能慢到离谱
-  const tired = thinkDelayMs(0.1, 30);
-  const fresh = thinkDelayMs(1.0, 30);
+  const tired = thinkDelayMs(0.1, 20, "嗯");
+  const fresh = thinkDelayMs(1.0, 20, "嗯");
   if (tired > fresh) ok("精力低时更慢");
   else bad("精力低时更慢", `${tired} vs ${fresh}`);
-  if (tired < 6000) ok(`最慢也不超过 6s（${tired}ms）`);
-  else bad("最慢不超过 6s", `${tired}ms`);
+}
+
+console.log("\n── 没说完的判定 ──");
+{
+  const incomplete = [
+    "但是",
+    "我觉得吧，",
+    "那个东西我",
+    "你说如果",
+    "so",
+    "然后",
+  ];
+  const complete = [
+    "在吗",
+    "我今天面试没过。",
+    "好",
+    "算了",
+    "你说得对",
+    "晚安",
+  ];
+
+  let wrong = 0;
+  for (const t of incomplete) if (!looksIncomplete(t)) { wrong++; console.log(`    漏判: ${t}`); }
+  for (const t of complete) if (looksIncomplete(t)) { wrong++; console.log(`    误判: ${t}`); }
+  if (wrong === 0) ok(`${incomplete.length + complete.length} 个样例全部判对`);
+  else bad("样例判定", `${wrong} 个错`);
+
+  // ★ 刻意的漏判：短句挂在名词上（"我今天"）识别不出来。
+  //   这是取舍 —— 宁可漏判少等 4 秒，也不要误判让她一直不说话。
+  if (!looksIncomplete("我今天")) ok("已知漏判：「我今天」不判为没说完（刻意保守）");
+  else ok("「我今天」也能判出来（比预期更激进）");
+
+  // 没说完 → 多等一会儿
+  const a = thinkDelayMs(0.8, 10, "在吗");
+  const b = thinkDelayMs(0.8, 10, "那个东西我");
+  if (b > a) ok(`没说完会多等（${((b - a) / 1000).toFixed(1)}s）`);
+  else bad("没说完会多等", `${b} vs ${a}`);
 }
 
 console.log(`\n════════════════════════════`);

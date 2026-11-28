@@ -59,7 +59,7 @@ async function main(): Promise<void> {
     totals.push(ms);
 
     const energy = session.energyNow();
-    const think = thinkDelayMs(energy, out.join("").length);
+    const think = thinkDelayMs(energy, out.join("").length, prompt);
     const typing = out.reduce((acc, m) => acc + interMessageDelayMs(m), 0);
     const simulated = think + typing;
 
@@ -84,12 +84,13 @@ async function main(): Promise<void> {
   console.log(`  p50 ${(q(0.5) / 1000).toFixed(2)}s   p90 ${(q(0.9) / 1000).toFixed(2)}s   max ${(sorted[sorted.length - 1]! / 1000).toFixed(2)}s`);
 
   const p50 = q(0.5) / 1000;
+  // 目标区间是需求定的：至少 5 秒，正常不超过 12 秒（没说完时最多到 16 秒）
   console.log(
-    p50 < 1
-      ? "\n→ 偏快：读起来可能像秒回，而真人会有一点停顿。"
-      : p50 <= 5
-        ? "\n→ 合理区间：真人打字也差不多这个量级。"
-        : "\n→ 偏慢：超过 5 秒会让人觉得卡住，需要考虑流式输出或缩短模拟延迟。",
+    p50 < 5
+      ? "\n→ 偏快：短于 5 秒会像秒回。"
+      : p50 <= 13
+        ? "\n→ 在目标区间（5–12 秒；没说完时最多再 +4 秒）。"
+        : "\n→ 偏慢：超过 13 秒会让人觉得卡住。",
   );
 
   rmSync(DIR, { recursive: true, force: true });

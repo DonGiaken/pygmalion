@@ -278,6 +278,16 @@
     input.style.height = "auto";
     input.style.height = Math.min(input.scrollHeight, 132) + "px";
   }
+  // ★ 输入中：告诉服务端"他还在打"，她就不会插话。
+  //   限流到 500ms 一次，别把每次按键都发出去。
+  let lastTypingPing = 0;
+  input.addEventListener("input", () => {
+    const now = Date.now();
+    if (now - lastTypingPing < 500) return;
+    lastTypingPing = now;
+    void fetch("/api/typing", { method: "POST" }).catch(() => {});
+  });
+
   input.addEventListener("input", autoGrow);
 
   // 只锁发送按钮，不锁输入框 —— 她在连发多条时用户仍可以打字
