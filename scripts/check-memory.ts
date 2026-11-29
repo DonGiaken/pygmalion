@@ -1,0 +1,88 @@
+/**
+ * 记忆污染自检。
+ *
+ * ★ 为什么需要这个：
+ *   `scripts/mock-llm.mjs` 里有一组固定的假用户信息（团子、产品经理、上海、失眠）。
+ *   测试跑在真实人格目录上时，这些假信息会被当成"用户说过的话"写进 memory，
+ *   然后她会**在之后的对话里把它们当成事实说出来**。
+ *
+ *   2026-10-14 真实发生过：她说了"你说你经常失眠，做产品经理的"，
+ *   用户当场回 "No, that's not me, that's someone else."
+ *
+ *   光清理一次不够 —— 只要测试还会碰真实目录，就会再犯。
+ *   这个检查可以在出事后第一时间发现，也可以进 CI。
+ *
+ * 用法：
+ *   pnpm mira memorycheck              # 查默认人格 virgo
+ *   pnpm mira memorycheck --persona=_smoke
+ */
+
+import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+
+import { personaMemoryDir } from "../src/paths.ts";
+
+/** mock 服务会用来冒充用户的固定假信息 */
+const MOCK_FIXTURES = ["团子", "产品经理", "上海", "失眠"];
+
+/** 明显是测试写入的痕迹 */
+const TEST_MARKERS = ["测试落库", "mock", "test-fixture"];
+
+interface Finding {
+  file: string;
+  line: number;
+  term: string;
+  text: string;
+}
+
+function scan(dir: string): Finding[] {
+  const findings: Finding[] = [];
+  if (!existsSync(dir)) return findings;
+
+  for (const file of readdirSync(dir)) {
+    const full = join(dir, file);
+    if (!/\.(jsonl|json|md)$/.test(file)) continue;
+
+    const content = readFileSync(full, "utf8");
+    content.split("\n").forEach((line, index) => {
+      if (!line.trim()) return;
+      for (const term of [...MOCK_FIXTURES, ...TEST_MARKERS]) {
+        if (line.includes(term)) {
+          findings.push({ file, line: index + 1, term, text: line.slice(0, 100) });
+        }
+      }
+    });
+  }
+  return findings;
+}
+
+const personaArg = process.argv.find((a) => a.startsWith("--persona="));
+const persona = personaArg ? personaArg.split("=")[1] : (process.env["PYGMALION_PERSONA"] ?? "virgo");
+const dir = personaMemoryDir(persona as string);
+
+console.log(`\n扫描 ${persona} 的记忆目录：${dir}\n`);
+
+if (!existsSync(dir)) {
+  console.log("  目录不存在（还不算用过）。");
+  process.exit(0);
+}
+
+const findings = scan(dir);
+
+if (findings.length === 0) {
+  console.log("  ✓ 未发现 mock 测试数据或测试标记");
+  process.exit(0);
+}
+
+console.log(`  ✗ 发现 ${findings.length} 处可疑内容：\n`);
+for (const f of findings) {
+  console.log(`    ${f.file}:${f.line}  「${f.term}」`);
+  console.log(`      ${f.text}`);
+}
+console.log(`
+  ★ 这些很可能是测试数据被写进了真实人格的记忆。
+    她会把它们当成"用户说过的话"，在之后的对话里当事实说出来。
+    处理：人工确认为假后删掉对应行，并检查 facts.jsonl 有没有被抽取成事实。
+`);
+
+process.exitCode = 1;

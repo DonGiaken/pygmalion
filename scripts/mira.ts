@@ -113,6 +113,11 @@ const COMMANDS: Record<string, Command> = {
     summary: "让她出去看一圈，留下印象（B 站热门 + 真实评论）",
     note: "加 --dry 只看不存；--source=hackernews 换源",
   },
+  memorycheck: {
+    script: "check-memory.ts",
+    summary: "记忆污染自检：真实人格里有没有混进 mock 测试数据",
+    note: "团子/产品经理/上海/失眠 是 mock 的固定假信息",
+  },
   recalltest: {
     script: "test-recall.ts",
     summary: "翻记录工具（15 项）：查到怎么说 / 查不到不许编",
