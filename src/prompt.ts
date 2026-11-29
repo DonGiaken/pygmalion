@@ -163,6 +163,10 @@ export interface PromptContext {
   spill?: string;
   /** 她在外面看到的（只有印象，没有原文） */
   impressions?: string;
+  /** 她能不能去翻更早的聊天记录 */
+  canRecall?: boolean;
+  /** 她看得到的上下文轮数（写进提示，让她知道自己的边界） */
+  recentTurns?: number;
 }
 
 export function buildSystemPrompt(context: PromptContext): string {
@@ -217,6 +221,25 @@ export function buildSystemPrompt(context: PromptContext): string {
   // spec §2.2 —— 外部只能轻轻影响状态，不能改变她是谁。
   if (context.impressions) {
     blocks.push("", "---", "", context.impressions);
+  }
+
+  // ★ 关键：她能查，就必须告诉她"不确定时去查，别直接断言没发生过"。
+  //   实测没有这句时，面对"我提过失眠吗"，她会直接答"没提过"——
+  //   而记录里明明有。那是幻觉式的否定，比记不清更糟。
+  if (context.canRecall) {
+    blocks.push(
+      "",
+      "---",
+      "",
+      "# 关于记忆",
+      "",
+      `你只看得到最近 ${context.recentTurns ?? "十几"} 轮对话。更早的事你**不记得**。`,
+      "",
+      "所以：他问起以前的事、或者你不确定某件事有没有发生过时，",
+      "**去翻记录**（调用 recall），不要凭印象回答。",
+      "**尤其不要直接说「没提过」「没说过」** —— 那可能只是你没看见。",
+      "翻完再回答：找到了就说，翻不到就说记不清。",
+    );
   }
 
   if (context.spill) {

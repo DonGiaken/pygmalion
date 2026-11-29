@@ -25,6 +25,11 @@ FAIL=0
 #   锚在当天 15:00（本地时区），让她一定醒着；同时"40 小时前"仍安全落在过去。
 export PYGMALION_NOW="$(date +%Y-%m-%d)T15:00:00"
 
+# ★ 聊天记录库也必须隔离。
+#   否则冒烟测试会往用户真实的 chatlogs/chat.sqlite3 里写测试消息 ——
+#   实测污染了 7 条。现在指到测试人格目录下，结束时随目录一起删掉。
+export CHATLOG_DB="$PWD/$SMOKE_PERSONA/chatlog.sqlite3"
+
 ok()   { echo "  ✓ $1"; PASS=$((PASS + 1)); }
 bad()  { echo "  ✗ $1"; FAIL=$((FAIL + 1)); }
 check() { if [ "$2" = "$3" ]; then ok "$1 ($2)"; else bad "$1 — 期望 $3，实际 $2"; fi; }

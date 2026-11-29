@@ -11,7 +11,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { ChatLog } from "../src/chatlog/index.ts";
-import { RECALL_TOOL, runRecall } from "../src/recall.ts";
+import { RECALL_TOOL, recencyWeight, runRecall } from "../src/recall.ts";
 
 let pass = 0;
 let fail = 0;
@@ -29,7 +29,10 @@ const virgo = log.upsertParticipant({ handle: "virgo", displayName: "她", kind:
 log.createConversation({ id: "c1" });
 const names = new Map([[chen.id, "你"], [virgo.id, "她"]]);
 
-const t0 = Date.now() - 30 * 86_400_000;
+// ★ 注意：主 fixture 必须是"最近的"。
+//   新规则按时间加权，30 天前的东西会被判成"想不起来"——
+//   那是正确行为，但会让"能查到"的用例失效。
+const t0 = Date.now() - 30 * 60_000;
 log.appendMessage({ conversationId: "c1", senderId: chen.id, content: "我最近老是失眠，三点还醒着", createdAt: t0 });
 log.appendMessage({ conversationId: "c1", senderId: virgo.id, content: "那就别硬躺着了", createdAt: t0 + 1000 });
 
@@ -85,14 +88,59 @@ console.log("\n── 只查本会话 ──");
   eq("不会串到别的会话", r.hits.length, 1);
 }
 
-console.log("\n── 结果条数有上限 ──");
+console.log("\n── 不设条数上限，改成按时间加权 ──");
 {
+  // 20 条"刚刚发生"的记录：都该记得，不该被截断成 6 条
+  const near = Date.now() - 60_000;
   for (let i = 0; i < 20; i++) {
-    log.appendMessage({ conversationId: "c1", senderId: chen.id, content: `失眠记录第 ${i} 条` });
+    log.appendMessage({
+      conversationId: "c1",
+      senderId: chen.id,
+      content: `刚才说过的失眠细节第 ${i} 条`,
+      createdAt: near + i,
+    });
   }
-  const r = runRecall(log, "c1", "失眠", names);
-  if (r.hits.length <= 6) ok(`一次最多翻 6 条（实际 ${r.hits.length}）`);
-  else bad("一次最多翻 6 条", String(r.hits.length));
+  const r = runRecall(log, "c1", "失眠", names, new Date());
+  if (r.hits.length > 6) ok(`不截断到 6 条（实际 ${r.hits.length}）`);
+  else bad("不截断到 6 条", String(r.hits.length));
+  if (r.hits.every((h) => h.clarity > 0.9)) ok("刚刚发生的清晰度接近 1");
+  else bad("刚刚发生的清晰度接近 1", JSON.stringify(r.hits.map((h) => h.clarity)));
+}
+
+console.log("\n── 时间越久越模糊 ──");
+{
+  const twoHours = 1.5 * 3_600_000;
+  const fiveDays = 5 * 86_400_000;
+  const fortyDays = 40 * 86_400_000;
+  if (recencyWeight(twoHours) === 1) ok("2 小时内权重 1.0（同一次对话）");
+  else bad("2 小时内权重 1.0", String(recencyWeight(twoHours)));
+
+  const w5 = recencyWeight(fiveDays);
+  if (w5 > 0.3 && w5 < 0.6) ok(`5 天约剩一半（${w5.toFixed(2)}）`);
+  else bad("5 天约剩一半", String(w5));
+
+  if (recencyWeight(fortyDays) < 0.05) ok("40 天后基本想不起来");
+  else bad("40 天后基本想不起来", String(recencyWeight(fortyDays)));
+}
+
+console.log("\n── 太久的只留下「有这回事」──");
+{
+  const d2 = mkdtempSync(join(tmpdir(), "old-"));
+  const old = ChatLog.open(join(d2, "o.sqlite3"));
+  const u = old.upsertParticipant({ handle: "u", displayName: "你" });
+  old.createConversation({ id: "c1" });
+  const longAgo = Date.now() - 90 * 86_400_000;
+  old.appendMessage({ conversationId: "c1", senderId: u.id, content: "很久以前说过的失眠", createdAt: longAgo });
+
+  const r = runRecall(old, "c1", "失眠", new Map([[u.id, "你"]]), new Date());
+  if (r.hits.length === 0 && r.vague) ok("三个月前的：想不起细节");
+  else bad("三个月前的：想不起细节", JSON.stringify({ n: r.hits.length, vague: r.vague }));
+  if (r.text.includes("想不起来了")) ok("明确说想不起来");
+  else bad("明确说想不起来", r.text.slice(0, 40));
+  if (!r.text.includes("很久以前说过")) ok("不把原文倒出来");
+  else bad("不把原文倒出来", "倒出来了");
+  old.close();
+  rmSync(d2, { recursive: true, force: true });
 }
 
 console.log(`\n════════════════════════════`);

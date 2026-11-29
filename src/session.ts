@@ -626,6 +626,7 @@ export class Session {
           this.chatlogConversationId,
           query,
           this.participantNames,
+          this.clock(),
         );
         convo.push({ role: "tool", tool_call_id: call.id, content: text });
       }
@@ -698,6 +699,8 @@ export class Session {
       //   和溢出指令直接打架，模型会听前者。
       turnDirective: spill ? undefined : renderDirective(sample, this.behavior),
       impressions: describeImpressions(loadImpressions(this.memoryDir), now),
+      canRecall: this.chatlog !== null,
+      recentTurns: HISTORY_REPLAY,
       spill: spill ? spill.text : undefined,
     });
 
