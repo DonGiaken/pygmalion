@@ -34,7 +34,7 @@ interface Command {
  * 唯一的例外是下面这几个**本来就要作用于真实数据**的命令，
  * 它们在 TESTS_MAY_TOUCH_REAL 里列出。
  */
-const REAL_DATA_COMMANDS = new Set(["memorycheck", "chatlogtest"]);
+const REAL_DATA_COMMANDS = new Set(["memorycheck", "chatlogtest", "import"]);
 
 const COMMANDS: Record<string, Command> = {
   // ── 看自己 ──
@@ -123,6 +123,11 @@ const COMMANDS: Record<string, Command> = {
     script: "social-read.ts",
     summary: "让她出去看一圈，留下印象（B 站热门 + 真实评论）",
     note: "加 --dry 只看不存；--source=hackernews 换源",
+  },
+  import: {
+    script: "import-history.ts",
+    summary: "把已有的 history.jsonl 导进聊天库（界面才能显示旧记录）",
+    note: "幂等：按时间戳+内容去重，可重复跑",
   },
   memorycheck: {
     script: "check-memory.ts",

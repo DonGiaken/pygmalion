@@ -15,8 +15,9 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { replyDelayMs } from "./timing.ts";
+import { chatlogPath } from "./paths.ts";
 import { RECALL_TOOL, runRecall } from "./recall.ts";
-import type { ChatLog } from "./chatlog/index.ts";
+import { ChatLog } from "./chatlog/index.ts";
 
 import {
   applyAgentTurn,
@@ -247,6 +248,15 @@ export class Session {
       this.selfParticipantId = chatlogOptions.selfParticipantId;
       this.userParticipantId = chatlogOptions.userParticipantId;
       this.participantNames = chatlogOptions.participantNames;
+    } else if (process.env["PYGMALION_NO_CHATLOG"] !== "1") {
+      // ★ 没显式注入时，默认也写聊天库。
+      //   否则命令行聊过的话永远不出现在界面里 ——
+      //   "聊天工具中显示以往所有记录"就漏了一半。
+      try {
+        this.attachDefaultChatLog(personaId);
+      } catch {
+        /* 打不开就算了，不能因为记录功能拖垮对话 */
+      }
     }
     this.baseline = loadExpressionBaseline();
 
@@ -571,6 +581,26 @@ export class Session {
     } catch {
       /* 记录失败不该打断对话 */
     }
+  }
+
+
+  /** 打开默认聊天库并接上（命令行、网页都写同一份记录） */
+  private attachDefaultChatLog(personaId: string): void {
+    const log = ChatLog.open(chatlogPath());
+    const self = log.upsertParticipant({ handle: personaId, displayName: personaId, kind: "bot" });
+    const user = log.upsertParticipant({ handle: "chen", displayName: "你", kind: "human" });
+    const CONV = "main";
+    if (!log.listConversations().some((c) => c.id === CONV)) {
+      log.createConversation({ id: CONV, title: "和她的对话", members: [user.id, self.id] });
+    }
+    this.chatlog = log;
+    this.chatlogConversationId = CONV;
+    this.selfParticipantId = self.id;
+    this.userParticipantId = user.id;
+    this.participantNames = new Map([
+      [user.id, "你"],
+      [self.id, "她"],
+    ]);
   }
 
   /** 她开始翻记录时会被调用（前端可以显示"正在翻记录"） */

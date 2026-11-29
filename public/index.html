@@ -457,8 +457,14 @@
     let oldestAt = null;
     async function loadHistory(before) {
       const q = before ? `?before=${before}&limit=50` : "?limit=50";
-      const r = await fetch("/api/history" + q);
-      const d = await r.json();
+      let d;
+      try {
+        const r = await fetch("/api/history" + q);
+        d = await r.json();
+      } catch {
+        addSys("（历史记录没加载出来）");
+        return;
+      }
       const msgs = d.messages || [];
       if (msgs.length === 0) return;
       // 一次性渲染（历史在最前，所以 prepend 到 log 顶部）
@@ -476,6 +482,20 @@
       oldestAt = msgs[0].at;
       scroll();
     }
+
+    // ★ 滚到顶部就继续往前取 —— 目标是"以往的记录都能看到"，
+    //   不是只显示第一页。
+    let loadingOlder = false;
+    log.addEventListener("scroll", () => {
+      if (log.scrollTop > 40 || loadingOlder || !oldestAt) return;
+      loadingOlder = true;
+      const prevHeight = log.scrollHeight;
+      loadHistory(oldestAt).finally(() => {
+        // 保持视口位置，不要跳
+        log.scrollTop = log.scrollHeight - prevHeight;
+        loadingOlder = false;
+      });
+    });
 
     // 她翻记录时给个提示
     es.addEventListener("recall", (e) => {
