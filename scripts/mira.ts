@@ -113,6 +113,11 @@ const COMMANDS: Record<string, Command> = {
     summary: "让她出去看一圈，留下印象（B 站热门 + 真实评论）",
     note: "加 --dry 只看不存；--source=hackernews 换源",
   },
+  chatlogtest: {
+    script: "test-chatlog.ts",
+    summary: "聊天记录库单元测试（18 项）：并发不丢 / 搜索 / 软删除 / 导出",
+    note: "独立组件，不认识人格与记忆",
+  },
   socialtest: {
     script: "test-social.ts",
     summary: "抓取端单元测试（11 项）：X 解析规则 / 转推排除 / 配置守卫",

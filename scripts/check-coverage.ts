@@ -28,6 +28,7 @@ const TEST_FILES = [
   "scripts/test-prompt.ts",
   "scripts/test-impression.ts",
   "scripts/test-social.ts",
+  "scripts/test-chatlog.ts",
 ];
 
 function listSources(): string[] {

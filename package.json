@@ -9,7 +9,8 @@
     "new-persona": "node --experimental-strip-types src/new-persona.ts",
     "typecheck": "tsc --noEmit",
     "web": "node --env-file=.env --experimental-strip-types src/server.ts",
-    "mira": "node --experimental-strip-types scripts/mira.ts"
+    "mira": "node --experimental-strip-types scripts/mira.ts",
+    "chatlog": "node --no-warnings --experimental-strip-types scripts/chatlog.ts"
   },
   "devDependencies": {
     "@types/node": "^22.10.2",
