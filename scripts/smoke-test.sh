@@ -4,16 +4,20 @@
 #
 # 用法：bash scripts/smoke-test.sh
 #
-# ★ 用独立人格目录 _smoke，不会碰 virgo/memory 里的真实记忆。
+# ★ 测试模式：src/paths.ts 会把数据根**强制**指向系统临时目录。
+#   所以整个测试在物理上碰不到 data/ 里的真实数据 ——
+#   不依赖"我记得用测试目录"，那正是之前出事的根本原因。
 
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
-# ★ 用独立的人格目录 —— 绝不碰 virgo/memory（那是真实记忆）
+export PYGMALION_TEST=1
+TEST_DATA_ROOT="${TMPDIR:-/tmp}/pygmalion-test-data"
 SMOKE_PERSONA="_smoke"
-MEM="$SMOKE_PERSONA/memory"
+SMOKE_DIR="$TEST_DATA_ROOT/personas/$SMOKE_PERSONA"
+MEM="$SMOKE_DIR/memory"
 DUMP="/tmp/pygmalion-smoke"
 PASS=0
 FAIL=0
@@ -28,7 +32,7 @@ export PYGMALION_NOW="$(date +%Y-%m-%d)T15:00:00"
 # ★ 聊天记录库也必须隔离。
 #   否则冒烟测试会往用户真实的 chatlogs/chat.sqlite3 里写测试消息 ——
 #   实测污染了 7 条。现在指到测试人格目录下，结束时随目录一起删掉。
-export CHATLOG_DB="$PWD/$SMOKE_PERSONA/chatlog.sqlite3"
+export CHATLOG_DB="$TEST_DATA_ROOT/personas/$SMOKE_PERSONA/chatlog.sqlite3"
 
 ok()   { echo "  ✓ $1"; PASS=$((PASS + 1)); }
 bad()  { echo "  ✗ $1"; FAIL=$((FAIL + 1)); }
@@ -43,25 +47,28 @@ run_chat() {
 
 jsonval() { python3 -c "import json;a=json.load(open('$MEM/affect.json'));print($1)"; }
 
-# 记下真实记忆的指纹，结束时校验没被碰过
-VIRGO_FACTS_BEFORE="$(cat virgo/memory/facts.jsonl 2>/dev/null | shasum | cut -d' ' -f1)"
+# 记下**真实数据目录**的指纹，结束时校验一个字节都没动过。
+# 这是整个隔离方案的回归守卫。
+REAL_DATA="$ROOT/data"
+REAL_DATA_BEFORE="$(cd "$REAL_DATA" 2>/dev/null && find . -type f | sort | xargs shasum 2>/dev/null | shasum | cut -d' ' -f1)"
 
 # 安全阀：测试人格目录必须以 _ 开头。
 # 否则下面那句 rm -rf 会把真实记忆删掉。
+# 另外测试目录必须在临时根下，绝不能落在 data/ 里。
 case "$SMOKE_PERSONA" in
   _*) ;;
   *) echo "拒绝运行：测试人格目录必须以 _ 开头（当前：$SMOKE_PERSONA）"; exit 1 ;;
 esac
 
 # 准备隔离的测试人格 —— 自己生成，**不读 virgo 的任何文件**
-rm -rf "$SMOKE_PERSONA" "$DUMP"
+rm -rf "$SMOKE_DIR" "$DUMP"
 mkdir -p "$DUMP"
 node --experimental-strip-types src/new-persona.ts "$SMOKE_PERSONA" --seed=1 --force > /dev/null
 
 echo "启动 mock 服务…"
 MOCK_DUMP_DIR="$DUMP" node scripts/mock-llm.mjs > /tmp/pygmalion-smoke-mock.log 2>&1 &
 MOCK_PID=$!
-trap 'kill $MOCK_PID ${WEB_PID:-} 2>/dev/null; rm -rf "$SMOKE_PERSONA"' EXIT
+trap 'kill $MOCK_PID ${WEB_PID:-} 2>/dev/null; rm -rf "$SMOKE_DIR"' EXIT
 
 # ★ 等 mock 真正就绪，不要用固定 sleep。
 #   固定 sleep 1.2 在机器忙的时候会等不到 —— 头几轮的抽取请求打空，
@@ -76,7 +83,7 @@ echo "── 1. 首次对话：记忆抽取与落盘 ──"
 run_chat '你好\n我叫Giaken，养了一只叫团子的猫\n我是做产品的，最近老失眠\n/exit\n' > /dev/null
 check "抽取到 3 条事实" "$(grep -c . "$MEM/facts.jsonl" 2>/dev/null || echo 0)" "3"
 check "自我描述已生成" "$([ -s "$MEM/self_narrative.md" ] && echo yes || echo no)" "yes"
-EXPECTED_MOOD="$(python3 -c "import json;print(round(json.load(open('$SMOKE_PERSONA/config.json'))['moodBaseline'],3))")"
+EXPECTED_MOOD="$(python3 -c "import json;print(round(json.load(open('$SMOKE_DIR/config.json'))['moodBaseline'],3))")"
 check "首次对话不扣情绪（bug 回归）" "$(jsonval "round(a['mood'],3)")" "$EXPECTED_MOOD"
 
 echo
@@ -267,9 +274,10 @@ echo "── 10. 新建人格可直接运行（回归守卫）──"
 # 回归：loadBehavior 曾在缺 behavior.json 时抛 ENOENT，
 # 而 new-persona 不创建该文件 —— 等于每个新生人格一启动就崩。
 NEW_PERSONA="_smoke_new"
-rm -rf "$NEW_PERSONA"
+NEW_DIR="$TEST_DATA_ROOT/personas/$NEW_PERSONA"
+rm -rf "$NEW_DIR"
 node --experimental-strip-types src/new-persona.ts "$NEW_PERSONA" --seed=7 --force > /dev/null 2>&1
-if [ -f "$NEW_PERSONA/config.json" ]; then ok "新人格生成成功"; else bad "新人格没生成"; fi
+if [ -f "$NEW_DIR/config.json" ]; then ok "新人格生成成功"; else bad "新人格没生成"; fi
 NEW_OUT="$(printf '你好\n/exit\n' | \
   PYGMALION_PERSONA="$NEW_PERSONA" \
   LLM_BASE_URL=http://127.0.0.1:8899/v1 LLM_API_KEY=test LLM_MODEL=mock PYGMALION_DELAY=0 \
@@ -285,11 +293,11 @@ printf '我叫Giaken，养了一只叫团子的猫\n/exit\n' | \
   LLM_BASE_URL=http://127.0.0.1:8899/v1 LLM_API_KEY=test LLM_MODEL=mock PYGMALION_DELAY=0 \
   node --experimental-strip-types src/index.ts > /dev/null 2>&1
 # 注意：grep -c 无匹配时会输出 0 但返回非零，不能写 || echo 0（会拼出两个 0）
-A_HAS="$(grep -c 团子 "$SMOKE_PERSONA/memory/facts.jsonl" 2>/dev/null)"; A_HAS="${A_HAS:-0}"
-B_HAS="$(grep -c 团子 "$NEW_PERSONA/memory/facts.jsonl" 2>/dev/null)"; B_HAS="${B_HAS:-0}"
+A_HAS="$(grep -c 团子 "$MEM/facts.jsonl" 2>/dev/null)"; A_HAS="${A_HAS:-0}"
+B_HAS="$(grep -c 团子 "$NEW_DIR/memory/facts.jsonl" 2>/dev/null)"; B_HAS="${B_HAS:-0}"
 check "A 人格记住了团子" "$A_HAS" "1"
 check "B 人格没有串味" "$B_HAS" "0"
-rm -rf "$NEW_PERSONA"
+rm -rf "$NEW_DIR"
 
 
 echo
@@ -297,7 +305,9 @@ echo "── 12. 不回复时也不能丢抽取（三条丢失路径）──"
 # 这三个 bug 都藏了两轮才被发现，而且都伪装成"测试偶发失败"。
 # 共同形状：提前返回之前忘了把该做的事做完。
 LOSS_PERSONA="_smoke_loss"
-rm -rf "$LOSS_PERSONA"
+LOSS_DIR="$TEST_DATA_ROOT/personas/$LOSS_PERSONA"
+LOSS_MEM="$LOSS_DIR/memory"
+rm -rf "$LOSS_DIR"
 node --experimental-strip-types src/new-persona.ts "$LOSS_PERSONA" --seed=3 --force > /dev/null 2>&1
 
 # 路径 A：她选择沉默
@@ -305,7 +315,7 @@ printf '我叫Giaken，养了一只叫团子的猫\n/exit\n' | \
   PYGMALION_PERSONA="$LOSS_PERSONA" PYGMALION_FORCE_SILENCE=1 \
   LLM_BASE_URL=http://127.0.0.1:8899/v1 LLM_API_KEY=test LLM_MODEL=mock PYGMALION_DELAY=0 \
   node --experimental-strip-types src/index.ts > /dev/null 2>&1
-A="$(grep -c 团子 "$LOSS_PERSONA/memory/facts.jsonl" 2>/dev/null)"; A="${A:-0}"
+A="$(grep -c 团子 "$LOSS_MEM/facts.jsonl" 2>/dev/null)"; A="${A:-0}"
 check "沉默时仍然抽取了记忆" "$A" "1"
 
 # 路径 B：模型返回空字符串
@@ -314,15 +324,15 @@ printf '我叫Giaken，养了一只叫团子的猫 __EMPTY__\n/exit\n' | \
   PYGMALION_PERSONA="$LOSS_PERSONA" \
   LLM_BASE_URL=http://127.0.0.1:8899/v1 LLM_API_KEY=test LLM_MODEL=mock PYGMALION_DELAY=0 \
   node --experimental-strip-types src/index.ts > /dev/null 2>&1
-B="$(grep -c 团子 "$LOSS_PERSONA/memory/facts.jsonl" 2>/dev/null)"; B="${B:-0}"
+B="$(grep -c 团子 "$LOSS_MEM/facts.jsonl" 2>/dev/null)"; B="${B:-0}"
 check "模型返回空时仍然抽取" "$B" "1"
-rm -rf "$LOSS_PERSONA"
+rm -rf "$LOSS_DIR"
 
 echo
 echo "── 13. 测试隔离 ──"
-VIRGO_FACTS_AFTER="$(cat virgo/memory/facts.jsonl 2>/dev/null | shasum | cut -d' ' -f1)"
-check "没有污染 virgo/memory" "$VIRGO_FACTS_AFTER" "$VIRGO_FACTS_BEFORE"
-rm -rf "$SMOKE_PERSONA"
+REAL_DATA_AFTER="$(cd "$REAL_DATA" 2>/dev/null && find . -type f | sort | xargs shasum 2>/dev/null | shasum | cut -d' ' -f1)"
+check "真实数据目录一个字节都没变" "$REAL_DATA_AFTER" "$REAL_DATA_BEFORE"
+rm -rf "$SMOKE_DIR"
 
 
 echo
@@ -331,7 +341,7 @@ echo "── 14. 镜子模式（mode: mira）──"
 # 注意：第 12 节已经把 $SMOKE_PERSONA 删了，这里必须重建。
 
 TMP_CORPUS="/tmp/pygmalion-smoke-corpus.jsonl"
-rm -rf "$SMOKE_PERSONA"
+rm -rf "$SMOKE_DIR"
 node --experimental-strip-types src/new-persona.ts "$SMOKE_PERSONA" --seed=1 --force > /dev/null 2>&1
 
 python3 - "$TMP_CORPUS" <<'PYEOF'

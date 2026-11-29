@@ -16,6 +16,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import { join } from "node:path";
 
 import { ChatLog } from "./chatlog/index.ts";
+import { chatlogPath } from "./paths.ts";
 import { mirrorLine, shouldMirror } from "./mirror.ts";
 import { TYPING_GRACE_MS, TYPING_IDLE_MS } from "./timing.ts";
 import { buildMiraProfile, generateAsMira, sampleNoPunct, sampleTargetChars } from "./mira.ts";
@@ -55,7 +56,7 @@ function push(event: string, data: unknown): void {
 
 const llm = readLlmConfig();
 // ── 聊天记录库（独立组件；这里只是接上，不侵入记忆）──
-const CHATLOG_PATH = process.env["CHATLOG_DB"] ?? join(PROJECT_ROOT, "chatlogs", "chat.sqlite3");
+const CHATLOG_PATH = chatlogPath();
 const CHATLOG_CONV = "main";
 const chatlog = ChatLog.open(CHATLOG_PATH);
 

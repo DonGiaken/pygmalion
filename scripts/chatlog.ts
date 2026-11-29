@@ -15,14 +15,16 @@
 
 import { writeFileSync } from "node:fs";
 import { existsSync } from "node:fs";
+import { dirname, join } from "node:path";
 
 import { ChatLog } from "../src/chatlog/index.ts";
+import { chatlogPath } from "../src/paths.ts";
 
-const DEFAULT_PATH = "chatlogs/chat.sqlite3";
+
 const DEFAULT_CONV = "main";
 
 function dbPath(): string {
-  return process.env["CHATLOG_DB"] ?? DEFAULT_PATH;
+  return chatlogPath();
 }
 
 function open(): ChatLog {
@@ -111,12 +113,14 @@ function main(): void {
     case "export": {
       if (rest.includes("--md")) {
         const md = log.exportMarkdown(DEFAULT_CONV);
-        writeFileSync("chatlogs/export.md", md, "utf8");
-        console.log(`  已导出 chatlogs/export.md（${md.split("\n").length} 行）`);
+        const out = join(dirname(dbPath()), "export.md");
+        writeFileSync(out, md, "utf8");
+        console.log(`  已导出 ${out}（${md.split("\n").length} 行）`);
       } else {
         const jsonl = log.exportJsonl();
-        writeFileSync("chatlogs/export.jsonl", jsonl, "utf8");
-        console.log(`  已导出 chatlogs/export.jsonl（${jsonl.split("\n").filter(Boolean).length} 条）`);
+        const out = join(dirname(dbPath()), "export.jsonl");
+        writeFileSync(out, jsonl, "utf8");
+        console.log(`  已导出 ${out}（${jsonl.split("\n").filter(Boolean).length} 条）`);
       }
       break;
     }

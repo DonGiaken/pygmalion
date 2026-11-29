@@ -1,0 +1,68 @@
+# 环境隔离
+
+> 一句话：**代码和数据物理分开，测试和真实数据物理隔离。**
+
+---
+
+## 目录结构
+
+```
+pygmalion/
+  src/ scripts/ prompts/ public/      代码（进 git）
+  data/                                你的真实数据（gitignore，不进 git）
+    personas/
+      virgo/
+        config.json  persona.md  behavior.json
+        memory/
+          history.jsonl  facts.jsonl  affect.json  mind.json
+          impressions.jsonl  self_narrative.md
+    chatlogs/
+      chat.sqlite3                     聊天记录（独立组件）
+```
+
+**备份就是把 `data/` 整个拷走。**
+
+---
+
+## 隔离怎么保证
+
+不是靠"记得用测试目录"——**上一版就是这样出的事**：
+冒烟测试跑在真实人格目录上，mock 的假用户信息被当成用户说过的话写进记忆，
+十天后她在对话里说「你说你经常失眠，做产品经理的」，用户当场否认。
+
+现在的做法是结构性的：
+
+```ts
+// src/paths.ts
+export function dataRoot(): string {
+  if (isTestMode()) return join(tmpdir(), "pygmalion-test-data");  // 强制临时目录
+  ...
+}
+```
+
+- `PYGMALION_TEST=1` → 数据根**强制**指向系统临时目录，**不接受覆盖**
+- `pnpm mira <任何测试命令>` 自动设置它
+- 冒烟测试自己设 `PYGMALION_TEST=1`，并在结束时校验
+  **真实数据目录一个字节都没变**（整目录文件哈希对比）
+
+即使有人写 `PYGMALION_DATA_DIR=.../data` 去跑测试，测试模式下这个覆盖会被忽略。
+
+---
+
+## 自查
+
+```bash
+pnpm mira memorycheck     # 真实数据里有没有混进 mock 的假信息
+```
+
+扫描 `团子 / 产品经理 / 上海 / 失眠`（mock 的固定假用户信息）
+和 `测试落库 / mock / test-fixture`（测试写入痕迹）。
+
+发现问题退出码 1 —— 可以接进 CI。
+
+---
+
+## 唯一需要小心的地方
+
+`data/` 是真实数据，**不要拿它跑任何试验性脚本**。
+想试新东西，写个临时人格（测试模式下会落在临时目录），或者复制一份 `data/` 改名。

@@ -14,10 +14,12 @@
  *   node --env-file=.env --experimental-strip-types scripts/together.ts <sessions.jsonl> [--every=6]
  */
 
+import { join } from "node:path";
 import { cpSync, mkdirSync, readFileSync, rmSync } from "node:fs";
 import { createInterface } from "node:readline/promises";
 
 import { readLlmConfig } from "../src/llm.ts";
+import { personaDir } from "../src/paths.ts";
 import { Session } from "../src/session.ts";
 import { mirrorLine, shouldMirror } from "../src/mirror.ts";
 
@@ -55,7 +57,7 @@ async function main(): Promise<void> {
   const dir = "/Users/chenjiaqing/work/agent/pygmalion/_ttest";
   rmSync(dir, { recursive: true, force: true });
   mkdirSync(dir, { recursive: true });
-  for (const f of ["config.json", "persona.md", "behavior.json"]) cpSync(`virgo/${f}`, `${dir}/${f}`);
+  for (const f of ["config.json", "persona.md", "behavior.json"]) cpSync(join(personaDir("virgo"), f), `${dir}/${f}`);
 
   const session = new Session("_ttest", readLlmConfig());
   const rl = createInterface({ input: process.stdin, output: process.stdout });

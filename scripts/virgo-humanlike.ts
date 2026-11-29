@@ -13,9 +13,11 @@
  *   node --env-file=.env --experimental-strip-types scripts/virgo-humanlike.ts [--turns=12]
  */
 
+import { join } from "node:path";
 import { cpSync, mkdirSync, rmSync } from "node:fs";
 
 import { readLlmConfig } from "../src/llm.ts";
+import { personaDir } from "../src/paths.ts";
 import { Session } from "../src/session.ts";
 import { extractStyle, type StyledMessage } from "../src/style.ts";
 
@@ -57,7 +59,7 @@ async function main(): Promise<void> {
   rmSync(dir, { recursive: true, force: true });
   mkdirSync(dir, { recursive: true });
   for (const f of ["config.json", "persona.md", "behavior.json"]) {
-    cpSync(`virgo/${f}`, `${dir}/${f}`);
+    cpSync(join(personaDir("virgo"), f), `${dir}/${f}`);
   }
 
   const session = new Session("_vtest", readLlmConfig());

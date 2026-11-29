@@ -25,6 +25,17 @@ interface Command {
   note?: string;
 }
 
+/**
+ * ★ 所有经 `pnpm mira` 跑的命令都强制测试模式。
+ *
+ * 测试模式下 src/paths.ts 会把数据根指到系统临时目录，
+ * 所以在物理上碰不到 data/ 里的真实数据 —— 不依赖"我记得用测试目录"。
+ *
+ * 唯一的例外是下面这几个**本来就要作用于真实数据**的命令，
+ * 它们在 TESTS_MAY_TOUCH_REAL 里列出。
+ */
+const REAL_DATA_COMMANDS = new Set(["memorycheck", "chatlogtest"]);
+
 const COMMANDS: Record<string, Command> = {
   // ── 看自己 ──
   profile: {
@@ -179,6 +190,12 @@ function printHelp(): void {
 
 function main(): void {
   const [name, ...rest] = process.argv.slice(2);
+
+  // ★ 默认强制测试模式：数据根被指到临时目录，碰不到真实数据。
+  //   只有少数**本来就要看真实数据**的命令例外。
+  if (!REAL_DATA_COMMANDS.has(name ?? "")) {
+    process.env["PYGMALION_TEST"] = "1";
+  }
 
   if (!name || name === "help" || name === "--help" || name === "-h") {
     printHelp();

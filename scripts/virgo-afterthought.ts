@@ -13,10 +13,12 @@
  *   node --env-file=.env --experimental-strip-types scripts/virgo-afterthought.ts [--turns=6]
  */
 
+import { join } from "node:path";
 import { cpSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 
 import { readLlmConfig } from "../src/llm.ts";
 import type { Mind } from "../src/mind.ts";
+import { personaDir } from "../src/paths.ts";
 import { Session } from "../src/session.ts";
 
 const TURNS = [
@@ -61,7 +63,7 @@ async function main(): Promise<void> {
   rmSync(DIR, { recursive: true, force: true });
   mkdirSync(DIR, { recursive: true });
   for (const f of ["config.json", "persona.md", "behavior.json"]) {
-    cpSync(`virgo/${f}`, `${DIR}/${f}`);
+    cpSync(join(personaDir("virgo"), f), `${DIR}/${f}`);
   }
 
   process.env["PYGMALION_SPILL_P"] = "1";

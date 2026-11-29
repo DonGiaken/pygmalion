@@ -11,3 +11,5 @@ mira/corpus.jsonl
 
 # 聊天记录是本地数据，不入库
 chatlogs/
+
+data/

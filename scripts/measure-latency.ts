@@ -16,9 +16,11 @@
  *   node --env-file=.env --experimental-strip-types scripts/measure-latency.ts [--turns=8]
  */
 
+import { join } from "node:path";
 import { cpSync, mkdirSync, rmSync } from "node:fs";
 
 import { readLlmConfig } from "../src/llm.ts";
+import { personaDir } from "../src/paths.ts";
 import { Session, interMessageDelayMs, thinkDelayMs } from "../src/session.ts";
 
 const PROMPTS = [
@@ -41,7 +43,7 @@ async function main(): Promise<void> {
   rmSync(DIR, { recursive: true, force: true });
   mkdirSync(DIR, { recursive: true });
   for (const f of ["config.json", "persona.md", "behavior.json"]) {
-    cpSync(`virgo/${f}`, `${DIR}/${f}`);
+    cpSync(join(personaDir("virgo"), f), `${DIR}/${f}`);
   }
 
   process.env["PYGMALION_NOW"] ??= "2026-11-24T15:00:00";

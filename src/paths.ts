@@ -1,14 +1,82 @@
-/** 项目根目录。单独放一个模块，避免 prompt.ts 与 extract.ts 互相依赖。 */
+/**
+ * 路径解析。
+ *
+ * ★ 核心原则：**代码和数据物理分开，测试和真实数据物理隔离。**
+ *
+ *   代码          src/  scripts/  prompts/  public/
+ *   运行时数据    data/                     ← 用户的真实数据只在这里
+ *                   personas/<id>/config.json persona.md behavior.json memory/
+ *                   chatlogs/chat.sqlite3
+ *
+ *   测试          PYGMALION_TEST=1 时，数据根**强制**指向系统临时目录。
+ *                 所以测试在物理上不可能碰到真实数据 ——
+ *                 不依赖"我记得用测试目录"，那正是之前出事的原因。
+ *
+ *   覆盖          PYGMALION_DATA_DIR=/some/place（仅非测试模式生效）
+ */
 
-import { dirname, join } from "node:path";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
 export const PROJECT_ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 
+/** 真实数据的默认位置（跟着仓库走，方便整个拷走） */
+const DEFAULT_DATA_ROOT = join(PROJECT_ROOT, "data");
+
+/** 是不是测试模式 */
+export function isTestMode(): boolean {
+  return process.env["PYGMALION_TEST"] === "1";
+}
+
+/**
+ * 数据根目录。
+ *
+ * 测试模式下一律是临时目录，且**不接受覆盖**——
+ * 否则一句 PYGMALION_DATA_DIR=…/data 就能让测试写进真实数据。
+ */
+export function dataRoot(): string {
+  if (isTestMode()) {
+    return join(tmpdir(), "pygmalion-test-data");
+  }
+  const override = process.env["PYGMALION_DATA_DIR"];
+  return override ? resolve(override) : DEFAULT_DATA_ROOT;
+}
+
+/** 真实数据根（不管测试模式）—— 用于"测试绝不能碰这里"的断言。 */
+export function realDataRoot(): string {
+  const override = process.env["PYGMALION_DATA_DIR"];
+  return override ? resolve(override) : DEFAULT_DATA_ROOT;
+}
+
+/** 断言某个路径不在真实数据目录里。测试用它保护自己。 */
+export function assertNotRealData(path: string): void {
+  if (!isTestMode()) return;
+  const real = realDataRoot();
+  const target = resolve(path);
+  if (target === real || target.startsWith(real + sep)) {
+    throw new Error(
+      `测试模式下拒绝访问真实数据目录：${target}\n` +
+        `（真实目录是 ${real}；测试应该用临时目录）`,
+    );
+  }
+}
+
+export function personasRoot(): string {
+  return join(dataRoot(), "personas");
+}
+
 export function personaDir(personaId: string): string {
-  return join(PROJECT_ROOT, personaId);
+  return join(personasRoot(), personaId);
 }
 
 export function personaMemoryDir(personaId: string): string {
   return join(personaDir(personaId), "memory");
+}
+
+/** 聊天记录库的位置（独立组件，和人格数据同级但分开） */
+export function chatlogPath(): string {
+  const override = process.env["CHATLOG_DB"];
+  if (override) return resolve(override);
+  return join(dataRoot(), "chatlogs", "chat.sqlite3");
 }
