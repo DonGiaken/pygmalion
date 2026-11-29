@@ -394,6 +394,7 @@
     const es = new EventSource("/api/stream");
 
     es.addEventListener("ready", (e) => {
+      void loadHistory();
       renderState(JSON.parse(e.data));
     });
 
@@ -450,6 +451,36 @@
       modeBtn.textContent = mode === "virgo" ? "她" : "我";
       modeBtn.style.opacity = mode === "virgo" ? "1" : "0.7";
       addSys(mode === "virgo" ? "切回她了" : "现在是镜子：她用你的方式说话");
+    });
+
+    // ★ 界面显示全部历史；她只看到窗口内的那些（这是两件事）
+    let oldestAt = null;
+    async function loadHistory(before) {
+      const q = before ? `?before=${before}&limit=50` : "?limit=50";
+      const r = await fetch("/api/history" + q);
+      const d = await r.json();
+      const msgs = d.messages || [];
+      if (msgs.length === 0) return;
+      // 一次性渲染（历史在最前，所以 prepend 到 log 顶部）
+      const frag = document.createDocumentFragment();
+      for (const m of msgs) {
+        const row = document.createElement("div");
+        row.className = "row " + (m.self ? "agent" : "user");
+        const b = document.createElement("div");
+        b.className = "bubble";
+        b.textContent = m.text;
+        row.appendChild(b);
+        frag.appendChild(row);
+      }
+      log.insertBefore(frag, log.firstChild);
+      oldestAt = msgs[0].at;
+      scroll();
+    }
+
+    // 她翻记录时给个提示
+    es.addEventListener("recall", (e) => {
+      const d = JSON.parse(e.data);
+      addSys("（她在翻以前的记录：" + (d.query || "") + "）");
     });
 
     es.addEventListener("message", (e) => {

@@ -15,6 +15,8 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { replyDelayMs } from "./timing.ts";
+import { RECALL_TOOL, runRecall } from "./recall.ts";
+import type { ChatLog } from "./chatlog/index.ts";
 
 import {
   applyAgentTurn,
@@ -40,7 +42,7 @@ import {
   type BehaviorSpec,
 } from "./behavior.ts";
 import { looksLikeQuestion } from "./expression.ts";
-import { chat, type ChatMessage, type LlmConfig } from "./llm.ts";
+import { chat, chatWithTools, type ChatMessage, type LlmConfig } from "./llm.ts";
 import {
   addThought,
   consumeThought,
@@ -217,10 +219,35 @@ export class Session {
   /** 余念：没当场说出来的后续想法 */
   private mind: Mind;
 
-  constructor(personaId: string, llm: LlmConfig) {
+  /** 聊天记录库（注入才有"翻记录"能力；为 null 时她只能看窗口） */
+  private chatlog: ChatLog | null = null;
+  private chatlogConversationId: string | null = null;
+  private participantNames = new Map<string, string>();
+  private selfParticipantId: string | null = null;
+  private userParticipantId: string | null = null;
+
+  constructor(
+    personaId: string,
+    llm: LlmConfig,
+    chatlogOptions?: {
+      chatlog: ChatLog;
+      conversationId: string;
+      selfParticipantId: string;
+      userParticipantId: string;
+      participantNames: Map<string, string>;
+    },
+  ) {
     this.personaId = personaId;
     this.llm = llm;
     this.persona = loadPersona(personaId);
+
+    if (chatlogOptions) {
+      this.chatlog = chatlogOptions.chatlog;
+      this.chatlogConversationId = chatlogOptions.conversationId;
+      this.selfParticipantId = chatlogOptions.selfParticipantId;
+      this.userParticipantId = chatlogOptions.userParticipantId;
+      this.participantNames = chatlogOptions.participantNames;
+    }
     this.baseline = loadExpressionBaseline();
 
     this.memoryDir = personaMemoryDir(personaId);
@@ -523,6 +550,91 @@ export class Session {
   /**
    * 回应用户。返回她要说的话（可能多条）。
    */
+
+  /**
+   * 往聊天记录库写一条。
+   *
+   * ★ 这是**双写**：内存里的窗口（memory.history）和持久记录（chatlog）
+   *   各写各的，互不影响。删人格不会影响记录，导出记录也不需要人格。
+   *   没注入 chatlog 时这是空操作。
+   */
+  private logToChatLog(content: string, fromUser: boolean): void {
+    if (!this.chatlog || !this.chatlogConversationId || !this.selfParticipantId) return;
+    try {
+      this.chatlog.appendMessage({
+        conversationId: this.chatlogConversationId,
+        senderId: fromUser
+          ? (this.userParticipantId ?? this.selfParticipantId)
+          : this.selfParticipantId,
+        content,
+      });
+    } catch {
+      /* 记录失败不该打断对话 */
+    }
+  }
+
+  /** 她开始翻记录时会被调用（前端可以显示"正在翻记录"） */
+  onRecall?: (query: string) => void;
+
+  /**
+   * 生成回复 —— 允许她先"去翻一下以前的记录"。
+   *
+   * ★ 关键设计：
+   *   她看到的上下文只有窗口内的 HISTORY_REPLAY 条。
+   *   更早的东西她**没有**，想用得自己查（调 recall 工具）。
+   *   查不到就如实说记不清 —— 不许凭印象编。
+   *
+   *   最多两轮：先让她决定查不查，查完再生成。
+   *   不做无限循环 —— 真人翻两次也就够了。
+   */
+  private async generateWithRecall(systemPrompt: string): Promise<string> {
+    if (!this.chatlog || !this.chatlogConversationId) {
+      return chat(this.llm, [
+        { role: "system", content: systemPrompt },
+        ...this.messages,
+      ]);
+    }
+
+    const convo: ChatMessage[] = [
+      { role: "system", content: systemPrompt },
+      ...this.messages,
+    ];
+
+    for (let round = 0; round < 2; round++) {
+      const result = await chatWithTools(this.llm, convo, [RECALL_TOOL]);
+
+      if (result.toolCalls.length === 0) return result.content;
+
+      convo.push({
+        role: "assistant",
+        content: result.content || "",
+        tool_calls: result.toolCalls,
+      });
+
+      for (const call of result.toolCalls) {
+        let payload: { query?: unknown } = {};
+        try {
+          payload = JSON.parse(call.function.arguments || "{}") as { query?: unknown };
+        } catch {
+          payload = {};
+        }
+        const query = String(payload.query ?? "");
+        this.onRecall?.(query);
+
+        const { text } = runRecall(
+          this.chatlog,
+          this.chatlogConversationId,
+          query,
+          this.participantNames,
+        );
+        convo.push({ role: "tool", tool_call_id: call.id, content: text });
+      }
+    }
+
+    // 两轮之后还没收敛：不带工具再要一次纯文本
+    return chat(this.llm, convo);
+  }
+
   async respond(userText: string): Promise<string[]> {
     this.lastTurnSilent = false;
     await this.flush();
@@ -591,6 +703,7 @@ export class Session {
 
     this.messages.push({ role: "user", content: userText });
     this.memory.appendTurn({ role: "user", content: userText, at: now.toISOString() });
+    this.logToChatLog(userText, true);
 
     // ★ 纯溢出：这轮只说她自己的事，不回应
     if (pureSpill && spill) {
@@ -631,10 +744,7 @@ export class Session {
 
     let reply: string;
     try {
-      reply = await chat(this.llm, [
-        { role: "system", content: systemPrompt },
-        ...this.messages,
-      ]);
+      reply = await this.generateWithRecall(systemPrompt);
     } catch (error) {
       this.messages.pop();
       throw error;
@@ -698,6 +808,7 @@ export class Session {
       content: agentText,
       at: new Date().toISOString(),
     });
+    this.logToChatLog(agentText, false);
     this.memory.saveHistory();
     this.affect = applyAgentTurn(this.affect, new Date());
     this.save();

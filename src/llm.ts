@@ -6,8 +6,32 @@
  */
 
 export interface ChatMessage {
-  role: "system" | "user" | "assistant";
+  role: "system" | "user" | "assistant" | "tool";
   content: string;
+  /** assistant 发起工具调用时带这个；tool 回填结果时带 tool_call_id */
+  tool_calls?: ToolCall[];
+  tool_call_id?: string;
+}
+
+export interface ToolCall {
+  id: string;
+  type?: "function";
+  function: { name: string; arguments: string };
+}
+
+/** OpenAI 兼容的函数定义 */
+export interface ToolDef {
+  type: "function";
+  function: {
+    name: string;
+    description: string;
+    parameters: Record<string, unknown>;
+  };
+}
+
+export interface ChatResult {
+  content: string;
+  toolCalls: ToolCall[];
 }
 
 export interface LlmConfig {
@@ -73,4 +97,57 @@ export async function chat(
   }
 
   return content;
+}
+
+
+/**
+ * 带工具调用的一次补全。
+ *
+ * ★ 为什么要这个：
+ *   "她去翻以前的聊天记录"必须是她**主动发起的动作**，
+ *   不能是我们每轮把全部历史塞进上下文 —— 那样她就是在偷看，
+ *   而且上下文会无限膨胀。
+ *
+ * 返回可能是纯文本（她决定直接回答），也可能是若干工具调用（她想先查一下）。
+ */
+export async function chatWithTools(
+  config: LlmConfig,
+  messages: ChatMessage[],
+  tools: ToolDef[],
+  options: { temperature?: number } = {},
+): Promise<ChatResult> {
+  const url = `${config.baseUrl.replace(/\/+$/, "")}/chat/completions`;
+
+  const response = await fetch(url, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${config.apiKey}`,
+    },
+    body: JSON.stringify({
+      model: config.model,
+      messages,
+      temperature: options.temperature ?? 1.0,
+      ...(tools.length > 0 ? { tools, tool_choice: "auto" } : {}),
+    }),
+  });
+
+  if (!response.ok) {
+    const body = await response.text().catch(() => "");
+    throw new Error(
+      `LLM 请求失败 ${response.status} ${response.statusText}\n${body.slice(0, 500)}`,
+    );
+  }
+
+  const data = (await response.json()) as {
+    choices?: Array<{
+      message?: { content?: string | null; tool_calls?: ToolCall[] };
+    }>;
+  };
+
+  const msg = data.choices?.[0]?.message;
+  return {
+    content: typeof msg?.content === "string" ? msg.content : "",
+    toolCalls: Array.isArray(msg?.tool_calls) ? msg.tool_calls : [],
+  };
 }

@@ -15,6 +15,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { join } from "node:path";
 
+import { ChatLog } from "./chatlog/index.ts";
 import { mirrorLine, shouldMirror } from "./mirror.ts";
 import { TYPING_GRACE_MS, TYPING_IDLE_MS } from "./timing.ts";
 import { buildMiraProfile, generateAsMira, sampleNoPunct, sampleTargetChars } from "./mira.ts";
@@ -53,7 +54,31 @@ function push(event: string, data: unknown): void {
 // ---------------------------------------------------------------- 服务
 
 const llm = readLlmConfig();
-const session = new Session(PERSONA_ID, llm);
+// ── 聊天记录库（独立组件；这里只是接上，不侵入记忆）──
+const CHATLOG_PATH = process.env["CHATLOG_DB"] ?? join(PROJECT_ROOT, "chatlogs", "chat.sqlite3");
+const CHATLOG_CONV = "main";
+const chatlog = ChatLog.open(CHATLOG_PATH);
+
+const chUser = chatlog.upsertParticipant({ handle: "chen", displayName: "你", kind: "human" });
+const chVirgo = chatlog.upsertParticipant({ handle: PERSONA_ID, displayName: PERSONA_ID, kind: "bot" });
+if (!chatlog.listConversations().some((c) => c.id === CHATLOG_CONV)) {
+  chatlog.createConversation({ id: CHATLOG_CONV, title: "和她的对话", members: [chUser.id, chVirgo.id] });
+}
+const participantNames = new Map<string, string>([
+  [chUser.id, "你"],
+  [chVirgo.id, "她"],
+]);
+
+const session = new Session(PERSONA_ID, llm, {
+  chatlog,
+  conversationId: CHATLOG_CONV,
+  selfParticipantId: chVirgo.id,
+  userParticipantId: chUser.id,
+  participantNames,
+});
+
+// 她开始翻记录时，让前端知道（显示"正在翻记录"）
+session.onRecall = (query) => push("recall", { query });
 
 const INDEX_HTML = readFileSync(
   join(PROJECT_ROOT, "public", "index.html"),
@@ -354,6 +379,27 @@ const server = createServer((req, res) => {
     // 心跳：前端每次输入都打一下，服务端据此判断"他还在打"
     lastUserTypingAt = Date.now();
     json(res, 200, { ok: true });
+    return;
+  }
+
+  if (req.method === "GET" && url.pathname === "/api/history") {
+    // ★ 界面显示**全部**历史；但她只看到窗口内的那些（HISTORY_REPLAY）。
+    //   这是两件事，不要混。
+    const limitRaw = Number(url.searchParams.get("limit") ?? 50);
+    const beforeRaw = url.searchParams.get("before");
+    const messages = chatlog.listMessages({
+      conversationId: CHATLOG_CONV,
+      limit: Number.isFinite(limitRaw) ? limitRaw : 50,
+      ...(beforeRaw ? { before: Number(beforeRaw) } : {}),
+    });
+    json(res, 200, {
+      messages: messages.map((m) => ({
+        id: m.id,
+        at: m.createdAt,
+        self: m.senderId === chVirgo.id,
+        text: m.content,
+      })),
+    });
     return;
   }
 
