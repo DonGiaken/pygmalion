@@ -263,6 +263,7 @@
     row.appendChild(bubble);
     log.appendChild(row);
     scroll();
+    return row;
   }
 
   function addSys(text, isError) {
@@ -299,8 +300,10 @@
     const text = input.value.trim();
     if (!text || sendBtn.disabled) return;
 
-    // ★ 不在这里画气泡：统一由轮询渲染。
-    //   乐观渲染 + 轮询 = 必现重复（服务端写入时间比本地 Date.now() 晚几毫秒）。
+    // ★ 立刻画出来 —— 点了发送却看不到自己说的话，像是没反应。
+    //   轮询拿回同一条时会认领它（见 pendingEcho），所以不会重复。
+    const myRow = addBubble(text, "user");
+    pendingEcho.push({ text, row: myRow });
     input.value = "";
     autoGrow();
     setBusy(true);
@@ -325,6 +328,10 @@
         setBusy(false);
       }
     } catch (e) {
+      // 没发出去就不能留在界面上 —— 撤回它并说明
+      const i = pendingEcho.findIndex((x) => x.row === myRow);
+      if (i >= 0) pendingEcho.splice(i, 1);
+      myRow.remove();
       addSys("发送失败：" + e.message, true);
       setBusy(false);
     }
@@ -426,10 +433,28 @@ let lastSeenAt = 0;
 let polling = false;
 /** 历史加载完之后才允许轮询 —— 否则会把已渲染的历史再画一遍 */
 let historyLoaded = false;
+/** 已渲染的最早一条的时间戳，往上翻页用。
+ *  ★ 必须在模块作用域：loadHistory 在 connect() 开头就被调用，
+ *    如果它声明在后面会撞上 TDZ，历史永远加载不出来（实测白屏）。 */
+let oldestAt = null;
+/** 已经提示过的错误时间戳，避免同一件事每秒刷屏 */
+let lastProblemAt = 0;
+/** 当前模式：她 / 我（镜子）。send() 也要用，所以放模块作用域。 */
+let mode = "virgo";
 // ★ 按消息 id 去重。
 //   只比较时间戳不够：自己发的那句会先乐观渲染一次，
 //   轮询又拉回来一次 —— 实测界面上出现两条一模一样的话。
 const seen = new Set();
+
+/**
+ * 已经画在屏幕上、但还没被轮询确认的"我发的消息"。
+ *
+ * ★ 为什么要这个：
+ *   自己发的话必须**立刻**看到（否则点了发送像没反应），
+ *   但服务端也会把它存进库、轮询再拉回来 —— 会重复一次。
+ *   所以先画，然后等轮询里出现同内容的那条时，**认领并跳过渲染**。
+ */
+const pendingEcho = [];
 
 async function poll() {
   if (!historyLoaded || polling) return;
@@ -441,6 +466,13 @@ async function poll() {
       if (m.at > lastSeenAt) lastSeenAt = m.at;
       if (seen.has(m.id)) continue;   // ← 渲染过就不再画
       seen.add(m.id);
+
+      // 自己发的话已经画过了：认领掉，不要再画一遍
+      if (!m.self && pendingEcho.length > 0 && pendingEcho[0].text === m.text) {
+        pendingEcho.shift();
+        continue;
+      }
+
       addBubble(m.text, m.self ? "agent" : "user");
       if (m.self) {
         turnCount++;
@@ -485,7 +517,6 @@ setInterval(poll, 1000);
     // ── 模式：她 / 我（镜子）──
     //   "跟自己的残像说话"不是另一个助手，它的目标不是有用，
     //   是让你看见自己怎么说话（docs/mira-spec.md §1）。
-    let mode = "virgo";
     const modeBtn = document.getElementById("mode");
     modeBtn.addEventListener("click", () => {
       mode = mode === "virgo" ? "mira" : "virgo";
@@ -495,7 +526,6 @@ setInterval(poll, 1000);
     });
 
     // ★ 界面显示全部历史；她只看到窗口内的那些（这是两件事）
-    let oldestAt = null;
     async function loadHistory(before) {
       const q = before ? `?before=${before}&limit=50` : "?limit=50";
       let d;

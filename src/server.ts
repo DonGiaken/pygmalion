@@ -199,13 +199,13 @@ async function handleSend(req: IncomingMessage, res: ServerResponse): Promise<vo
       });
       push("typing", { on: false });
       if (out.length === 0) {
-        push("problem", { message: "镜子这次没有输出" });
+        reportProblem("镜子这次没有输出");
         return;
       }
       for (const m of out) push("message", { text: m, mira: true });
     } catch (error) {
       push("typing", { on: false });
-      push("problem", { message: (error as Error).message });
+      reportProblem((error as Error).message);
     }
     return;
   }
@@ -231,13 +231,13 @@ async function handleSend(req: IncomingMessage, res: ServerResponse): Promise<vo
         push("silent", {});
         return;
       }
-      push("problem", { message: "她这次没有输出" });
+      reportProblem("她这次没有输出");
       return;
     }
     await pushMessages(messages);
   } catch (error) {
     push("typing", { on: false });
-    push("problem", { message: (error as Error).message });
+    reportProblem((error as Error).message);
   }
 }
 
@@ -319,6 +319,21 @@ function loadMira(): MiraState {
  *   而决定何时发送的是服务端。所以前端只发心跳，等待由这边做。
  */
 let lastUserTypingAt = 0;
+
+/**
+ * 最近一次失败。
+ *
+ * ★ 之前错误只走 SSE 的 problem 事件，而前端改成轮询后
+ *   就没有任何通道了 —— 失败既不显示也不打日志，
+ *   表现为"发了消息她没回，什么都不知道"。
+ *   现在存下来给轮询取走，同时打 stderr。
+ */
+let lastProblem: { message: string; at: number } | null = null;
+
+function reportProblem(message: string): void {
+  lastProblem = { message, at: Date.now() };
+  console.error(`[pygmalion] 出错：${message}`);
+}
 
 /** 用户最近那句话（用于判断"是不是还没说完"） */
 let lastUserText = "";
@@ -485,6 +500,8 @@ const server = createServer((req, res) => {
         text: m.content,
       })),
       typing: session.isBusy,
+      // 失败要让界面看见，否则"发了没回"变成无声的黑洞
+      problem: lastProblem && lastProblem.at > after ? lastProblem : null,
     });
     return;
   }
