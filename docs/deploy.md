@@ -64,15 +64,39 @@ LLM_BASE_URL=https://api.deepseek.com/v1
 LLM_API_KEY=sk-...
 LLM_MODEL=deepseek-chat
 
-# ★ 必填。没有它，任何知道域名的人都能读你的全部聊天记录
-PYGMALION_TOKEN=<用 openssl rand -hex 16 生成>
+# ★ 必填：访问这个服务要登录
+PYGMALION_USER=chen
+PYGMALION_PASSWORD=换成你自己的密码
 ```
 
-生成令牌：
+**没有认证会拒绝启动**——任何知道地址的人都能读你的全部聊天记录、花你的 API 额度。
 
-```bash
-openssl rand -hex 16
+### 认证是怎么工作的
+
 ```
+浏览器 → 登录页（用户名 + 密码）
+       → POST /api/login
+       → 服务端校验 → 签发 30 天会话令牌
+       → 写进 HttpOnly cookie（JS 读不到）
+       → 之后每次请求自动带上
+```
+
+会话存在 `data/auth/sessions.json`，**重启服务不掉线**。
+
+| 配置 | 行为 |
+|---|---|
+| `PYGMALION_USER` + `PYGMALION_PASSWORD` | 登录页，用户名密码换会话（推荐） |
+| `PYGMALION_TOKEN` | 静态令牌，`/?t=xxx` 直接进（给脚本用） |
+| 都不配 + 绑 127.0.0.1 | 不认证（本地开发） |
+| 都不配 + 对外绑定 | **拒绝启动** |
+
+安全细节：
+- 密码比较用 `timingSafeEqual`，不会被时序攻击推出前缀
+- 登录失败限速：每 IP 10 次 / 10 分钟，超了即使密码对也不发令牌
+- 会话令牌 32 字节随机，只在签发时出现一次
+
+改密码：改 `.env` → `docker compose up -d --force-recreate`。
+**已签发的会话不会自动失效**，要立刻踢掉所有人就删 `data/auth/sessions.json`。
 
 ---
 
@@ -108,13 +132,7 @@ sudo systemctl reload caddy
 
 DNS 把域名 A 记录指到服务器 IP，Caddy 会自动申请证书。
 
-然后手机打开：
-
-```
-https://你的域名/?t=<PYGMALION_TOKEN>
-```
-
-打开一次就种下 cookie，之后直接访问域名即可。
+然后手机打开 `https://你的域名/`，会看到登录页，输用户名密码即可。
 
 ---
 
@@ -157,7 +175,9 @@ tar czf ~/pygmalion-$(date +%F).tgz -C /opt/pygmalion data
 
 | 现象 | 检查 |
 |---|---|
-| 页面 401 | 地址后面加 `/?t=<令牌>` |
+| 一直跳登录页 | 用户名密码不对；`docker compose logs` 看有没有报限速 |
+| 登录后立刻又掉 | cookie 没存住 —— 检查域名和 Caddy 是否一致；HTTPS 才有 SameSite 保护 |
+| 想强制所有人重新登录 | 删 `data/auth/sessions.json` 后重启 |
 | 页面能开但没回复 | `docker compose logs`，现在失败会打日志也会显示在界面上 |
 | 发消息按钮灰着 | 她在回上一条时按钮会禁用；超过 30 秒还灰着说明卡住了，看日志 |
 | 数据没了 | 检查 `data/` 有没有挂进去（`docker compose exec pygmalion ls /data`） |

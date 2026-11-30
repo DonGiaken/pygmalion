@@ -17,6 +17,7 @@ import { join } from "node:path";
 
 import { ChatLog } from "./chatlog/index.ts";
 import { chatlogPath } from "./paths.ts";
+import { Auth } from "./auth.ts";
 import { mirrorLine, shouldMirror } from "./mirror.ts";
 import { TYPING_GRACE_MS, TYPING_IDLE_MS } from "./timing.ts";
 import { buildMiraProfile, generateAsMira, sampleNoPunct, sampleTargetChars } from "./mira.ts";
@@ -366,7 +367,13 @@ async function waitForUserToStopTyping(): Promise<void> {
  *
  * 没设 PYGMALION_TOKEN 时不启用（本地开发、冒烟测试）。
  */
-const AUTH_TOKEN = process.env["PYGMALION_TOKEN"] ?? "";
+const AUTH = new Auth({
+  user: process.env["PYGMALION_USER"],
+  password: process.env["PYGMALION_PASSWORD"],
+  token: process.env["PYGMALION_TOKEN"],
+});
+AUTH.prune();
+
 
 /**
  * 服务是不是只绑在本机。
@@ -377,11 +384,11 @@ const AUTH_TOKEN = process.env["PYGMALION_TOKEN"] ?? "";
  */
 const LOOPBACK_ONLY = ["127.0.0.1", "localhost", "::1", "[::1]"].includes(HOST);
 
-if (!LOOPBACK_ONLY && !AUTH_TOKEN) {
+if (!LOOPBACK_ONLY && !AUTH.required) {
   console.error("");
-  console.error("  ✗ 拒绝启动：对外绑定（PYGMALION_HOST=" + HOST + "）但没有设置 PYGMALION_TOKEN。");
-  console.error("    没有令牌，任何知道地址的人都能读你的全部聊天记录、花你的 API 额度。");
-  console.error("    生成一个：openssl rand -hex 16");
+  console.error("  ✗ 拒绝启动：对外绑定（PYGMALION_HOST=" + HOST + "）但没有配置认证。");
+  console.error("    没有认证，任何知道地址的人都能读你的全部聊天记录、花你的 API 额度。");
+  console.error("    设置 PYGMALION_USER + PYGMALION_PASSWORD（推荐），或 PYGMALION_TOKEN。");
   console.error("");
   process.exit(1);
 }
@@ -401,57 +408,88 @@ function readCookie(req: IncomingMessage, name: string): string | null {
 function guard(req: IncomingMessage, res: ServerResponse, url: URL): boolean {
   // 只绑本机时不做认证：外部本来就够不着
   if (LOOPBACK_ONLY) return true;
-  if (!AUTH_TOKEN) return true;
+  if (!AUTH.required) return true;
 
-  // 1) 带令牌的链接：种 cookie 然后重定向到干净地址（避免令牌留在历史里）
+  // 1) 静态令牌链接（给命令行 / 临时分享用）：种 cookie 后跳到干净地址
   const fromQuery = url.searchParams.get("t");
-  if (fromQuery && fromQuery === AUTH_TOKEN) {
+  if (fromQuery && AUTH.verify(fromQuery) && AUTH.mode === "token") {
     res.setHeader(
       "Set-Cookie",
-      `${COOKIE_NAME}=${AUTH_TOKEN}; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000`,
+      `${COOKIE_NAME}=${fromQuery}; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000`,
     );
     res.writeHead(302, { Location: url.pathname });
     res.end();
     return false;
   }
 
-  // 2) 已种下的 cookie
-  if (readCookie(req, COOKIE_NAME) === AUTH_TOKEN) return true;
+  // 2) 会话 cookie
+  if (AUTH.verify(readCookie(req, COOKIE_NAME))) return true;
 
   // 3) 命令行 / 客户端用 Bearer
-  if (req.headers.authorization === `Bearer ${AUTH_TOKEN}`) return true;
+  const bearer = (req.headers.authorization ?? "").replace(/^Bearer\s+/i, "");
+  if (bearer && AUTH.verify(bearer)) return true;
 
   // 给一个能输令牌的页面。直接甩 JSON 只会让人一脸问号。
   const wantsHtml = (req.headers.accept ?? "").includes("text/html");
   if (wantsHtml) {
+    // 用户名 + 密码登录（也兼容直接贴静态令牌）
     const html = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>需要令牌</title>
+<title>登录</title>
 <style>
+  *{box-sizing:border-box}
   body{margin:0;height:100vh;display:flex;align-items:center;justify-content:center;
-       background:#111;color:#e8e8e8;font:15px/1.7 -apple-system,system-ui,sans-serif}
-  form{width:min(420px,88vw)}
-  h1{font-size:17px;font-weight:500;margin:0 0 6px}
-  p{color:#888;margin:0 0 18px;font-size:13px}
-  input{width:100%;box-sizing:border-box;padding:12px;border-radius:10px;
-        border:1px solid #333;background:#1a1a1a;color:#eee;font-size:15px}
-  button{margin-top:12px;width:100%;padding:12px;border-radius:10px;border:0;
-         background:#7a6bd8;color:#fff;font-size:15px}
+       background:#0b0b0d;color:#e8e8e8;font:15px/1.7 -apple-system,system-ui,sans-serif}
+  form{width:min(380px,88vw)}
+  h1{font-size:17px;font-weight:500;margin:0 0 22px}
+  label{display:block;font-size:12px;color:#888;margin:14px 0 6px}
+  input{width:100%;padding:12px;border-radius:10px;border:1px solid #2b2b30;
+        background:#151518;color:#eee;font-size:16px}
+  input:focus{outline:none;border-color:#6c5ce7}
+  button{margin-top:22px;width:100%;padding:13px;border-radius:10px;border:0;
+         background:#6c5ce7;color:#fff;font-size:15px;font-weight:500}
+  button:disabled{opacity:.5}
+  #err{color:#e06c75;font-size:13px;margin-top:12px;min-height:20px}
 </style></head><body>
-<form onsubmit="event.preventDefault();
-  const t=document.querySelector('input').value.trim();
-  if(t) location.href='/?t='+encodeURIComponent(t);">
-  <h1>需要令牌</h1>
-  <p>这个部署对外网开放，需要 PYGMALION_TOKEN 才能进入。</p>
-  <input type="password" placeholder="粘贴令牌" autofocus>
-  <button type="submit">进入</button>
-</form></body></html>`;
+<form id="f">
+  <h1>登录</h1>
+  <label>用户名</label>
+  <input id="u" autocomplete="username" autocapitalize="none">
+  <label>密码</label>
+  <input id="p" type="password" autocomplete="current-password">
+  <button id="b" type="submit">进入</button>
+  <div id="err"></div>
+</form>
+<script>
+document.getElementById("f").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const b = document.getElementById("b");
+  const err = document.getElementById("err");
+  b.disabled = true; err.textContent = "";
+  try {
+    const r = await fetch("/api/login", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        user: document.getElementById("u").value,
+        password: document.getElementById("p").value,
+      }),
+    });
+    if (r.ok) { location.href = "/"; return; }
+    err.textContent = "用户名或密码不对";
+  } catch {
+    err.textContent = "连不上服务器";
+  }
+  b.disabled = false;
+});
+</script>
+</body></html>`;
     res.writeHead(401, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" });
     res.end(html);
     return false;
   }
 
-  json(res, 401, { error: "需要令牌。打开 /?t=<你的 PYGMALION_TOKEN>" });
+  json(res, 401, { error: "未认证" });
   return false;
 }
 
@@ -460,7 +498,45 @@ const server = createServer((req, res) => {
 
   // 健康检查放在认证之前，方便容器和反代探活
   if (url.pathname === "/healthz") {
-    json(res, 200, { ok: true, persona: PERSONA_ID, auth: AUTH_TOKEN ? "on" : "off" });
+    json(res, 200, { ok: true, persona: PERSONA_ID, auth: AUTH.mode });
+    return;
+  }
+
+  // 登录：用用户名密码换会话令牌
+  if (req.method === "POST" && url.pathname === "/api/login") {
+    void (async () => {
+    const raw = await readBody(req);
+    let user = "";
+    let password = "";
+    try {
+      const body = JSON.parse(raw) as { user?: unknown; password?: unknown };
+      user = String(body.user ?? "");
+      password = String(body.password ?? "");
+    } catch {
+      json(res, 400, { error: "请求体不是合法 JSON" });
+      return;
+    }
+
+    const ip = req.socket.remoteAddress ?? "unknown";
+    const session = AUTH.login(ip, user, password);
+    if (!session) {
+      // 不区分"用户名错"和"密码错"，也不提限速 —— 不泄露信息
+      json(res, 401, { error: "用户名或密码不对" });
+      return;
+    }
+    res.setHeader(
+      "Set-Cookie",
+      `${COOKIE_NAME}=${session.token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000`,
+    );
+    json(res, 200, { ok: true });
+    })();
+    return;
+  }
+
+  if (req.method === "POST" && url.pathname === "/api/logout") {
+    AUTH.logout(readCookie(req, COOKIE_NAME));
+    res.setHeader("Set-Cookie", `${COOKIE_NAME}=; Path=/; HttpOnly; Max-Age=0`);
+    json(res, 200, { ok: true });
     return;
   }
 
