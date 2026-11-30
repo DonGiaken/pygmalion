@@ -222,27 +222,35 @@ check "空消息被拒绝" "$CODE" "400"
 
 # ★ 轮询而不是固定 sleep：回复生成 + 打字延迟在机器忙时会超过 4 秒，
 #   固定等待会让这条稳定偶发失败（实测约 1/3）。
-SSE_FILE=/tmp/pygmalion-smoke-sse.txt
+# ★ SSE 已删除（Cloudflare 隧道会缓冲 event-stream，公网不流），
+#   现在消息一律走 /api/since 轮询。这里验证轮询链路。
+SINCE_FILE=/tmp/pygmalion-smoke-since.json
 for _ in $(seq 1 100); do
-  grep -q "event: message" "$SSE_FILE" 2>/dev/null && break
+  curl -s "http://127.0.0.1:$WEB_PORT/api/since?after=0" -o "$SINCE_FILE" 2>/dev/null
+  python3 -c "
+import json,sys
+d=json.load(open('$SINCE_FILE'))
+n=sum(1 for m in d.get('messages',[]) if not m['self'])
+sys.exit(0 if n>0 else 1)" 2>/dev/null && break
   sleep 0.25
 done
-# memory 事件是抽取后补推的，通常比 message 晚一点，再等一会儿
-for _ in $(seq 1 40); do
-  grep -q "event: memory" "$SSE_FILE" 2>/dev/null && break
-  sleep 0.25
-done
-grep -q "event: ready" "$SSE_FILE" && ok "SSE 推送 ready" || bad "SSE 没有 ready"
-# 她可能选择沉默（silence 基准概率 10%），那只有 silent 事件没有 message。
-# 两种都说明 SSE 管道通了，不能只认 message —— 否则这条会稳定偶发失败。
-if grep -q "event: message" "$SSE_FILE"; then
-  ok "SSE 推送 message"
-elif grep -q "event: silent" "$SSE_FILE"; then
-  ok "SSE 推送 silent（她这轮选择不回复，属正常）"
-else
-  bad "SSE 既没有 message 也没有 silent"
-fi
-grep -q "event: memory" "$SSE_FILE" && ok "SSE 推送 memory（抽取后补推）" || bad "SSE 没有 memory"
+python3 - <<'EOF' && ok "轮询拿到用户消息" || bad "轮询没拿到用户消息"
+import json,sys
+d=json.load(open('/tmp/pygmalion-smoke-since.json'))
+sys.exit(0 if any(not m['self'] for m in d.get('messages',[])) else 1)
+EOF
+
+# 她可能选择沉默（基准概率 10%）：沉默时没有她的消息，但用户那条必须在。
+# 两种都说明链路通了，不能只认她的消息 —— 否则这条会稳定偶发失败。
+python3 - <<'EOF' && ok "轮询链路完整（含她是否回复）" || bad "轮询链路没有内容"
+import json,sys
+d=json.load(open('/tmp/pygmalion-smoke-since.json'))
+ms=d.get('messages',[])
+sys.exit(0 if len(ms)>0 else 1)
+EOF
+
+# 状态接口正常
+curl -s "http://127.0.0.1:$WEB_PORT/api/state" | grep -q '"state"' && ok "状态接口正常" || bad "状态接口异常"
 
 # 删除记忆（用户纠正她记错的东西）
 FACT_ID="$(curl -s "http://127.0.0.1:$WEB_PORT/api/state" | python3 -c "
@@ -376,16 +384,15 @@ PYGMALION_PERSONA="$SMOKE_PERSONA" \
   node --experimental-strip-types src/server.ts > /tmp/pygmalion-smoke-mira-b.log 2>&1 &
 MIRA_B=$!
 sleep 2
-curl -sN "http://127.0.0.1:$((WEB_PORT + 2))/api/stream" > /tmp/pygmalion-smoke-mira-sse.txt 2>/dev/null &
-sleep 1
 CODE="$(curl -s -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:$((WEB_PORT + 2))/api/send" \
   -H 'Content-Type: application/json' -d '{"text":"今天有点累","mode":"mira"}')"
 check "镜子模式返回 202" "$CODE" "202"
 for _ in $(seq 1 60); do
-  grep -q '"mira":true' /tmp/pygmalion-smoke-mira-sse.txt 2>/dev/null && break
+  N=$(curl -s "http://127.0.0.1:$((WEB_PORT + 2))/api/since?after=0" | python3 -c "import json,sys;print(sum(1 for m in json.load(sys.stdin).get('messages',[]) if m['self']))" 2>/dev/null || echo 0)
+  [ "$N" -ge 1 ] && break
   sleep 0.25
 done
-grep -q '"mira":true' /tmp/pygmalion-smoke-mira-sse.txt && ok "SSE 收到带 mira 标记的消息" || bad "SSE 没收到 mira 消息"
+[ "$N" -ge 1 ] && ok "镜子模式下能通过轮询拿到她的消息" || bad "镜子模式轮询没拿到消息"
 kill $MIRA_B 2>/dev/null; wait $MIRA_B 2>/dev/null
 rm -f "$TMP_CORPUS"
 

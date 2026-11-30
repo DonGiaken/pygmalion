@@ -585,6 +585,20 @@ export class Session {
   }
 
 
+  /**
+   * 记下她**刚刚发出去**的一条消息。
+   *
+   * ★ 为什么不再在 respond() 里一次性记：
+   *   她的回复是多条、带间隔的（先一句短的，隔一会儿再补一句）。
+   *   如果在 respond() 里就把整段写进聊天库，界面会一次性全冒出来，
+   *   那种"她正在打字、一句一句发过来"的节奏就没了。
+   *   所以记录点挪到真正"发出去"的那一刻 ——
+   *   由发送层（网页 / 命令行）在每条的延迟之后调用。
+   */
+  logAgentMessage(text: string): void {
+    this.logToChatLog(text, false);
+  }
+
   /** 打开默认聊天库并接上（命令行、网页都写同一份记录） */
   private attachDefaultChatLog(personaId: string): void {
     const log = ChatLog.open(chatlogPath());
@@ -842,7 +856,6 @@ export class Session {
       content: agentText,
       at: new Date().toISOString(),
     });
-    this.logToChatLog(agentText, false);
     this.memory.saveHistory();
     this.affect = applyAgentTurn(this.affect, new Date());
     this.save();

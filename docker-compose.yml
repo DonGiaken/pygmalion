@@ -1,0 +1,25 @@
+# 一条命令起服务：端口只绑本机，由反向代理（Caddy）对外提供 HTTPS。
+#
+#   docker compose up -d
+#
+# ★ 8791 只绑 127.0.0.1：公网直接打 8787 就是明文传令牌，
+#   必须由 Caddy 在前面加 TLS。
+services:
+  pygmalion:
+    build: .
+    container_name: pygmalion
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      PYGMALION_DATA_DIR: /data
+      PYGMALION_HOST: 0.0.0.0
+      PYGMALION_PORT: "8787"
+    ports:
+      - "127.0.0.1:8791:8787"
+    volumes:
+      - ./data:/data
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

@@ -1,0 +1,9 @@
+node_modules
+data
+chatlogs
+mira
+docs
+scripts
+*.log
+.env
+.git

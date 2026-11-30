@@ -38,19 +38,16 @@ const SIMULATE_DELAY = (process.env["PYGMALION_DELAY"] ?? "1") !== "0";
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
-// ---------------------------------------------------------------- SSE
+// ---------------------------------------------------------------- 出站状态
+//
+// ★ 这里原来是一整套 SSE 推送（clients/push/EventSource）。
+//   Cloudflare 隧道会把 text/event-stream 缓冲住，公网一个字节都不流，
+//   所以前端改成轮询，SSE 成了纯死代码 —— 已整体删除。
+//
+//   代价是"发到一半"的状态不再由推送告知，改由 /api/since 的 typing 字段轮询获得。
 
-type SseClient = { id: number; res: ServerResponse };
-
-const clients = new Set<SseClient>();
-let nextClientId = 1;
-
-function push(event: string, data: unknown): void {
-  const payload = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
-  for (const client of clients) {
-    client.res.write(payload);
-  }
-}
+/** 她正在把回复发出去（含多条之间的间隔） */
+let sending = false;
 
 // ---------------------------------------------------------------- 服务
 
@@ -79,7 +76,9 @@ const session = new Session(PERSONA_ID, llm, {
 });
 
 // 她开始翻记录时，让前端知道（显示"正在翻记录"）
-session.onRecall = (query) => push("recall", { query });
+// 翻记录动作现在由 /api/since 的 problem 通道外的普通轮询反映（她发的消息里会提到），
+// 不再单独推送。保留回调便于以后接别的通知方式。
+session.onRecall = () => {};
 
 const INDEX_PATH = join(PROJECT_ROOT, "public", "index.html");
 
@@ -132,10 +131,9 @@ async function maybeReachOut(): Promise<void> {
 }
 
 /** 按真人节奏逐条推送 */
-async function pushMessages(messages: string[], proactive = false): Promise<void> {
+async function pushMessages(messages: string[], _proactive = false): Promise<void> {
   const energy = session.energyNow();
-
-  push("typing", { on: true });
+  sending = true;
 
   // ★ 先等他打完 —— 他还在敲的时候插话是最不像人的地方
   if (SIMULATE_DELAY) await waitForUserToStopTyping();
@@ -147,21 +145,16 @@ async function pushMessages(messages: string[], proactive = false): Promise<void
     if (index > 0 && SIMULATE_DELAY) {
       await sleep(interMessageDelayMs(message));
     }
-    push("message", { text: message, proactive, first: index === 0 });
+    // ★ 记录点在这里：真正"发出去"的那一刻，而不是生成完就写库。
+    //   这样界面轮询到的节奏，和她打字发出的节奏一致。
+    session.logAgentMessage(message);
   }
 
-  push("typing", { on: false });
-  push("state", session.stateSummary());
+  sending = false;
 
-  // ★ 记忆抽取是在后台跑的，上面的 state 快照可能还没包含刚落盘的事实。
-  //   等它结束再补推一次，否则界面上"她记得的事"要刷新页面才更新。
-  void session
-    .flush()
-    .then(() => {
-      push("state", session.stateSummary());
-      push("memory", session.memorySummary());
-    })
-    .catch(() => {});
+  // 记忆抽取在后台跑；等它结束再让状态可查，
+  // 否则界面上"她记得的事"要刷新页面才更新。
+  void session.flush().catch(() => {});
 }
 
 async function handleSend(req: IncomingMessage, res: ServerResponse): Promise<void> {
@@ -203,20 +196,21 @@ async function handleSend(req: IncomingMessage, res: ServerResponse): Promise<vo
     }
     json(res, 202, { ok: true });
     try {
-      push("typing", { on: true });
+      sending = true;
       const out = await generateAsMira(llm, mira.profile, text, {
         temperature: 1.0,
         targetChars: sampleTargetChars(mira.profile.features, mira.profile.lengths),
         noPunct: sampleNoPunct(mira.profile.features),
       });
-      push("typing", { on: false });
       if (out.length === 0) {
+        sending = false;
         reportProblem("镜子这次没有输出");
         return;
       }
-      for (const m of out) push("message", { text: m, mira: true });
+      for (const m of out) session.logAgentMessage(m);
+      sending = false;
     } catch (error) {
-      push("typing", { on: false });
+      sending = false;
       reportProblem((error as Error).message);
     }
     return;
@@ -236,19 +230,15 @@ async function handleSend(req: IncomingMessage, res: ServerResponse): Promise<vo
   try {
     const messages = await session.respond(text, { messageId: clientId });
     if (messages.length === 0) {
-      push("typing", { on: false });
+      sending = false;
       // 她选择不回复，不是出错
-      if (session.lastTurnSilent) {
-        push("state", session.stateSummary());
-        push("silent", {});
-        return;
-      }
+      if (session.lastTurnSilent) return;
       reportProblem("她这次没有输出");
       return;
     }
     await pushMessages(messages);
   } catch (error) {
-    push("typing", { on: false });
+    sending = false;
     reportProblem((error as Error).message);
   }
 }
@@ -418,6 +408,12 @@ function guard(req: IncomingMessage, res: ServerResponse, url: URL): boolean {
 const server = createServer((req, res) => {
   const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
 
+  // 健康检查放在认证之前，方便容器和反代探活
+  if (url.pathname === "/healthz") {
+    json(res, 200, { ok: true, persona: PERSONA_ID, auth: AUTH_TOKEN ? "on" : "off" });
+    return;
+  }
+
   // ★ 认证必须在任何路由之前
   if (!guard(req, res, url)) return;
 
@@ -430,34 +426,10 @@ const server = createServer((req, res) => {
     return;
   }
 
-  if (req.method === "GET" && url.pathname === "/api/stream") {
-    res.writeHead(200, {
-      "Content-Type": "text/event-stream; charset=utf-8",
-      "Cache-Control": "no-store",
-      Connection: "keep-alive",
-      "X-Accel-Buffering": "no",
-    });
+  // /api/stream（SSE）已删除：Cloudflare 隧道会缓冲 event-stream，
+  // 公网一个字节都不流。前端改轮询后它就是死代码。
 
-    const client: SseClient = { id: nextClientId++, res };
-    clients.add(client);
-
-    // 连上先给一份当前状态
-    res.write(`event: ready\ndata: ${JSON.stringify(session.stateSummary())}\n\n`);
-    res.write(
-      `event: memory\ndata: ${JSON.stringify(session.memorySummary())}\n\n`,
-    );
-
-    const keepAlive = setInterval(() => res.write(": ping\n\n"), 25_000);
-
-    req.on("close", () => {
-      clearInterval(keepAlive);
-      clients.delete(client);
-    });
-
-    void maybeReachOut();
-    return;
-  }
-
+  // 主动搭话的检查曾经挂在 SSE 连接上；现在由定时器按需触发（见文件末尾）。
   if (req.method === "GET" && url.pathname === "/api/mirror") {
     const latest = recentUserMessages(1)[0] ?? "";
     const line = shouldMirror(latest)
@@ -511,7 +483,7 @@ const server = createServer((req, res) => {
         self: m.senderId === chVirgo.id,
         text: m.content,
       })),
-      typing: session.isBusy,
+      typing: sending || session.isBusy,
       // 失败要让界面看见，否则"发了没回"变成无声的黑洞
       problem: lastProblem && lastProblem.at > after ? lastProblem : null,
     });
@@ -543,11 +515,7 @@ const server = createServer((req, res) => {
       }
       const removed = session.forget(id);
       json(res, removed ? 200 : 404, { ok: removed });
-      if (removed) {
-        // 让所有开着的页面同步更新
-        push("memory", session.memorySummary());
-        push("state", session.stateSummary());
-      }
+      // 删掉的事实会在下一次 /api/state 轮询里反映出来
     })();
     return;
   }
@@ -596,6 +564,16 @@ server.listen(PORT, HOST, () => {
   }
   console.log("");
 });
+
+/**
+ * 主动搭话检查。
+ *
+ * ★ 原来它挂在 SSE 连接上（每开一个页面就查一次"该不该先开口"）。
+ *   SSE 删掉之后必须自己定时跑，否则她永远不会主动找你。
+ */
+setInterval(() => {
+  void maybeReachOut();
+}, 5 * 60_000);
 
 let shuttingDown = false;
 for (const signal of ["SIGINT", "SIGTERM"] as const) {
