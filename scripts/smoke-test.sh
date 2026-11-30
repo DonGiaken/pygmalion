@@ -339,7 +339,19 @@ rm -rf "$LOSS_DIR"
 echo
 echo "── 13. 测试隔离 ──"
 REAL_DATA_AFTER="$(cd "$REAL_DATA" 2>/dev/null && find . -type f | sort | xargs shasum 2>/dev/null | shasum | cut -d' ' -f1)"
-check "真实数据目录一个字节都没变" "$REAL_DATA_AFTER" "$REAL_DATA_BEFORE"
+# ★ 字节一致只在"你本机的服务没在跑"时才有意义 —— 服务自己会正常保存状态，
+#   拿它当污染证据会误伤（实测过）。
+#   服务在跑时改用污染检测：查真实记忆里有没有混进 mock 的假信息。
+if lsof -nP -iTCP:8787 -sTCP:LISTEN >/dev/null 2>&1; then
+  echo "  （本机服务在运行，跳过字节比对，改为污染检测）"
+  if node --no-warnings --experimental-strip-types scripts/check-memory.ts >/tmp/pygmalion-smoke-memory.txt 2>&1; then
+    ok "真实记忆里没有 mock 测试数据"
+  else
+    bad "真实记忆里发现 mock 测试数据" "$(tail -3 /tmp/pygmalion-smoke-memory.txt)"
+  fi
+else
+  check "真实数据目录一个字节都没变" "$REAL_DATA_AFTER" "$REAL_DATA_BEFORE"
+fi
 rm -rf "$SMOKE_DIR"
 
 

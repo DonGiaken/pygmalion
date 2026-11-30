@@ -367,6 +367,24 @@ async function waitForUserToStopTyping(): Promise<void> {
  * 没设 PYGMALION_TOKEN 时不启用（本地开发、冒烟测试）。
  */
 const AUTH_TOKEN = process.env["PYGMALION_TOKEN"] ?? "";
+
+/**
+ * 服务是不是只绑在本机。
+ *
+ * ★ 本地开发不该被令牌挡住：绑在 127.0.0.1 时外部根本连不上，
+ *   要令牌纯属自找麻烦（实测：本地打开直接看到一串 JSON 报错）。
+ *   一旦对外绑定（0.0.0.0 / 具体网卡），令牌就是必须的。
+ */
+const LOOPBACK_ONLY = ["127.0.0.1", "localhost", "::1", "[::1]"].includes(HOST);
+
+if (!LOOPBACK_ONLY && !AUTH_TOKEN) {
+  console.error("");
+  console.error("  ✗ 拒绝启动：对外绑定（PYGMALION_HOST=" + HOST + "）但没有设置 PYGMALION_TOKEN。");
+  console.error("    没有令牌，任何知道地址的人都能读你的全部聊天记录、花你的 API 额度。");
+  console.error("    生成一个：openssl rand -hex 16");
+  console.error("");
+  process.exit(1);
+}
 const COOKIE_NAME = "pyg";
 
 function readCookie(req: IncomingMessage, name: string): string | null {
@@ -381,6 +399,8 @@ function readCookie(req: IncomingMessage, name: string): string | null {
 
 /** 返回 true 表示已放行；false 表示已经回了 401 */
 function guard(req: IncomingMessage, res: ServerResponse, url: URL): boolean {
+  // 只绑本机时不做认证：外部本来就够不着
+  if (LOOPBACK_ONLY) return true;
   if (!AUTH_TOKEN) return true;
 
   // 1) 带令牌的链接：种 cookie 然后重定向到干净地址（避免令牌留在历史里）
@@ -400,6 +420,36 @@ function guard(req: IncomingMessage, res: ServerResponse, url: URL): boolean {
 
   // 3) 命令行 / 客户端用 Bearer
   if (req.headers.authorization === `Bearer ${AUTH_TOKEN}`) return true;
+
+  // 给一个能输令牌的页面。直接甩 JSON 只会让人一脸问号。
+  const wantsHtml = (req.headers.accept ?? "").includes("text/html");
+  if (wantsHtml) {
+    const html = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>需要令牌</title>
+<style>
+  body{margin:0;height:100vh;display:flex;align-items:center;justify-content:center;
+       background:#111;color:#e8e8e8;font:15px/1.7 -apple-system,system-ui,sans-serif}
+  form{width:min(420px,88vw)}
+  h1{font-size:17px;font-weight:500;margin:0 0 6px}
+  p{color:#888;margin:0 0 18px;font-size:13px}
+  input{width:100%;box-sizing:border-box;padding:12px;border-radius:10px;
+        border:1px solid #333;background:#1a1a1a;color:#eee;font-size:15px}
+  button{margin-top:12px;width:100%;padding:12px;border-radius:10px;border:0;
+         background:#7a6bd8;color:#fff;font-size:15px}
+</style></head><body>
+<form onsubmit="event.preventDefault();
+  const t=document.querySelector('input').value.trim();
+  if(t) location.href='/?t='+encodeURIComponent(t);">
+  <h1>需要令牌</h1>
+  <p>这个部署对外网开放，需要 PYGMALION_TOKEN 才能进入。</p>
+  <input type="password" placeholder="粘贴令牌" autofocus>
+  <button type="submit">进入</button>
+</form></body></html>`;
+    res.writeHead(401, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" });
+    res.end(html);
+    return false;
+  }
 
   json(res, 401, { error: "需要令牌。打开 /?t=<你的 PYGMALION_TOKEN>" });
   return false;
