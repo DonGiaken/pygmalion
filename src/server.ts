@@ -81,10 +81,17 @@ const session = new Session(PERSONA_ID, llm, {
 // 她开始翻记录时，让前端知道（显示"正在翻记录"）
 session.onRecall = (query) => push("recall", { query });
 
-const INDEX_HTML = readFileSync(
-  join(PROJECT_ROOT, "public", "index.html"),
-  "utf8",
-);
+const INDEX_PATH = join(PROJECT_ROOT, "public", "index.html");
+
+/**
+ * 每次请求都重新读 —— 16K 的文件，代价可以忽略。
+ *
+ * ★ 之前是启动时读进内存，结果改了前端必须重启服务才生效，
+ *   手机上看到的一直是旧页面，排查时很容易误判成"没修好"。
+ */
+function indexHtml(): string {
+  return readFileSync(INDEX_PATH, "utf8");
+}
 
 function json(res: ServerResponse, status: number, body: unknown): void {
   const text = JSON.stringify(body);
@@ -327,15 +334,72 @@ async function waitForUserToStopTyping(): Promise<void> {
   }
 }
 
+
+// ---------------------------------------------------------------- 认证
+/**
+ * 令牌认证。
+ *
+ * ★ 只要进程能被别人访问到，就必须有这一层：
+ *   /api/history 会返回**全部**聊天记录，/api/send 会花你的 API 额度。
+ *   没有认证就上公网 = 把这两样都送给任何人。
+ *
+ * 用法：
+ *   PYGMALION_TOKEN=<随机串> pnpm web
+ *   手机打开 http://<地址>/?t=<随机串>  →  种下 cookie，之后正常访问
+ *
+ * 没设 PYGMALION_TOKEN 时不启用（本地开发、冒烟测试）。
+ */
+const AUTH_TOKEN = process.env["PYGMALION_TOKEN"] ?? "";
+const COOKIE_NAME = "pyg";
+
+function readCookie(req: IncomingMessage, name: string): string | null {
+  const raw = req.headers.cookie;
+  if (!raw) return null;
+  for (const part of raw.split(";")) {
+    const [k, ...v] = part.trim().split("=");
+    if (k === name) return v.join("=");
+  }
+  return null;
+}
+
+/** 返回 true 表示已放行；false 表示已经回了 401 */
+function guard(req: IncomingMessage, res: ServerResponse, url: URL): boolean {
+  if (!AUTH_TOKEN) return true;
+
+  // 1) 带令牌的链接：种 cookie 然后重定向到干净地址（避免令牌留在历史里）
+  const fromQuery = url.searchParams.get("t");
+  if (fromQuery && fromQuery === AUTH_TOKEN) {
+    res.setHeader(
+      "Set-Cookie",
+      `${COOKIE_NAME}=${AUTH_TOKEN}; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000`,
+    );
+    res.writeHead(302, { Location: url.pathname });
+    res.end();
+    return false;
+  }
+
+  // 2) 已种下的 cookie
+  if (readCookie(req, COOKIE_NAME) === AUTH_TOKEN) return true;
+
+  // 3) 命令行 / 客户端用 Bearer
+  if (req.headers.authorization === `Bearer ${AUTH_TOKEN}`) return true;
+
+  json(res, 401, { error: "需要令牌。打开 /?t=<你的 PYGMALION_TOKEN>" });
+  return false;
+}
+
 const server = createServer((req, res) => {
   const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
+
+  // ★ 认证必须在任何路由之前
+  if (!guard(req, res, url)) return;
 
   if (req.method === "GET" && (url.pathname === "/" || url.pathname === "/index.html")) {
     res.writeHead(200, {
       "Content-Type": "text/html; charset=utf-8",
       "Cache-Control": "no-store",
     });
-    res.end(INDEX_HTML);
+    res.end(indexHtml());
     return;
   }
 
@@ -400,6 +464,27 @@ const server = createServer((req, res) => {
         self: m.senderId === chVirgo.id,
         text: m.content,
       })),
+    });
+    return;
+  }
+
+  if (req.method === "GET" && url.pathname === "/api/since") {
+    // ★ 轮询取新消息。
+    //   为什么不用 SSE：Cloudflare 隧道会把 text/event-stream 缓冲住，
+    //   本地正常、公网一个字节都不流（实测）。轮询任何代理都能过。
+    const after = Number(url.searchParams.get("after") ?? 0);
+    const fresh = chatlog
+      .listMessages({ conversationId: CHATLOG_CONV, limit: 100 })
+      .filter((m) => m.createdAt > after);
+
+    json(res, 200, {
+      messages: fresh.map((m) => ({
+        id: m.id,
+        at: m.createdAt,
+        self: m.senderId === chVirgo.id,
+        text: m.content,
+      })),
+      typing: session.isBusy,
     });
     return;
   }

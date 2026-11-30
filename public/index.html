@@ -299,7 +299,8 @@
     const text = input.value.trim();
     if (!text || sendBtn.disabled) return;
 
-    addBubble(text, "user");
+    // ★ 不在这里画气泡：统一由轮询渲染。
+    //   乐观渲染 + 轮询 = 必现重复（服务端写入时间比本地 Date.now() 晚几毫秒）。
     input.value = "";
     autoGrow();
     setBusy(true);
@@ -317,6 +318,7 @@
         setBusy(false);
         return;
       }
+      void poll();
       if (!res.ok && res.status !== 202) {
         const body = await res.json().catch(() => ({}));
         addSys(body.error || ("请求失败 " + res.status), true);
@@ -390,56 +392,95 @@
     }
   }
 
-  function connect() {
-    const es = new EventSource("/api/stream");
-
-    es.addEventListener("ready", (e) => {
-      void loadHistory();
-      renderState(JSON.parse(e.data));
-    });
-
-    es.addEventListener("memory", (e) => {
-      renderMemory(JSON.parse(e.data));
-    });
-
-    es.addEventListener("state", (e) => {
-      renderState(JSON.parse(e.data));
-    });
-
-    es.addEventListener("typing", (e) => {
-      const { on } = JSON.parse(e.data);
-      typing.classList.toggle("on", !!on);
-      // 全部消息发完才解锁发送
-      setBusy(!!on);
+// ── 照见：每 6 轮问一次，有值得说的才显示 ──
+//   不显示分数，只显示"你最近 vs 你平时"的变化（docs/mira-spec.md §14）
+let turnCount = 0;
+let mirrorBusy = false;
+async function maybeMirror() {
+  if (turnCount % 6 !== 0 || mirrorBusy) return;
+  mirrorBusy = true;
+  try {
+    const r = await fetch("/api/mirror");
+    const d = await r.json();
+    if (d && d.line) {
+      const el = document.createElement("div");
+      el.className = "sys";
+      el.style.opacity = "0.7";
+      el.style.fontStyle = "italic";
+      el.textContent = "〔" + d.line + "〕";
+      log.appendChild(el);
       scroll();
-    });
+    }
+  } catch {
+    /* 照见失败不影响对话 */
+  } finally {
+    mirrorBusy = false;
+  }
+}
 
 
-    // ── 照见：每 6 轮问一次，有值得说的才显示 ──
-    //   不显示分数，只显示"你最近 vs 你平时"的变化（docs/mira-spec.md §14）
-    let turnCount = 0;
-    let mirrorBusy = false;
-    async function maybeMirror() {
-      if (turnCount % 6 !== 0 || mirrorBusy) return;
-      mirrorBusy = true;
-      try {
-        const r = await fetch("/api/mirror");
-        const d = await r.json();
-        if (d && d.line) {
-          const el = document.createElement("div");
-          el.className = "sys";
-          el.style.opacity = "0.7";
-          el.style.fontStyle = "italic";
-          el.textContent = "〔" + d.line + "〕";
-          log.appendChild(el);
-          scroll();
-        }
-      } catch {
-        /* 照见失败不影响对话 */
-      } finally {
-        mirrorBusy = false;
+// ★ 轮询新消息。
+//   SSE 在 Cloudflare 隧道里会被缓冲（本地正常、公网不流），
+//   所以消息一律走轮询 —— 任何代理、任何网络都能过。
+let lastSeenAt = 0;
+let polling = false;
+/** 历史加载完之后才允许轮询 —— 否则会把已渲染的历史再画一遍 */
+let historyLoaded = false;
+// ★ 按消息 id 去重。
+//   只比较时间戳不够：自己发的那句会先乐观渲染一次，
+//   轮询又拉回来一次 —— 实测界面上出现两条一模一样的话。
+const seen = new Set();
+
+async function poll() {
+  if (!historyLoaded || polling) return;
+  polling = true;
+  try {
+    const r = await fetch("/api/since?after=" + lastSeenAt);
+    const d = await r.json();
+    for (const m of d.messages || []) {
+      if (m.at > lastSeenAt) lastSeenAt = m.at;
+      if (seen.has(m.id)) continue;   // ← 渲染过就不再画
+      seen.add(m.id);
+      addBubble(m.text, m.self ? "agent" : "user");
+      if (m.self) {
+        turnCount++;
+        void maybeMirror();
       }
     }
+    if (typeof d.typing === "boolean") typing.classList.toggle("on", d.typing);
+  } catch {
+    /* 网络抖动就下一轮再说 */
+  } finally {
+    polling = false;
+  }
+}
+setInterval(poll, 1000);
+
+  /**
+   * 启动。
+   *
+   * ★ 不用 SSE 了。
+   *   Cloudflare 隧道会把 text/event-stream 缓冲住（本地能流、公网不流），
+   *   而 EventSource 会不停重连 —— 实测隧道日志里每几秒一条 canceled，
+   *   连接被这些死连接占着，页面反而更不稳。
+   *   现在状态和消息都走轮询，任何代理都能过。
+   */
+  async function connect() {
+    async function pullState() {
+      try {
+        const r = await fetch("/api/state");
+        const d = await r.json();
+        if (d && d.state) renderState(d.state);
+      } catch {
+        /* 下一轮再试 */
+      }
+    }
+
+    await pullState();
+    await loadHistory();
+
+    // 状态（精力、情绪）不用每秒拉，10 秒够了
+    setInterval(pullState, 10000);
 
     // ── 模式：她 / 我（镜子）──
     //   "跟自己的残像说话"不是另一个助手，它的目标不是有用，
@@ -463,10 +504,14 @@
         d = await r.json();
       } catch {
         addSys("（历史记录没加载出来）");
+        historyLoaded = true;   // 就算失败也放行轮询，别整个页面卡死
         return;
       }
       const msgs = d.messages || [];
-      if (msgs.length === 0) return;
+      if (msgs.length === 0) {
+        historyLoaded = true;
+        return;
+      }
       // 一次性渲染（历史在最前，所以 prepend 到 log 顶部）
       const frag = document.createDocumentFragment();
       for (const m of msgs) {
@@ -480,8 +525,12 @@
       }
       log.insertBefore(frag, log.firstChild);
       oldestAt = msgs[0].at;
+      if (lastSeenAt === 0) lastSeenAt = msgs[msgs.length - 1].at;
+      historyLoaded = true;
       scroll();
     }
+
+
 
     // ★ 滚到顶部就继续往前取 —— 目标是"以往的记录都能看到"，
     //   不是只显示第一页。
@@ -497,41 +546,8 @@
       });
     });
 
-    // 她翻记录时给个提示
-    es.addEventListener("recall", (e) => {
-      const d = JSON.parse(e.data);
-      addSys("（她在翻以前的记录：" + (d.query || "") + "）");
-    });
 
-    es.addEventListener("message", (e) => {
-      const d = JSON.parse(e.data);
-      if (d.proactive && d.first) addSys("她先开口了");
-      addBubble(d.text, "agent", !!d.proactive, !!d.mira);
-      turnCount++;
-      maybeMirror();
-    });
 
-    es.addEventListener("silent", () => {
-      const el = document.createElement("div");
-      el.className = "sys";
-      el.style.opacity = "0.55";
-      el.textContent = "已读";
-      log.appendChild(el);
-      scroll();
-      setBusy(false);
-    });
-
-    es.addEventListener("problem", (e) => {
-      addSys(JSON.parse(e.data).message, true);
-      typing.classList.remove("on");
-      setBusy(false);
-    });
-
-    es.onerror = () => {
-      setBusy(false);
-      typing.classList.remove("on");
-      // 浏览器会自动重连，这里不额外处理
-    };
   }
 
   // 状态面板里没有记忆时给个提示
