@@ -11,6 +11,7 @@ COPY package.json ./
 COPY src ./src
 COPY prompts ./prompts
 COPY public ./public
+COPY seed ./seed
 COPY deploy/entrypoint.sh ./entrypoint.sh
 RUN chmod +x ./entrypoint.sh
 

@@ -12,9 +12,17 @@ PERSONA="${PYGMALION_PERSONA:-virgo}"
 DIR="${PYGMALION_DATA_DIR:-/data}/personas/${PERSONA}"
 
 if [ ! -f "$DIR/config.json" ]; then
-  echo "[pygmalion] 首次启动：初始化人格 ${PERSONA}"
-  node --no-warnings --experimental-strip-types src/new-persona.ts "$PERSONA" --seed=1 --force \
-    || echo "[pygmalion] 自举失败，请手动放入人格文件到 $DIR"
+  if [ -d "/app/seed/personas/${PERSONA}" ]; then
+    # ★ 优先用仓库里的人格定义 —— 那才是你要的那个她，
+    #   而不是临时随机生成一个性格不同的陌生人。
+    echo "[pygmalion] 首次启动：从 seed 装入人格 ${PERSONA}"
+    mkdir -p "$DIR"
+    cp -R "/app/seed/personas/${PERSONA}/." "$DIR/"
+  else
+    echo "[pygmalion] 首次启动：seed 里没有 ${PERSONA}，随机生成一个人格"
+    node --no-warnings --experimental-strip-types src/new-persona.ts "$PERSONA" --seed=1 --force \
+      || echo "[pygmalion] 自举失败，请手动放入人格文件到 $DIR"
+  fi
 fi
 
 exec node --no-warnings --experimental-strip-types src/server.ts
