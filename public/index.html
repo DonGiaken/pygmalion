@@ -300,10 +300,12 @@
     const text = input.value.trim();
     if (!text || sendBtn.disabled) return;
 
-    // ★ 立刻画出来 —— 点了发送却看不到自己说的话，像是没反应。
-    //   轮询拿回同一条时会认领它（见 pendingEcho），所以不会重复。
+    // ★ 本地发送就只发生在本地：生成 id、立刻显示、记入已渲染集合。
+    //   上行只是为了存档和别的设备能看到 ——
+    //   轮询再拿回这条时，id 已在 seen 里，直接跳过。
+    const clientId = newId();
     const myRow = addBubble(text, "user");
-    pendingEcho.push({ text, row: myRow });
+    seen.add(clientId);
     input.value = "";
     autoGrow();
     setBusy(true);
@@ -312,7 +314,7 @@
       const res = await fetch("/api/send", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ text, mode }),
+        body: JSON.stringify({ text, mode, clientId }),
       });
       // 镜子没有语料时，服务端返回 200 + ok:false
       const bodyPeek = await res.clone().json().catch(() => ({}));
@@ -329,8 +331,7 @@
       }
     } catch (e) {
       // 没发出去就不能留在界面上 —— 撤回它并说明
-      const i = pendingEcho.findIndex((x) => x.row === myRow);
-      if (i >= 0) pendingEcho.splice(i, 1);
+      seen.delete(clientId);
       myRow.remove();
       addSys("发送失败：" + e.message, true);
       setBusy(false);
@@ -447,14 +448,19 @@ let mode = "virgo";
 const seen = new Set();
 
 /**
- * 已经画在屏幕上、但还没被轮询确认的"我发的消息"。
+ * 生成消息 id。
  *
- * ★ 为什么要这个：
- *   自己发的话必须**立刻**看到（否则点了发送像没反应），
- *   但服务端也会把它存进库、轮询再拉回来 —— 会重复一次。
- *   所以先画，然后等轮询里出现同内容的那条时，**认领并跳过渲染**。
+ * ★ 为什么 id 要在前端生成：
+ *   自己发的话必须**立刻**显示，这属于本地行为，不该等服务端。
+ *   但服务端也会把它存进库、轮询再拉回来 —— 会重复。
+ *   如果 id 由服务端给，前端发出去的那一刻并不知道这句话以后叫什么，
+ *   只能靠"内容相同"去猜，重复内容或快速连发时必错。
+ *   前端自己生成 id 之后，认自己那句就是一次 Set 查找。
  */
-const pendingEcho = [];
+function newId() {
+  if (crypto.randomUUID) return crypto.randomUUID();
+  return "m-" + Date.now() + "-" + Math.random().toString(16).slice(2);
+}
 
 async function poll() {
   if (!historyLoaded || polling) return;
@@ -467,19 +473,19 @@ async function poll() {
       if (seen.has(m.id)) continue;   // ← 渲染过就不再画
       seen.add(m.id);
 
-      // 自己发的话已经画过了：认领掉，不要再画一遍
-      if (!m.self && pendingEcho.length > 0 && pendingEcho[0].text === m.text) {
-        pendingEcho.shift();
-        continue;
-      }
-
       addBubble(m.text, m.self ? "agent" : "user");
       if (m.self) {
         turnCount++;
         void maybeMirror();
       }
     }
-    if (typeof d.typing === "boolean") typing.classList.toggle("on", d.typing);
+    // ★ 服务端的 busy 是唯一真相。
+    //   之前这里只切了"正在输入"的动画，却没解锁发送按钮 ——
+    //   一旦发出一条，按钮就永久灰着，再也发不出第二条（实测）。
+    if (typeof d.typing === "boolean") {
+      typing.classList.toggle("on", d.typing);
+      setBusy(d.typing);
+    }
   } catch {
     /* 网络抖动就下一轮再说 */
   } finally {

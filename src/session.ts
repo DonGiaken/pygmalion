@@ -568,10 +568,11 @@ export class Session {
    *   各写各的，互不影响。删人格不会影响记录，导出记录也不需要人格。
    *   没注入 chatlog 时这是空操作。
    */
-  private logToChatLog(content: string, fromUser: boolean): void {
+  private logToChatLog(content: string, fromUser: boolean, id?: string | null): void {
     if (!this.chatlog || !this.chatlogConversationId || !this.selfParticipantId) return;
     try {
       this.chatlog.appendMessage({
+        ...(id ? { id } : {}),
         conversationId: this.chatlogConversationId,
         senderId: fromUser
           ? (this.userParticipantId ?? this.selfParticipantId)
@@ -666,7 +667,7 @@ export class Session {
     return chat(this.llm, convo);
   }
 
-  async respond(userText: string): Promise<string[]> {
+  async respond(userText: string, options: { messageId?: string | null } = {}): Promise<string[]> {
     this.lastTurnSilent = false;
     await this.flush();
 
@@ -736,7 +737,7 @@ export class Session {
 
     this.messages.push({ role: "user", content: userText });
     this.memory.appendTurn({ role: "user", content: userText, at: now.toISOString() });
-    this.logToChatLog(userText, true);
+    this.logToChatLog(userText, true, options.messageId ?? null);
 
     // ★ 纯溢出：这轮只说她自己的事，不回应
     if (pureSpill && spill) {

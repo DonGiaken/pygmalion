@@ -168,10 +168,22 @@ async function handleSend(req: IncomingMessage, res: ServerResponse): Promise<vo
   const raw = await readBody(req);
   let text = "";
   let mode = "virgo";
+  /**
+   * 客户端生成的 id。
+   *
+   * ★ 为什么要客户端给：本地发送必须"立刻显示"，
+   *   而服务端自己生成 id 的话，前端在发出去的那一刻并不知道
+   *   这句话以后叫什么名字，轮询拉回来只能靠**内容相同**去猜 ——
+   *   重复内容、快速连发时必错，还得维护一个回执队列打补丁。
+   *   前端生成 id 之后，认自己那句就是一次 Set 查找。
+   */
+  let clientId: string | null = null;
   try {
-    const body = JSON.parse(raw) as { text?: unknown; mode?: unknown };
+    const body = JSON.parse(raw) as { text?: unknown; mode?: unknown; clientId?: unknown };
     text = String(body.text ?? "").trim();
     mode = String(body.mode ?? "virgo");
+    const cid = typeof body.clientId === "string" ? body.clientId.trim() : "";
+    clientId = cid.length > 0 && cid.length <= 64 ? cid : null;
   } catch {
     json(res, 400, { error: "请求体不是合法 JSON" });
     return;
@@ -222,7 +234,7 @@ async function handleSend(req: IncomingMessage, res: ServerResponse): Promise<vo
   json(res, 202, { ok: true });
 
   try {
-    const messages = await session.respond(text);
+    const messages = await session.respond(text, { messageId: clientId });
     if (messages.length === 0) {
       push("typing", { on: false });
       // 她选择不回复，不是出错

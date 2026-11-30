@@ -48,6 +48,16 @@ export interface Message {
 }
 
 export interface AppendMessageInput {
+  /**
+   * 消息 id。默认由服务端生成。
+   *
+   * ★ 允许客户端指定，是为了"本地先显示"能干净地成立：
+   *   客户端生成 id → 立刻显示 → 带同一个 id 上传。
+   *   之后轮询拉回来时按 id 就能认出是自己刚发的那条，
+   *   不需要靠"内容相同"去猜（重复内容/快速连发时必错）。
+   *   同时天然幂等：同一个 id 重试不会写两条。
+   */
+  id?: string;
   conversationId: string;
   senderId: string;
   content: string;
@@ -220,13 +230,14 @@ export class ChatLog {
    *   旧实现（JSONL）每次整文件重写，两个进程同时写会互相覆盖。
    */
   appendMessage(input: AppendMessageInput): Message {
-    const id = randomUUID();
+    const id = input.id ?? randomUUID();
     const createdAt = input.createdAt ?? Date.now();
     const meta = input.meta ? JSON.stringify(input.meta) : null;
 
+    // OR IGNORE：同一个 id 重复提交（网络重试）不会写两条
     this.db
       .prepare(
-        `INSERT INTO messages (id, conversation_id, sender_id, type, content, created_at, reply_to, meta)
+        `INSERT OR IGNORE INTO messages (id, conversation_id, sender_id, type, content, created_at, reply_to, meta)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(

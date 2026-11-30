@@ -134,6 +134,11 @@ const COMMANDS: Record<string, Command> = {
     summary: "记忆污染自检：真实人格里有没有混进 mock 测试数据",
     note: "团子/产品经理/上海/失眠 是 mock 的固定假信息",
   },
+  pagetest: {
+    script: "test-page.mjs",
+    summary: "页面脚本运行测试（10 项）：白屏 / 立刻显示 / 按 id 去重 / 按钮解锁",
+    note: "用 DOM 桩子真跑一遍页面脚本；不需要浏览器和服务器",
+  },
   recalltest: {
     script: "test-recall.ts",
     summary: "翻记录工具（15 项）：查到怎么说 / 查不到不许编",
