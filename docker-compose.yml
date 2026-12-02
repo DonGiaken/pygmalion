@@ -1,9 +1,8 @@
-# 一条命令起服务：端口只绑本机，由反向代理（Caddy）对外提供 HTTPS。
-#
 #   docker compose up -d
 #
-# ★ 8791 只绑 127.0.0.1：公网直接打 8787 就是明文传令牌，
-#   必须由 Caddy 在前面加 TLS。
+# ★ 端口不对外：由你现成的 nginx 反代 /pygmalion/ 过去。
+#   所以这个容器要接进 nginx 所在的 docker 网络（本机是 dnmp_default），
+#   这样 nginx 里写 `proxy_pass http://pygmalion:8787/;` 才解析得到。
 services:
   pygmalion:
     build: .
@@ -14,12 +13,23 @@ services:
       PYGMALION_DATA_DIR: /data
       PYGMALION_HOST: 0.0.0.0
       PYGMALION_PORT: "8787"
+    # 只绑本机端口，方便 nginx 没起来时直接排查；
+    # 对外只有 nginx 那一条路。
     ports:
       - "127.0.0.1:8791:8787"
     volumes:
       - ./data:/data
+    networks:
+      - dnmp
     logging:
       driver: json-file
       options:
         max-size: "10m"
         max-file: "3"
+
+networks:
+  # 复用 nginx / php84 / mysql 已经在用的那个网络，
+  # 容器名 pygmalion 会成为网络内的主机名。
+  dnmp:
+    external: true
+    name: dnmp_default

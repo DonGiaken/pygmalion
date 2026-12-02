@@ -146,7 +146,29 @@ location ^~ /pygmalion/ {
 
 | 按你环境改 | 说明 |
 |---|---|
-| `http://pygmalion:8787/` | nginx 和容器同网络用服务名；不在就写 `http://127.0.0.1:8791/` |
+| `http://pygmalion:8787/` | 前提是容器和 nginx 在**同一个 docker 网络**（见下）；不同网络就写 `http://127.0.0.1:8791/` |
+
+容器要接进 nginx 所在的网络，否则 nginx 启动时会报
+`host not found in upstream "pygmalion"`：
+
+```yaml
+# docker-compose.yml
+services:
+  pygmalion:
+    container_name: pygmalion
+    networks: [dnmp]
+
+networks:
+  dnmp:
+    external: true
+    name: dnmp_default      # 换成 nginx 实际所在的网络
+```
+
+查网络名：
+
+```bash
+docker inspect nginx --format '{{range $k,$v := .NetworkSettings.Networks}}{{$k}} {{end}}'
+```
 
 `proxy_buffering off` 别去掉：前端是 1 秒轮询，nginx 默认把响应攒着发，
 表现就是"她明明回了，界面要等好几秒才出现"。
