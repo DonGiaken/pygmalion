@@ -1,17 +1,15 @@
 #   docker compose up -d
 #
-# ★ 容器要接进 nginx 所在的那个 docker 网络，否则 nginx 启动会报
+# ★ 整个 pygmalion 目录挂进容器 /app：改代码、改 .env、改人格都不用重建镜像，
+#   重启容器（或什么也不用做）即可生效。
+#
+# ★ 容器还要接进 nginx 所在的那个 docker 网络，否则 nginx 启动会报
 #     nginx: [emerg] host not found in upstream "pygmalion"
 #   因为 nginx 在启动时就把 upstream 解析掉了。
 #
-#   先在你服务器上查 nginx 用的是哪个网络：
-#
+#   查 nginx 的网络名：
 #     docker inspect nginx -f '{{.HostConfig.NetworkMode}}'
-#
-#   把打印出来的名字填到 .env 的 NGINX_NETWORK，或者直接改下面 name: 那行。
-#   常见情况：
-#     - nginx 由别的 compose 项目起的 → 名字形如 <项目名>_default
-#     - nginx 是 docker run 起的      → 名字可能是 bridge 或自建的共享网络
+#   填到 .env 的 NGINX_NETWORK。
 
 services:
   pygmalion:
@@ -20,20 +18,22 @@ services:
     restart: unless-stopped
     env_file: .env
     environment:
-      # 凭据从挂进来的文件读，而不是只在创建时注入一次
+      # 凭据从挂进来的 .env 读（登录时现读，改密码立刻生效）
       PYGMALION_AUTH_FILE: /app/.env
-      PYGMALION_DATA_DIR: /data
+      PYGMALION_DATA_DIR: /app/data
       PYGMALION_HOST: 0.0.0.0
       PYGMALION_PORT: "8787"
-    # 只绑本机端口，方便 nginx 没起来时直接排查；
-    # 对外只有 nginx 那一条路。
     ports:
       - "127.0.0.1:8791:8787"
     volumes:
-      - ./data:/data
-      # ★ 把 .env 只读挂进去，改密码只要编辑这个文件 ——
-      #   不用重建容器，也不用重启服务（登录时现读）。
-      - ./.env:/app/.env:ro
+      # ★ 整个项目目录挂进去，容器里跑的就是你本地这份代码。
+      #   好处：改 src / public / persona / .env 都不用 rebuild。
+      #   代价：镜像里那份代码不再生效（这是有意的）。
+      - ./:/app
+    working_dir: /app
+    # 整个目录挂进来后，镜像里的 /app/entrypoint.sh 被盖住了，
+    # 直接跑项目里的那份（它就在 deploy/ 下）
+    command: ["sh", "./deploy/entrypoint.sh"]
     networks:
       - shared
     logging:
