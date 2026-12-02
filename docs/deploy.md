@@ -15,6 +15,11 @@
 | 域名 | 强烈建议有。没有的话见最后「没有域名」 |
 | DeepSeek key | 手机和服务器都要能出网 |
 
+> 模型名以 [官方文档](https://api-docs.deepseek.com/zh-cn/) 为准：
+> `deepseek-flash`（快、便宜，对话够用）或 `deepseek-v4-pro`（更强、更贵）。
+> V4 系默认开思考模式，本服务默认关掉（`LLM_THINKING=off`）——
+> 实测回复一个"好"字要花 28 个 reasoning token，对聊天是纯负担。
+
 ---
 
 ## 一、准备数据
@@ -60,9 +65,9 @@ cp .env.example .env
 编辑 `.env`，至少要这几项：
 
 ```bash
-LLM_BASE_URL=https://api.deepseek.com/v1
+LLM_BASE_URL=https://api.deepseek.com
 LLM_API_KEY=sk-...
-LLM_MODEL=deepseek-chat
+LLM_MODEL=deepseek-flash
 
 # ★ 必填：访问这个服务要登录
 PYGMALION_USER=chen

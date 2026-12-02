@@ -60,6 +60,24 @@ export function readLlmConfig(): LlmConfig {
   return { baseUrl: baseUrl!, apiKey: apiKey!, model: model! };
 }
 
+
+/**
+ * DeepSeek V4 系（deepseek-flash / deepseek-v4-pro）默认开思考模式。
+ *
+ * ★ 对陪伴型对话这是负担，不是能力：
+ *   实测回复一个"好"字，28 个 reasoning token 全花在推理上，
+ *   不但慢，还按 output 计费。而且她该"脱口而出"，不该每次先想一段。
+ *
+ * 所以默认关掉。要开就设 LLM_THINKING=on。
+ * 老模型（deepseek-chat 等）本来就不带 reasoning，不能给它们传这个字段。
+ */
+function thinkingParam(model: string): Record<string, unknown> {
+  const isV4 = /^deepseek-(flash|v4)/.test(model);
+  if (!isV4) return {};
+  const on = (process.env["LLM_THINKING"] ?? "off").toLowerCase() === "on";
+  return { thinking: { type: on ? "enabled" : "disabled" } };
+}
+
 export async function chat(
   config: LlmConfig,
   messages: ChatMessage[],
@@ -77,6 +95,7 @@ export async function chat(
       model: config.model,
       messages,
       temperature: options.temperature ?? 1.0,
+      ...thinkingParam(config.model),
     }),
   });
 
@@ -128,6 +147,7 @@ export async function chatWithTools(
       model: config.model,
       messages,
       temperature: options.temperature ?? 1.0,
+      ...thinkingParam(config.model),
       ...(tools.length > 0 ? { tools, tool_choice: "auto" } : {}),
     }),
   });
