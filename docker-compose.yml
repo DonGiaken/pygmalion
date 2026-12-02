@@ -6,7 +6,7 @@
 #
 #   先在你服务器上查 nginx 用的是哪个网络：
 #
-#     docker inspect nginx --format '{{range $k,$v := .NetworkSettings.Networks}}{{$k}} {{end}}'
+#     docker inspect nginx -f '{{.HostConfig.NetworkMode}}'
 #
 #   把打印出来的名字填到 .env 的 NGINX_NETWORK，或者直接改下面 name: 那行。
 #   常见情况：
