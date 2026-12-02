@@ -100,7 +100,9 @@ PYGMALION_PASSWORD=换成你自己的密码
 - 登录失败限速：每 IP 10 次 / 10 分钟，超了即使密码对也不发令牌
 - 会话令牌 32 字节随机，只在签发时出现一次
 
-改密码：改 `.env` → `docker compose up -d --force-recreate`。
+改密码：直接编辑 `.env`，**立刻生效，不用重建容器、也不用重启** ——
+`.env` 是以只读方式挂进容器的（`PYGMALION_AUTH_FILE=/app/.env`），
+每次登录现读文件。
 **已签发的会话不会自动失效**，要立刻踢掉所有人就删 `data/auth/sessions.json`。
 
 ---

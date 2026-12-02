@@ -63,17 +63,44 @@ export class Auth {
   private user: string;
   private password: string;
   private staticToken: string;
+  /**
+   * 取当前凭据的函数。
+   *
+   * ★ 为什么不用构造时读到的值：
+   *   容器里的环境变量是创建时注入的，改 .env 既要重建容器，
+   *   改密码还得停服务。把 .env 挂进容器、每次登录现读，
+   *   改密码就是编辑文件 —— 立刻生效，不用重建也不用重启。
+   */
+  private credentialSource: (() => { user: string; password: string }) | null;
   /** ip → 失败次数与重置时间 */
   private attempts = new Map<string, { count: number; resetAt: number }>();
 
-  constructor(options: { user?: string; password?: string; token?: string }) {
+  constructor(options: {
+    user?: string;
+    password?: string;
+    token?: string;
+    credentials?: () => { user: string; password: string };
+  }) {
     this.user = options.user ?? "";
     this.password = options.password ?? "";
     this.staticToken = options.token ?? "";
+    this.credentialSource = options.credentials ?? null;
 
-    if (this.user && this.password) this.mode = "password";
+    if (this.credentialSource) this.mode = "password";
+    else if (this.user && this.password) this.mode = "password";
     else if (this.staticToken) this.mode = "token";
     else this.mode = "off";
+  }
+
+  /** 当前生效的用户名密码（每次都现取） */
+  private current(): { user: string; password: string } {
+    if (!this.credentialSource) return { user: this.user, password: this.password };
+    try {
+      const c = this.credentialSource();
+      return { user: c.user ?? "", password: c.password ?? "" };
+    } catch {
+      return { user: "", password: "" };
+    }
   }
 
   /** 需不需要登录 */
@@ -89,7 +116,12 @@ export class Auth {
    */
   login(ip: string, user: string, password: string): Session | null {
     if (!this.allowAttempt(ip)) return null;
-    if (!safeEqual(user, this.user) || !safeEqual(password, this.password)) {
+    const expected = this.current();
+    if (
+      !expected.password ||
+      !safeEqual(user, expected.user) ||
+      !safeEqual(password, expected.password)
+    ) {
       this.recordFailure(ip);
       return null;
     }
@@ -97,7 +129,7 @@ export class Auth {
 
     const session: Session = {
       token: randomBytes(32).toString("hex"),
-      user: this.user,
+      user: expected.user,
       createdAt: Date.now(),
       expiresAt: Date.now() + SESSION_TTL_MS,
     };

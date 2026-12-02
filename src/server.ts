@@ -367,9 +367,59 @@ async function waitForUserToStopTyping(): Promise<void> {
  *
  * 没设 PYGMALION_TOKEN 时不启用（本地开发、冒烟测试）。
  */
+/**
+ * 从 .env 文件读凭据。
+ *
+ * ★ 为什么读文件而不是只读环境变量：
+ *   环境变量是容器**创建时**注入的，改 .env 必须重建容器，
+ *   改密码还得停一下服务 —— 这不该是改个密码的代价。
+ *
+ *   把 .env 以只读方式挂进容器（docker-compose 里已配），
+ *   每次登录现读文件：编辑 .env 立刻生效，不用重建、不用重启。
+ *
+ *   挂了文件但读不到时，退回环境变量（本地开发 / 没有挂载的情况）。
+ */
+function readEnvFile(path: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!existsSync(path)) return out;
+  for (const line of readFileSync(path, "utf8").split("\n")) {
+    const t = line.trim();
+    if (!t || t.startsWith("#")) continue;
+    const eq = t.indexOf("=");
+    if (eq <= 0) continue;
+    let value = t.slice(eq + 1).trim();
+    // 去掉包裹的引号，否则引号会成为密码的一部分
+    if (
+      (value.startsWith('"') && value.endsWith('"')) ||
+      (value.startsWith("'") && value.endsWith("'"))
+    ) {
+      value = value.slice(1, -1);
+    }
+    out[t.slice(0, eq).trim()] = value;
+  }
+  return out;
+}
+
+const AUTH_FILE = process.env["PYGMALION_AUTH_FILE"] ?? "";
+
+function liveCredentials(): { user: string; password: string } {
+  if (AUTH_FILE) {
+    const fromFile = readEnvFile(AUTH_FILE);
+    if (fromFile["PYGMALION_USER"]) {
+      return {
+        user: fromFile["PYGMALION_USER"] ?? "",
+        password: fromFile["PYGMALION_PASSWORD"] ?? "",
+      };
+    }
+  }
+  return {
+    user: process.env["PYGMALION_USER"] ?? "",
+    password: process.env["PYGMALION_PASSWORD"] ?? "",
+  };
+}
+
 const AUTH = new Auth({
-  user: process.env["PYGMALION_USER"],
-  password: process.env["PYGMALION_PASSWORD"],
+  credentials: liveCredentials,
   token: process.env["PYGMALION_TOKEN"],
 });
 AUTH.prune();

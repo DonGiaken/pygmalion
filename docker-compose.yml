@@ -20,6 +20,8 @@ services:
     restart: unless-stopped
     env_file: .env
     environment:
+      # 凭据从挂进来的文件读，而不是只在创建时注入一次
+      PYGMALION_AUTH_FILE: /app/.env
       PYGMALION_DATA_DIR: /data
       PYGMALION_HOST: 0.0.0.0
       PYGMALION_PORT: "8787"
@@ -29,6 +31,9 @@ services:
       - "127.0.0.1:8791:8787"
     volumes:
       - ./data:/data
+      # ★ 把 .env 只读挂进去，改密码只要编辑这个文件 ——
+      #   不用重建容器，也不用重启服务（登录时现读）。
+      - ./.env:/app/.env:ro
     networks:
       - shared
     logging:
