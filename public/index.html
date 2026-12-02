@@ -286,7 +286,7 @@
     const now = Date.now();
     if (now - lastTypingPing < 500) return;
     lastTypingPing = now;
-    void fetch("/api/typing", { method: "POST" }).catch(() => {});
+    void fetch("api/typing", { method: "POST" }).catch(() => {});
   });
 
   input.addEventListener("input", autoGrow);
@@ -311,7 +311,7 @@
     setBusy(true);
 
     try {
-      const res = await fetch("/api/send", {
+      const res = await fetch("api/send", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ text, mode, clientId }),
@@ -387,7 +387,7 @@
       del.title = "删掉这条";
       del.addEventListener("click", async () => {
         if (!confirm("让她忘掉这条？\n\n" + f.text)) return;
-        const res = await fetch("/api/forget", {
+        const res = await fetch("api/forget", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ id: f.id }),
@@ -408,7 +408,7 @@ async function maybeMirror() {
   if (turnCount % 6 !== 0 || mirrorBusy) return;
   mirrorBusy = true;
   try {
-    const r = await fetch("/api/mirror");
+    const r = await fetch("api/mirror");
     const d = await r.json();
     if (d && d.line) {
       const el = document.createElement("div");
@@ -466,7 +466,7 @@ async function poll() {
   if (!historyLoaded || polling) return;
   polling = true;
   try {
-    const r = await fetch("/api/since?after=" + lastSeenAt);
+    const r = await fetch("api/since?after=" + lastSeenAt);
     const d = await r.json();
     for (const m of d.messages || []) {
       if (m.at > lastSeenAt) lastSeenAt = m.at;
@@ -506,7 +506,7 @@ setInterval(poll, 1000);
   async function connect() {
     async function pullState() {
       try {
-        const r = await fetch("/api/state");
+        const r = await fetch("api/state");
         const d = await r.json();
         if (d && d.state) renderState(d.state);
       } catch {
@@ -536,7 +536,7 @@ setInterval(poll, 1000);
       const q = before ? `?before=${before}&limit=50` : "?limit=50";
       let d;
       try {
-        const r = await fetch("/api/history" + q);
+        const r = await fetch("api/history" + q);
         d = await r.json();
       } catch {
         addSys("（历史记录没加载出来）");

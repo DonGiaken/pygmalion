@@ -417,7 +417,7 @@ function guard(req: IncomingMessage, res: ServerResponse, url: URL): boolean {
       "Set-Cookie",
       `${COOKIE_NAME}=${fromQuery}; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000`,
     );
-    res.writeHead(302, { Location: url.pathname });
+    res.writeHead(302, { Location: url.pathname || "/" });
     res.end();
     return false;
   }
@@ -467,7 +467,7 @@ document.getElementById("f").addEventListener("submit", async (e) => {
   const err = document.getElementById("err");
   b.disabled = true; err.textContent = "";
   try {
-    const r = await fetch("/api/login", {
+    const r = await fetch("api/login", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -475,7 +475,7 @@ document.getElementById("f").addEventListener("submit", async (e) => {
         password: document.getElementById("p").value,
       }),
     });
-    if (r.ok) { location.href = "/"; return; }
+    if (r.ok) { location.href = "./"; return; }
     err.textContent = "用户名或密码不对";
   } catch {
     err.textContent = "连不上服务器";

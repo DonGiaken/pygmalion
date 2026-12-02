@@ -85,21 +85,22 @@ function boot() {
   const posts = [];
 
   const fetchStub = async (url, opts = {}) => {
-    const u = String(url);
-    if (u.startsWith("/api/send")) {
+    // 前端现在用相对路径（api/...），去斜杠后统一匹配
+    const u = String(url).replace(/^\/+/, "");
+    if (u.startsWith("api/send")) {
       posts.push(JSON.parse(opts.body || "{}"));
       return { ok: true, status: 202, clone: () => ({ json: async () => ({ ok: true }) }), json: async () => ({ ok: true }) };
     }
-    if (u.startsWith("/api/history")) {
+    if (u.startsWith("api/history")) {
       return { ok: true, json: async () => ({ messages: state.history }) };
     }
-    if (u.startsWith("/api/state")) {
+    if (u.startsWith("api/state")) {
       return { ok: true, json: async () => ({ state: {} }) };
     }
-    if (u.startsWith("/api/since")) {
+    if (u.startsWith("api/since")) {
       return { ok: true, json: async () => state.since };
     }
-    if (u.startsWith("/api/mirror")) {
+    if (u.startsWith("api/mirror")) {
       return { ok: true, json: async () => ({}) };
     }
     return { ok: true, json: async () => ({}) };

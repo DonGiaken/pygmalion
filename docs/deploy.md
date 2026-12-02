@@ -119,12 +119,12 @@ curl http://127.0.0.1:8791/healthz
 
 ---
 
-## 五、nginx 反代到子域名
+## 五、nginx 反代到 /pygmalion 子路径
 
-证书和 server 块你那边已经有了，**只需要在这个子域名的 server 里加一段 location**：
+证书和 server 块你那边已经有了，**只要在这个域名对应的 server 里加一段 location**：
 
 ```nginx
-location / {
+location ^~ /pygmalion/ {
     proxy_pass http://pygmalion:8787/;
 
     proxy_http_version 1.1;
@@ -141,15 +141,17 @@ location / {
 }
 ```
 
-两处按你环境改：
+`proxy_pass` 末尾那个 `/` 是关键：它会把 `/pygmalion/` 前缀剥掉再转给后端，
+所以 `/pygmalion/api/history` 到容器里就是 `/api/history`。
 
-| 改什么 | 说明 |
+| 按你环境改 | 说明 |
 |---|---|
-| `http://pygmalion:8787/` | nginx 和容器在同一 docker 网络时用服务名；不在就写 `http://127.0.0.1:8791/` |
-| `location /` | 独占子域名用 `/`；如果挂在路径下（如 `/pygmalion/`）改成对应前缀 |
+| `http://pygmalion:8787/` | nginx 和容器同网络用服务名；不在就写 `http://127.0.0.1:8791/` |
 
 `proxy_buffering off` 别去掉：前端是 1 秒轮询，nginx 默认把响应攒着发，
 表现就是"她明明回了，界面要等好几秒才出现"。
+
+> 前端已经改成相对路径（`api/...`），所以挂子路径也能正常工作，不用再配 base。
 
 ---
 
