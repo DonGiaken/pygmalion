@@ -119,106 +119,37 @@ curl http://127.0.0.1:8791/healthz
 
 ---
 
-## 五、nginx 反代到子域名（必须做）
+## 五、nginx 反代到子域名
 
-令牌走明文 HTTP 等于把钥匙贴在门上。用 nginx 把 `pygmalion.你的域名.com`
-转到容器端口 `8791`，证书交给 certbot。
-
-先装：
-
-```bash
-sudo apt install -y nginx certbot python3-certbot-nginx
-```
-
-写配置 `/etc/nginx/conf.d/pygmalion.conf`：
+证书和 server 块你那边已经有了，**只需要在这个子域名的 server 里加一段 location**：
 
 ```nginx
-upstream pygmalion_app {
-    server 127.0.0.1:8791;
-    keepalive 16;
-}
+location / {
+    proxy_pass http://pygmalion:8787/;
 
-# 80：只用来签证书和跳转
-server {
-    listen      80;
-    listen      [::]:80;
-    server_name pygmalion.你的域名.com;
+    proxy_http_version 1.1;
+    proxy_set_header Upgrade           $http_upgrade;
+    proxy_set_header Connection        "upgrade";
+    proxy_set_header Host              $http_host;
+    proxy_set_header X-Real-IP         $remote_addr;
+    proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
 
-    location /.well-known/acme-challenge/ {
-        root /var/www/certbot;
-    }
-
-    location / {
-        return 301 https://$host$request_uri;
-    }
-}
-
-# 443：真正的入口
-server {
-    # http2 写在 listen 上：Ubuntu 自带的是 nginx 1.18/1.24，
-    # 不认识 1.25+ 才有的 `http2 on;`（实测会 [emerg] unknown directive）
-    listen      443 ssl http2;
-    listen      [::]:443 ssl http2;
-    server_name pygmalion.你的域名.com;
-
-    ssl_certificate     /etc/letsencrypt/live/pygmalion.你的域名.com/fullchain.pem;
-    ssl_certificate_key /etc/letsencrypt/live/pygmalion.你的域名.com/privkey.pem;
-
-    # 聊天内容不经过任何中间层缓存
-    add_header Cache-Control "no-store" always;
-    add_header X-Content-Type-Options "nosniff" always;
-    add_header Referrer-Policy "no-referrer" always;
-
-    client_max_body_size 1m;
-
-    location / {
-        proxy_pass http://pygmalion_app;
-        proxy_http_version 1.1;
-
-        # 连接复用 —— 前端每秒轮询一次，不复用会堆出一地 TIME_WAIT
-        proxy_set_header Connection "";
-
-        proxy_set_header Host              $host;
-        proxy_set_header X-Real-IP         $remote_addr;
-        proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto $scheme;
-
-        # ★ 关键。前端是 1 秒轮询，nginx 默认会把响应攒着一起发，
-        #   表现就是"她明明回了，界面要等好几秒才出现"。
-        proxy_buffering         off;
-        proxy_request_buffering off;
-
-        proxy_connect_timeout 5s;
-        proxy_send_timeout    60s;
-        proxy_read_timeout    60s;
-    }
-
-    location = /healthz {
-        access_log off;
-        proxy_pass http://pygmalion_app;
-    }
+    proxy_read_timeout 3600s;
+    proxy_send_timeout 3600s;
+    proxy_buffering    off;
 }
 ```
 
-检查并生效：
+两处按你环境改：
 
-```bash
-sudo nginx -t && sudo systemctl reload nginx
-```
+| 改什么 | 说明 |
+|---|---|
+| `http://pygmalion:8787/` | nginx 和容器在同一 docker 网络时用服务名；不在就写 `http://127.0.0.1:8791/` |
+| `location /` | 独占子域名用 `/`；如果挂在路径下（如 `/pygmalion/`）改成对应前缀 |
 
-签证书（DNS 的 A 记录要先指到服务器 IP）：
-
-```bash
-sudo certbot --nginx -d pygmalion.你的域名.com
-```
-
-> 如果以后把 SSE / WebSocket 加回来，`location /` 里再补：
-> `proxy_set_header Upgrade $http_upgrade;`
-> `proxy_set_header Connection "upgrade";`
-> `proxy_read_timeout 3600s;`
-> 现在不需要 —— 传输已经改成轮询，普通 HTTP 请求就够。
-
-然后手机打开 `https://pygmalion.你的域名.com/`，会看到登录页。
+`proxy_buffering off` 别去掉：前端是 1 秒轮询，nginx 默认把响应攒着发，
+表现就是"她明明回了，界面要等好几秒才出现"。
 
 ---
 
