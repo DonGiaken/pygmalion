@@ -19,6 +19,7 @@
 
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 
 import { personaMemoryDir } from "../src/paths.ts";
 
@@ -56,6 +57,35 @@ function scan(dir: string): Finding[] {
   return findings;
 }
 
+/** 记忆本体现在在 sqlite（memories 表），单独扫。只读打开，绝不写。 */
+function scanSqlite(dir: string): Finding[] {
+  const findings: Finding[] = [];
+  const dbPath = join(dir, "memories.sqlite3");
+  if (!existsSync(dbPath)) return findings;
+
+  const db = new DatabaseSync(dbPath, { readOnly: true });
+  try {
+    const rows = db
+      .prepare("SELECT id, text, keywords FROM memories")
+      .all() as Array<{ id: string; text: string; keywords: string }>;
+    for (const row of rows) {
+      for (const term of [...MOCK_FIXTURES, ...TEST_MARKERS]) {
+        if (row.text.includes(term) || row.keywords.includes(term)) {
+          findings.push({
+            file: "memories.sqlite3",
+            line: 0,
+            term,
+            text: `${row.id} ${row.text.slice(0, 80)}`,
+          });
+        }
+      }
+    }
+  } finally {
+    db.close();
+  }
+  return findings;
+}
+
 const personaArg = process.argv.find((a) => a.startsWith("--persona="));
 const persona = personaArg ? personaArg.split("=")[1] : (process.env["PYGMALION_PERSONA"] ?? "virgo");
 const dir = personaMemoryDir(persona as string);
@@ -67,7 +97,7 @@ if (!existsSync(dir)) {
   process.exit(0);
 }
 
-const findings = scan(dir);
+const findings = [...scan(dir), ...scanSqlite(dir)];
 
 if (findings.length === 0) {
   console.log("  ✓ 未发现 mock 测试数据或测试标记");
@@ -82,7 +112,9 @@ for (const f of findings) {
 console.log(`
   ★ 这些很可能是测试数据被写进了真实人格的记忆。
     她会把它们当成"用户说过的话"，在之后的对话里当事实说出来。
-    处理：人工确认为假后删掉对应行，并检查 facts.jsonl 有没有被抽取成事实。
+    处理：人工确认为假后删掉（jsonl 删行；memories.sqlite3 用
+    sqlite3 打开后 DELETE FROM memories WHERE id='...'），
+    并检查有没有被抽取成事实。
 `);
 
 process.exitCode = 1;

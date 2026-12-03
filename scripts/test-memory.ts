@@ -1,18 +1,20 @@
 /**
- * MemoryStore 的单元测试。
+ * MemoryStore 的单元测试 —— 语义向量版。
  *
  * ★ 为什么单独写：
- *   memory.ts 有 318 行，含去重、改口标记、冲突检测、遗忘、检索、归档。
- *   这些逻辑一直只被冒烟测试**间接**摸到（间接断言 "3 条事实"），
- *   任何一条规则改了都不会立刻报警。
+ *   去重、改口标记、冲突检测、遗忘、检索、归档、迁移、向量补算
+ *   全是纯本地逻辑，任何一条规则改了都要立刻报警。
  *
- * 全部用临时目录，不碰真实记忆。
+ * ★ 全部用临时目录，不碰真实记忆，不需要 API key：
+ *   默认走本地兜底 embedder（确定性二元组向量）；
+ *   "假云端 embedder"注入用来验证异步补算链路（不联网）。
  */
 
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+import { bigramVector, type Embedder } from "../src/embed.ts";
 import { MemoryStore, jaccard, tokenize } from "../src/memory.ts";
 
 let pass = 0;
@@ -24,11 +26,21 @@ const eq = <T,>(n: string, a: T, b: T) => {
   else bad(n, `期望 ${JSON.stringify(b)}，实际 ${JSON.stringify(a)}`);
 };
 
-function fresh(): { store: MemoryStore; dir: string } {
+function fresh(embedder?: Embedder): { store: MemoryStore; dir: string } {
   const dir = mkdtempSync(join(tmpdir(), "pyg-mem-"));
-  const store = new MemoryStore(dir);
+  const store = new MemoryStore(dir, embedder);
   store.load();
   return { store, dir };
+}
+
+/** 模拟云端：模型名可换、embed 是异步的，但向量本体用本地函数算（确定性） */
+function stubCloudEmbedder(model: string): Embedder {
+  return {
+    model,
+    async embed(texts: string[]): Promise<Float32Array[]> {
+      return texts.map((text) => bigramVector(text));
+    },
+  };
 }
 
 // ---------------------------------------------------------------- 文本工具
@@ -48,7 +60,7 @@ console.log("\n── 去重：同一件事说两遍 ──");
   eq("第一次是新增", r1, { added: 1, merged: 0 });
 
   const r2 = store.addFacts([{ text: "养了一只叫团子的猫" }]);
-  eq("完全重复会被合并", r2, { added: 0, merged: 1 });
+  eq("完全重复会被合并（向量余弦=1）", r2, { added: 0, merged: 1 });
   eq("合并后仍然只有一条", store.facts.length, 1);
   ok(`重复提到会提升置信度（${store.facts[0]?.confidence.toFixed(2)}）`);
 
@@ -61,8 +73,7 @@ console.log("\n── 去重：同一件事说两遍 ──");
 console.log("\n── 改口：中度重合要标记 revision ──");
 {
   const { store, dir } = fresh();
-  // 阈值：Jaccard ≥0.85 合并、≥0.5 标记改口、否则算不同的事。
-  // 先算清楚再选例子 —— 第一次选的句子只有 0.44，属于"不同的事"，行为是对的。
+  // 余弦阈值：≥0.92 合并、[0.65, 0.92) 标记改口、<0.65 算不同的事。
   store.addFacts([{ text: "我住在上海浦东" }]);
   const near = store.addFacts([{ text: "我住在上海浦东新区" }]);
   const second = store.facts[1];
@@ -77,7 +88,43 @@ console.log("\n── 改口：中度重合要标记 revision ──");
   rmSync(dir, { recursive: true, force: true });
 }
 
-// ---------------------------------------------------------------- 遗忘
+// ---------------------------------------------------------------- 向量与语义检索
+
+console.log("\n── 语义向量：存储、模型标识、全局检索 ──");
+{
+  const { store, dir } = fresh();
+  store.addFacts([
+    { text: "养了一只叫团子的猫", importance: 0.8 },
+    { text: "住在上海", importance: 0.3 },
+    { text: "最近经常失眠", importance: 0.9 },
+  ]);
+
+  // 每条记忆都带向量和模型标识
+  eq("三条事实都入库", store.facts.length, 3);
+  eq("向量模型标识已记录", store.facts.every((f) => f.embeddingModel === "local-bigram-v1"), true);
+
+  // 语义相关的排在前面：向量参与打分，而不是只看重要度
+  const now = new Date("2026-11-24T15:00:00Z");
+  const hit = store.retrieve("团子今天怎么样", 2, now);
+  eq("语义相关的排第一", hit[0]?.text.includes("团子"), true);
+
+  // 无关查询不硬凑：没有语义相关的也按时间+重要度降级返回（不超限）
+  const none = store.retrieve("量子力学", 2, now);
+  eq("无关查询不超限", none.length <= 2, true);
+
+  rmSync(dir, { recursive: true, force: true });
+}
+
+console.log("\n── 回忆即强化记账 ──");
+{
+  const { store, dir } = fresh();
+  store.addFacts([{ text: "养了一只叫团子的猫" }]);
+  store.retrieve("团子", 5, new Date("2026-11-24T15:00:00Z"));
+  eq("被回忆后访问计数 +1", store.facts[0]?.accessCount, 1);
+  rmSync(dir, { recursive: true, force: true });
+}
+
+// ---------------------------------------------------------------- 遗忘与持久化
 
 console.log("\n── 遗忘 ──");
 {
@@ -90,39 +137,108 @@ console.log("\n── 遗忘 ──");
   rmSync(dir, { recursive: true, force: true });
 }
 
-// ---------------------------------------------------------------- 持久化
-
-console.log("\n── 持久化：重开还记得 ──");
+console.log("\n── 持久化：重开还记得，向量也从库里回来 ──");
 {
   const { store, dir } = fresh();
-  store.addFacts([{ text: "养了一只叫团子的猫" }]);
-  store.saveFacts();
-
-  const reopened = new MemoryStore(dir);
-  reopened.load();
-  eq("重开后还在", reopened.facts.length, 1);
-  if (reopened.facts[0]?.text.includes("团子")) ok("内容正确");
-  else bad("内容正确", String(reopened.facts[0]?.text));
-  rmSync(dir, { recursive: true, force: true });
-}
-
-// ---------------------------------------------------------------- 检索
-
-console.log("\n── 检索 ──");
-{
-  const { store, dir } = fresh();
-  const now = new Date("2026-11-24T15:00:00Z");
   store.addFacts([
     { text: "养了一只叫团子的猫", importance: 0.8 },
     { text: "住在上海", importance: 0.3 },
-    { text: "最近经常失眠", importance: 0.9 },
   ]);
-  const hit = store.retrieve("团子今天怎么样", 2, now);
-  if (hit.length > 0) ok("能检索到相关的");
-  else bad("能检索到相关的", "0 条");
 
-  const none = store.retrieve("量子力学", 2, now);
-  eq("无关查询不硬凑（或只按重要度降级）", none.length <= 2, true);
+  const reopened = new MemoryStore(dir);
+  reopened.load();
+  eq("重开后还在", reopened.facts.length, 2);
+  if (reopened.facts[0]?.text.includes("团子")) ok("内容正确");
+  else bad("内容正确", String(reopened.facts[0]?.text));
+
+  // 向量随行落库并重新载入：重开后语义检索依然生效
+  const hit = reopened.retrieve("团子今天怎么样", 1, new Date("2026-11-24T15:00:00Z"));
+  eq("重开后语义检索仍生效", hit[0]?.text.includes("团子"), true);
+  rmSync(dir, { recursive: true, force: true });
+}
+
+console.log("\n── 归档：旧的不重要记忆淡出但仍在 ──");
+{
+  const { store, dir } = fresh();
+  store.addFacts([{ text: "养了一只叫团子的猫", importance: 0.05 }]);
+  const now = new Date("2026-11-24T15:00:00Z");
+
+  // 把时间拨到 400 天前（直接改库，模拟真实老化）
+  const { DatabaseSync } = await import("node:sqlite");
+  const db = new DatabaseSync(join(dir, "memories.sqlite3"));
+  const archived_db = db.prepare("UPDATE memories SET updated_at = ? WHERE text LIKE ?");
+  archived_db.run(now.getTime() / 1000 - 400 * 86400, "%团子%");
+  db.close();
+  // 直改库后重载：生产环境是进程重启，测试里等价于重新 load()
+  store.load();
+
+  const archived = store.applyForgetting(now);
+  eq("归档了 1 条", archived, 1);
+  eq("活跃事实数为 0", store.factCount, 0);
+  eq("归档后 retrieve 不再返回", store.retrieve("团子", 5, now).length, 0);
+  rmSync(dir, { recursive: true, force: true });
+}
+
+// ---------------------------------------------------------------- 迁移与降级
+
+console.log("\n── 迁移：旧 facts.jsonl 一次性进 sqlite ──");
+{
+  const dir = mkdtempSync(join(tmpdir(), "pyg-migrate-"));
+  const { writeFileSync, existsSync } = await import("node:fs");
+  writeFileSync(
+    join(dir, "facts.jsonl"),
+    [
+      JSON.stringify({
+        id: "legacy-1",
+        text: "养了一只叫团子的猫",
+        confidence: 0.7,
+        importance: 0.8,
+        keywords: ["团子"],
+        source: "user",
+        createdAt: "2026-11-01T00:00:00Z",
+        updatedAt: "2026-11-01T00:00:00Z",
+      }),
+      "",
+    ].join("\n"),
+    "utf8",
+  );
+
+  const store = new MemoryStore(dir);
+  store.load();
+  eq("旧数据迁入", store.facts.length, 1);
+  eq("旧文件改名（数据不删）", existsSync(join(dir, "facts.jsonl")), false);
+  eq("改名后的备份还在", existsSync(join(dir, "facts.jsonl.migrated")), true);
+
+  // 迁移进来的行也要有向量（兜底模式同步补齐）
+  const hit = store.retrieve("团子", 5, new Date("2026-11-24T15:00:00Z"));
+  eq("迁移后的记忆可被语义检索", hit.length, 1);
+  rmSync(dir, { recursive: true, force: true });
+}
+
+console.log("\n── 云端模式：写后异步补算 + 失败降级 ──");
+{
+  const cloud = stubCloudEmbedder("stub-cloud-v1");
+  const { store, dir } = fresh(cloud);
+
+  // 云端 embed 是异步的：addFacts 返回时行已落库但向量可能还没算完
+  const r = store.addFacts([{ text: "养了一只叫团子的猫" }, { text: "住在上海" }]);
+  eq("云端模式写入不阻塞", r, { added: 2, merged: 0 });
+
+  // flushEmbeddings 等补算落地
+  await store.flushEmbeddings();
+
+  const reopened = new MemoryStore(dir, cloud);
+  reopened.load();
+  const hit = reopened.retrieve("团子今天怎么样", 1, new Date("2026-11-24T15:00:00Z"));
+  eq("补算后语义检索生效", hit[0]?.text.includes("团子"), true);
+
+  // 换模型 = 换向量空间：重开时旧模型向量全部重算成新模型
+  const cloud2 = stubCloudEmbedder("stub-cloud-v2");
+  const swapped = new MemoryStore(dir, cloud2);
+  swapped.load();
+  await swapped.flushEmbeddings();
+  const hit2 = swapped.retrieve("团子今天怎么样", 1, new Date("2026-11-24T15:00:00Z"));
+  eq("换模型后自动重算并仍可检索", hit2[0]?.text.includes("团子"), true);
   rmSync(dir, { recursive: true, force: true });
 }
 

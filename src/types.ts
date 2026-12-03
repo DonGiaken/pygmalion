@@ -76,6 +76,19 @@ export interface Fact {
   supersededBy?: string;
   /** 被取代的次数，用于观察"她改口"的频率 */
   revision?: number;
+  /**
+   * 当前强度 0-1 —— 时间衰减与回忆强化的作用对象。
+   * 新记忆从 1 开始；衰减/强化策略（后续话题）作用在这个数上。
+   */
+  strength?: number;
+  /** 情绪价 -1..1；尚不参与检索打分，为"记忆影响状态"层预留 */
+  valence?: number | null;
+  /** 情绪强度 0..1；同上预留 */
+  intensity?: number | null;
+  /** 被回忆的次数（调试与后续"强化"策略用） */
+  accessCount?: number;
+  /** 这条记忆的向量空间标识；null 表示还没算过向量 */
+  embeddingModel?: string | null;
 }
 
 /**

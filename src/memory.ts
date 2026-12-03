@@ -1,26 +1,55 @@
 /**
- * 记忆层。
+ * 记忆层 —— 语义向量版。
  *
  * 设计依据：
  * - docs/spec-subject.md §1.4  人格锁定，记忆是快变量
  * - docs/spec-subject.md §2.4  衰减与差异化衰减
  * - docs/feature-social-browsing.md §3  印象而非存档
- * - docs/feature-personality-init.md §5  冲突消解
+ * - 与用户讨论确定：语义向量（云端 embedding + 本机存储）取代二元组 Jaccard；
+ *   检索做**全局匹配**（每条记忆都参与打分，而不是只取库里最像的一条），
+ *   打分 = 语义相似 × 时间衰减 × 重要性 × 置信度。
  *
  * ★ 本层只存"关于用户的事实"和"她的状态"，不存人格。
+ *
+ * 存储：
+ *   - 长期记忆 → memory/memories.sqlite3（单表 + 向量 BLOB）
+ *   - 对话窗口 → memory/history.jsonl（工作记忆，只做窗口回放）
+ *   - 旧 facts.jsonl 首次打开时自动迁移进 sqlite，成功后在原地改名为
+ *     facts.jsonl.migrated —— 数据不删，只是不再被当作活的数据源。
+ *
+ * 向量：
+ *   - 写入时按当前 embedder 计算并 L2 归一化，随行存 embedding_model；
+ *   - 云端 embedder 失败不阻塞：行先落库（embedding 为空），后台补算；
+ *   - 检索时只有同模型的向量参与点积，其余回退 Jaccard（优雅降级）。
  */
 
-import { existsSync, mkdirSync, readFileSync, writeFileSync, appendFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
+import { DatabaseSync } from "node:sqlite";
 
-import type { Episode, Fact, Impression, Turn } from "./types.ts";
+import {
+  bigramVector,
+  cosine,
+  EMBED_BATCH_LIMIT,
+  getEmbedder,
+  isSyncEmbedder,
+  type Embedder,
+} from "./embed.ts";
+import type { Fact, Turn } from "./types.ts";
 
 // ---------------------------------------------------------------- 文本工具
 
 /**
  * 中文没有空格，用**字符二元组**做轻量分词。
  * 对"猫""面试""妈妈"这类短词的共现判断够用，且不需要引入分词库。
+ * 现在只用于：降级检索、改口/冲突判断的兜底相似度。
  */
 export function tokenize(text: string): string[] {
   const normalized = text
@@ -68,7 +97,79 @@ export function daysSince(iso: string, now: Date): number {
   return Math.max(0, (now.getTime() - then) / 86_400_000);
 }
 
-// ---------------------------------------------------------------- 存储
+// ---------------------------------------------------------------- 相似度阈值
+
+/**
+ * 两种相似度（余弦 / Jaccard）各自的"合并 / 改口 / 无关"边界。
+ *
+ * 余弦阈值按 bge-m3 的经验分布设定，待真实数据校准：
+ *   ≥0.92  语义重复 → 合并
+ *   [0.65, 0.92)  可能矛盾 → 标记改口（两条都保留）
+ *   <0.65  不同的事
+ * Jaccard 阈值沿用旧实现（0.85 / 0.5），行为与之前一致。
+ */
+const SIM_MERGE = 0.92;
+const SIM_CONFLICT = 0.65;
+const JAC_MERGE = 0.85;
+const JAC_CONFLICT = 0.5;
+
+// ---------------------------------------------------------------- 存储行
+
+interface Row {
+  id: string;
+  kind: string;
+  text: string;
+  embedding: Float32Array | null;
+  embeddingModel: string | null;
+  strength: number;
+  importance: number;
+  confidence: number;
+  valence: number | null;
+  intensity: number | null;
+  keywords: string[];
+  source: string;
+  revision: number;
+  supersededBy: string | null;
+  archivedAt: number | null;
+  createdAt: number;
+  updatedAt: number;
+  lastAccessedAt: number | null;
+  accessCount: number;
+}
+
+const DDL = `
+CREATE TABLE IF NOT EXISTS memories (
+  id TEXT PRIMARY KEY,
+  kind TEXT NOT NULL DEFAULT 'fact',
+  text TEXT NOT NULL,
+  embedding BLOB,
+  embedding_model TEXT,
+  strength REAL NOT NULL DEFAULT 1,
+  importance REAL NOT NULL DEFAULT 0.5,
+  confidence REAL NOT NULL DEFAULT 0.7,
+  valence REAL,
+  intensity REAL,
+  keywords TEXT NOT NULL DEFAULT '[]',
+  source TEXT NOT NULL DEFAULT 'user',
+  revision INTEGER NOT NULL DEFAULT 1,
+  superseded_by TEXT,
+  archived_at REAL,
+  created_at REAL NOT NULL,
+  updated_at REAL NOT NULL,
+  last_accessed_at REAL,
+  access_count INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS memories_live ON memories(kind, archived_at);
+`;
+
+export interface NewFactInput {
+  text: string;
+  confidence?: number;
+  importance?: number;
+  keywords?: string[];
+  valence?: number | null;
+  intensity?: number | null;
+}
 
 function readJsonl<T>(path: string): T[] {
   if (!existsSync(path)) return [];
@@ -87,53 +188,596 @@ function readJsonl<T>(path: string): T[] {
 }
 
 function writeJsonl<T>(path: string, rows: readonly T[]): void {
-  writeFileSync(path, rows.map((row) => JSON.stringify(row)).join("\n") + (rows.length ? "\n" : ""), "utf8");
+  writeFileSync(
+    path,
+    rows.map((row) => JSON.stringify(row)).join("\n") + (rows.length ? "\n" : ""),
+    "utf8",
+  );
 }
 
-export interface NewFactInput {
-  text: string;
-  confidence?: number;
-  importance?: number;
-  keywords?: string[];
+function toIso(epoch: number): string {
+  return new Date(epoch * 1000).toISOString();
 }
+
+// ---------------------------------------------------------------- MemoryStore
 
 export class MemoryStore {
   dir: string;
-  facts: Fact[] = [];
-  impressions: Impression[] = [];
-  episodes: Episode[] = [];
+  /** 对话窗口（工作记忆），与长期记忆分开存 */
   history: Turn[] = [];
 
-  constructor(dir: string) {
+  private db: DatabaseSync | null = null;
+  private rows: Row[] = [];
+  private embedder: Embedder;
+  private embedChain: Promise<void> = Promise.resolve();
+  private lastQueryText = "";
+  private lastQueryVec: Float32Array | null = null;
+
+  constructor(dir: string, embedder?: Embedder) {
     this.dir = dir;
+    // 可注入（测试用假云端 embedder，验证异步补算链路）
+    this.embedder = embedder ?? getEmbedder();
   }
 
   private path(name: string): string {
     return join(this.dir, name);
   }
 
-  load(): void {
+  private open(): DatabaseSync {
+    if (this.db) return this.db;
     mkdirSync(this.dir, { recursive: true });
-    this.facts = readJsonl<Fact>(this.path("facts.jsonl"));
-    this.impressions = readJsonl<Impression>(this.path("impressions.jsonl"));
-    this.episodes = readJsonl<Episode>(this.path("episodes.jsonl"));
-    this.history = readJsonl<Turn>(this.path("history.jsonl"));
+    const db = new DatabaseSync(this.path("memories.sqlite3"));
+    db.exec("PRAGMA journal_mode=WAL");
+    db.exec("PRAGMA busy_timeout=5000");
+    db.exec(DDL);
+    this.db = db;
+    return db;
   }
 
+  // ------------------------------------------------------------ 载入与迁移
+
+  load(): void {
+    mkdirSync(this.dir, { recursive: true });
+    this.history = readJsonl<Turn>(this.path("history.jsonl"));
+
+    const db = this.open();
+    this.migrateLegacyFacts(db);
+    this.rows = this.readRows(db);
+    // 缺向量 / 模型不符的行（上次云端失败、换过 EMBED_MODEL）在这里补齐
+    this.reindexMissing();
+  }
+
+  /** 旧 facts.jsonl → memories 表。只做一次；成功后才把旧文件改名。 */
+  private migrateLegacyFacts(db: DatabaseSync): boolean {
+    const legacy = this.path("facts.jsonl");
+    if (!existsSync(legacy)) return false;
+    const count = db
+      .prepare("SELECT COUNT(*) FROM memories")
+      .get() as { "COUNT(*)": number };
+    if (count["COUNT(*)"] > 0) return false;
+
+    const facts = readJsonl<Fact>(legacy);
+    for (const fact of facts) {
+      this.insertRow(db, {
+        kind: "fact",
+        text: fact.text,
+        strength: fact.strength ?? 1,
+        importance: fact.importance ?? 0.5,
+        confidence: fact.confidence ?? 0.7,
+        valence: fact.valence ?? null,
+        intensity: fact.intensity ?? null,
+        keywords: fact.keywords ?? [],
+        source: fact.source ?? "user",
+        revision: fact.revision ?? 1,
+        supersededBy: fact.supersededBy ?? null,
+        createdAt: Date.parse(fact.createdAt) / 1000 || Date.now() / 1000,
+        updatedAt: Date.parse(fact.updatedAt) / 1000 || Date.now() / 1000,
+        id: fact.id,
+      });
+    }
+    // 迁移成功才改名：旧文件不删，只是不再当作活数据
+    renameSync(legacy, legacy + ".migrated");
+    return true;
+  }
+
+  private readRows(db: DatabaseSync): Row[] {
+    const stmt = db.prepare(
+      "SELECT id, kind, text, embedding, embedding_model, strength, importance, " +
+        "confidence, valence, intensity, keywords, source, revision, superseded_by, " +
+        "archived_at, created_at, updated_at, last_accessed_at, access_count FROM memories",
+    );
+    const rows: Row[] = [];
+    for (const r of stmt.all() as Array<Record<string, unknown>>) {
+      rows.push({
+        id: String(r.id),
+        kind: String(r.kind),
+        text: String(r.text),
+        embedding: r.embedding instanceof Uint8Array && r.embedding.byteLength > 0
+          ? this.blobToVec(r.embedding)
+          : null,
+        embeddingModel: r.embedding_model === null ? null : String(r.embedding_model),
+        strength: Number(r.strength),
+        importance: Number(r.importance),
+        confidence: Number(r.confidence),
+        valence: r.valence === null ? null : Number(r.valence),
+        intensity: r.intensity === null ? null : Number(r.intensity),
+        keywords: JSON.parse(String(r.keywords || "[]")) as string[],
+        source: String(r.source),
+        revision: Number(r.revision),
+        supersededBy: r.superseded_by === null ? null : String(r.superseded_by),
+        archivedAt: r.archived_at === null ? null : Number(r.archived_at),
+        createdAt: Number(r.created_at),
+        updatedAt: Number(r.updated_at),
+        lastAccessedAt: r.last_accessed_at === null ? null : Number(r.last_accessed_at),
+        accessCount: Number(r.access_count),
+      });
+    }
+    return rows;
+  }
+
+  private blobToVec(blob: Uint8Array): Float32Array {
+    const vec = new Float32Array(blob.byteLength / 4);
+    const view = new DataView(blob.buffer, blob.byteOffset, blob.byteLength);
+    for (let i = 0; i < vec.length; i++) {
+      vec[i] = view.getFloat32(i * 4, true);
+    }
+    return vec;
+  }
+
+  private vecToBlob(vec: Float32Array): Uint8Array {
+    const blob = new Uint8Array(vec.length * 4);
+    const view = new DataView(blob.buffer);
+    for (let i = 0; i < vec.length; i++) {
+      view.setFloat32(i * 4, vec[i]!, true);
+    }
+    return blob;
+  }
+
+  // ------------------------------------------------------------ 事实写入
+
+  private insertRow(
+    db: DatabaseSync,
+    input: {
+      id?: string;
+      kind?: string;
+      text: string;
+      strength?: number;
+      importance?: number;
+      confidence?: number;
+      valence?: number | null;
+      intensity?: number | null;
+      keywords?: string[];
+      source?: string;
+      revision?: number;
+      supersededBy?: string | null;
+      createdAt: number;
+      updatedAt: number;
+    },
+  ): Row {
+    const now = Date.now() / 1000;
+    const id = input.id ?? randomUUID();
+    const text = input.text.trim();
+    const row: Row = {
+      id,
+      kind: input.kind ?? "fact",
+      text,
+      embedding: null,
+      embeddingModel: null,
+      strength: input.strength ?? 1,
+      importance: input.importance ?? 0.5,
+      confidence: input.confidence ?? 0.7,
+      valence: input.valence ?? null,
+      intensity: input.intensity ?? null,
+      keywords: input.keywords?.length ? input.keywords : tokenize(text).slice(0, 6),
+      source: input.source ?? "user",
+      revision: input.revision ?? 1,
+      supersededBy: input.supersededBy ?? null,
+      archivedAt: null,
+      createdAt: input.createdAt || now,
+      updatedAt: input.updatedAt || now,
+      lastAccessedAt: null,
+      accessCount: 0,
+    };
+    db.prepare(
+      "INSERT INTO memories (id, kind, text, embedding, embedding_model, strength, " +
+        "importance, confidence, valence, intensity, keywords, source, revision, " +
+        "superseded_by, archived_at, created_at, updated_at, last_accessed_at, access_count) " +
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, NULL, 0)",
+    ).run(
+      row.id,
+      row.kind,
+      row.text,
+      null,
+      null,
+      row.strength,
+      row.importance,
+      row.confidence,
+      row.valence,
+      row.intensity,
+      JSON.stringify(row.keywords),
+      row.source,
+      row.revision,
+      row.supersededBy,
+      row.createdAt,
+      row.updatedAt,
+    );
+    this.rows.push(row);
+    return row;
+  }
+
+  /** 兜底 embedder 可以同步给向量；云端只能异步，先返回 null */
+  private syncEmbed(text: string): Float32Array | null {
+    if (isSyncEmbedder(this.embedder)) return bigramVector(text);
+    return null;
+  }
+
+  private setVector(db: DatabaseSync, row: Row, vec: Float32Array): void {
+    row.embedding = vec;
+    row.embeddingModel = this.embedder.model;
+    db.prepare(
+      "UPDATE memories SET embedding = ?, embedding_model = ? WHERE id = ?",
+    ).run(this.vecToBlob(vec), this.embedder.model, row.id);
+  }
+
+  /**
+   * 写入抽取到的事实。
+   *
+   * 三条规则（见 docs/feature-personality-init.md §5）：
+   *  1. 高度重合 → 视为重复，刷新时间与置信度，不新增
+   *  2. 中度重合 → 视为**可能矛盾**，两条都保留（时间戳优先，不静默覆盖）
+   *  3. 否则 → 新增
+   * 重合度优先用向量余弦；向量不可用（云端未算完/模型不符）时回退 Jaccard。
+   *
+   * @returns 新增的条数与更新的条数
+   */
+  addFacts(inputs: readonly NewFactInput[]): { added: number; merged: number } {
+    const db = this.open();
+    let added = 0;
+    let merged = 0;
+    const now = Date.now() / 1000;
+
+    for (const input of inputs) {
+      const text = input.text.trim();
+      if (!text) continue;
+
+      const inputVec = this.syncEmbed(text);
+      let bestMatch: Row | null = null;
+      let bestScore = 0;
+
+      for (const row of this.rows) {
+        if (row.kind !== "fact" || row.supersededBy || row.archivedAt) continue;
+        const score = this.similarity(text, inputVec, row);
+        if (score > bestScore) {
+          bestScore = score;
+          bestMatch = row;
+        }
+      }
+
+      const { merge, conflict } = this.thresholds(inputVec, bestMatch);
+
+      if (bestMatch && bestScore >= merge) {
+        // 重复：刷新，并轻微提升置信度（多次提到同一件事 → 更可信）
+        bestMatch.confidence = Math.min(1, bestMatch.confidence + 0.1);
+        bestMatch.updatedAt = now;
+        db.prepare(
+          "UPDATE memories SET confidence = ?, updated_at = ? WHERE id = ?",
+        ).run(bestMatch.confidence, bestMatch.updatedAt, bestMatch.id);
+        merged++;
+        continue;
+      }
+
+      const row = this.insertRow(db, {
+        text,
+        confidence: input.confidence ?? 0.7,
+        importance: input.importance ?? 0.5,
+        keywords: input.keywords,
+        valence: input.valence ?? null,
+        intensity: input.intensity ?? null,
+        createdAt: now,
+        updatedAt: now,
+      });
+
+      // 中度重合：标记为可能的改口，让 prompt 知道"她可能记岔了"
+      if (bestMatch && bestScore >= conflict) {
+        row.revision = (bestMatch.revision ?? 1) + 1;
+        db.prepare("UPDATE memories SET revision = ? WHERE id = ?").run(
+          row.revision,
+          row.id,
+        );
+      }
+
+      if (inputVec) {
+        this.setVector(db, row, inputVec);
+      } else {
+        this.queueEmbed([row]);
+      }
+      added++;
+    }
+
+    return { added, merged };
+  }
+
+  /**
+   * 文本 vs 已有记忆的相似度：
+   * 两端都有同模型向量 → 余弦；否则 → Jaccard（降级）。
+   */
+  private similarity(text: string, inputVec: Float32Array | null, row: Row): number {
+    if (inputVec && row.embedding && row.embeddingModel === this.embedder.model) {
+      return Math.max(0, cosine(inputVec, row.embedding));
+    }
+    return jaccard(tokenize(text), tokenize(row.text));
+  }
+
+  /** 当前比较用的是哪种度量，以及对应的合并/改口边界 */
+  private thresholds(
+    inputVec: Float32Array | null,
+    match: Row | null,
+  ): { merge: number; conflict: number } {
+    if (inputVec && match?.embedding && match.embeddingModel === this.embedder.model) {
+      return { merge: SIM_MERGE, conflict: SIM_CONFLICT };
+    }
+    return { merge: JAC_MERGE, conflict: JAC_CONFLICT };
+  }
+
+  /**
+   * 删除一条事实 —— 用户纠正她记错的东西。
+   *
+   * ★ 直接移除，不是标记作废：用户说"忘掉这个"，就应该真的不在了。
+   */
+  forget(id: string): boolean {
+    const db = this.open();
+    const before = this.rows.length;
+    this.rows = this.rows.filter((row) => row.id !== id);
+    if (this.rows.length === before) return false;
+    db.prepare("DELETE FROM memories WHERE id = ?").run(id);
+    return true;
+  }
+
+  /** 找出可能互相矛盾的事实对（供 prompt 提示"她可能想问一下"） */
+  detectConflicts(facts: readonly Fact[]): Array<[Fact, Fact]> {
+    const byId = new Map(this.rows.map((row) => [row.id, row]));
+    const pairs: Array<[Fact, Fact]> = [];
+    for (let i = 0; i < facts.length; i++) {
+      for (let j = i + 1; j < facts.length; j++) {
+        const a = facts[i];
+        const b = facts[j];
+        if (!a || !b) continue;
+        const rowA = byId.get(a.id);
+        const rowB = byId.get(b.id);
+        if (!rowA || !rowB) continue;
+        const sim = this.similarity(rowA.text, rowA.embedding, rowB);
+        const { conflict, merge } = this.thresholds(rowA.embedding, rowB);
+        if (sim >= conflict && sim < merge) pairs.push([a, b]);
+      }
+    }
+    return pairs;
+  }
+
+  // ------------------------------------------------------------ 检索
+
+  /**
+   * 准备好当前查询的向量（云端模式下需要一次异步 embed）。
+   *
+   * ★ 必须在 buildSystemPrompt 之前 await：
+   *   检索本身保持同步（buildSystemPrompt 是纯函数），
+   *   查询向量在这里提前算好并缓存。
+   * 失败或空查询 → 向量置空，retrieve 自动降级到 Jaccard。
+   */
+  async prepareQuery(query: string): Promise<void> {
+    const text = query.trim();
+    if (!text) {
+      this.lastQueryText = "";
+      this.lastQueryVec = null;
+      return;
+    }
+    if (text === this.lastQueryText) return;
+
+    if (isSyncEmbedder(this.embedder)) {
+      this.lastQueryText = text;
+      this.lastQueryVec = bigramVector(text);
+      return;
+    }
+    try {
+      const [vec] = await this.embedder.embed([text]);
+      this.lastQueryText = text;
+      this.lastQueryVec = vec ?? null;
+    } catch {
+      // 云端失败不阻塞聊天：这一轮降级为 Jaccard
+      this.lastQueryText = text;
+      this.lastQueryVec = null;
+    }
+  }
+
+  /**
+   * 检索与当前输入相关的事实 —— **全局匹配**。
+   *
+   * 每条未归档的事实都参与打分（人类的回忆是所有痕迹同时被激活，
+   * 而不是只翻库里的前几条）：
+   *   score = 0.45×语义相似 + 0.30×时间衰减(30天半衰期) + 0.25×重要性×置信度
+   * 语义相似 = 与查询向量的余弦（同模型）；向量缺失时回退 Jaccard。
+   */
+  retrieve(query: string, limit: number, now: Date): Fact[] {
+    const queryText = query.trim();
+    const queryVec = queryText && queryText === this.lastQueryText
+      ? this.lastQueryVec
+      : (isSyncEmbedder(this.embedder) && queryText ? bigramVector(queryText) : null);
+
+    const scored: Array<{ row: Row; score: number }> = [];
+    for (const row of this.rows) {
+      if (row.kind !== "fact" || row.supersededBy || row.archivedAt) continue;
+      const sim = queryVec && row.embedding && row.embeddingModel === this.embedder.model
+        ? Math.max(0, cosine(queryVec, row.embedding))
+        : jaccard(tokenize(queryText), tokenize(row.text));
+      const age = daysSince(toIso(row.updatedAt), now);
+      const recency = Math.exp(-age / 30);
+      const score =
+        0.45 * sim + 0.30 * recency + 0.25 * row.importance * row.confidence;
+      scored.push({ row, score });
+    }
+
+    scored.sort((a, b) => b.score - a.score);
+    const top = scored.slice(0, limit);
+
+    // 回忆即强化记账：记录访问，强度刷新留给后续"衰减与强化"话题
+    const db = this.open();
+    const stamp = Date.now() / 1000;
+    const bump = db.prepare(
+      "UPDATE memories SET last_accessed_at = ?, access_count = access_count + 1 WHERE id = ?",
+    );
+    for (const { row } of top) {
+      bump.run(stamp, row.id);
+      row.lastAccessedAt = stamp;
+      row.accessCount += 1;
+    }
+
+    return top.map(({ row }) => this.rowToFact(row));
+  }
+
+  /** 按重要性取事实（用于自我描述的涌现） */
+  topByImportance(limit: number): Fact[] {
+    return [...this.rows]
+      .filter((row) => row.kind === "fact" && !row.supersededBy && !row.archivedAt)
+      .sort((a, b) => b.importance * b.confidence - a.importance * a.confidence)
+      .slice(0, limit)
+      .map((row) => this.rowToFact(row));
+  }
+
+  private rowToFact(row: Row): Fact {
+    return {
+      id: row.id,
+      text: row.text,
+      confidence: row.confidence,
+      importance: row.importance,
+      keywords: row.keywords,
+      source: row.source as "user" | "inference",
+      createdAt: toIso(row.createdAt),
+      updatedAt: toIso(row.updatedAt),
+      supersededBy: row.supersededBy ?? undefined,
+      revision: row.revision,
+      strength: row.strength,
+      valence: row.valence,
+      intensity: row.intensity,
+      accessCount: row.accessCount,
+      embeddingModel: row.embeddingModel,
+    };
+  }
+
+  get facts(): Fact[] {
+    return this.rows
+      .filter((row) => row.kind === "fact" && !row.supersededBy && !row.archivedAt)
+      .map((row) => this.rowToFact(row));
+  }
+
+  // ------------------------------------------------------------ 遗忘
+
+  /**
+   * 归档已经很旧、且不重要的记忆。
+   *
+   * 见 docs/spec-subject.md：**归档而非删除**。
+   * 归档 = 打 archived_at 标记：退出默认检索，但行还在，可查可救。
+   */
+  applyForgetting(now: Date): number {
+    const db = this.open();
+    let archived = 0;
+    const stamp = now.getTime() / 1000;
+    const mark = db.prepare("UPDATE memories SET archived_at = ? WHERE id = ?");
+    for (const row of this.rows) {
+      if (row.kind !== "fact" || row.archivedAt) continue;
+      const age = daysSince(toIso(row.updatedAt), now);
+      // 重要的事实几乎不会忘；不重要的 60 天后归档
+      const lifespanDays = 20 + row.importance * 400 + row.confidence * 60;
+      if (age > lifespanDays) {
+        mark.run(stamp, row.id);
+        row.archivedAt = stamp;
+        archived++;
+      }
+    }
+    return archived;
+  }
+
+  get factCount(): number {
+    return this.rows.filter(
+      (row) => row.kind === "fact" && !row.supersededBy && !row.archivedAt,
+    ).length;
+  }
+
+  // ------------------------------------------------------------ 向量后台任务
+
+  /**
+   * 云端 embedder 的写后补算。
+   *
+   * 行先落库（embedding 为空），再串成一条链批量补算 ——
+   * 失败不阻塞聊天，下次触发（新写入 / load / flushEmbeddings）再补。
+   */
+  private queueEmbed(rows: readonly Row[]): void {
+    if (isSyncEmbedder(this.embedder) || rows.length === 0) return;
+    const ids = rows.map((row) => row.id);
+    this.embedChain = this.embedChain.then(() => this.embedIds(ids)).catch(() => {
+      /* 链内的失败已逐批吞掉 */
+    });
+  }
+
+  private async embedIds(ids: string[]): Promise<void> {
+    const db = this.open();
+    const pending = this.rows.filter(
+      (row) =>
+        ids.includes(row.id) &&
+        row.kind === "fact" &&
+        (!row.embedding || row.embeddingModel !== this.embedder.model) &&
+        !row.archivedAt,
+    );
+    if (pending.length === 0) return;
+
+    for (let i = 0; i < pending.length; i += EMBED_BATCH_LIMIT) {
+      const batch = pending.slice(i, i + EMBED_BATCH_LIMIT);
+      try {
+        const vecs = await this.embedder.embed(batch.map((row) => row.text));
+        for (let k = 0; k < batch.length; k++) {
+          const vec = vecs[k];
+          if (vec) this.setVector(db, batch[k]!, vec);
+        }
+      } catch {
+        // 本批失败：保留 NULL，下次再补。一行失败不拖垮其余批次。
+      }
+    }
+  }
+
+  /** 补齐所有缺向量 / 模型不符的行（启动时与写后都会走这里） */
+  private reindexMissing(): void {
+    const db = this.open();
+    if (isSyncEmbedder(this.embedder)) {
+      for (const row of this.rows) {
+        if (row.kind !== "fact" || row.archivedAt) continue;
+        if (!row.embedding || row.embeddingModel !== this.embedder.model) {
+          this.setVector(db, row, bigramVector(row.text));
+        }
+      }
+      return;
+    }
+    const missing = this.rows.filter(
+      (row) =>
+        row.kind === "fact" &&
+        !row.archivedAt &&
+        (!row.embedding || row.embeddingModel !== this.embedder.model),
+    );
+    this.queueEmbed(missing);
+  }
+
+  /** 等所有在途的向量补算落地（会话退出前调用，别让新记忆丢向量） */
+  async flushEmbeddings(): Promise<void> {
+    this.reindexMissing();
+    await this.embedChain;
+  }
+
+  // ------------------------------------------------------------ 对话窗口
+
   saveFacts(): void {
-    writeJsonl(this.path("facts.jsonl"), this.facts);
+    // 兼容旧调用：sqlite 写是即时的，这里无需整文件回写。
+    // （向量补算的落盘用 flushEmbeddings，由会话退出路径负责。）
   }
 
   saveHistory(): void {
     writeJsonl(this.path("history.jsonl"), this.history);
-  }
-
-  saveImpressions(): void {
-    writeJsonl(this.path("impressions.jsonl"), this.impressions);
-  }
-
-  saveEpisodes(): void {
-    writeJsonl(this.path("episodes.jsonl"), this.episodes);
   }
 
   appendTurn(turn: Turn): void {
@@ -143,175 +787,5 @@ export class MemoryStore {
   /** 最近 n 轮，按时间正序 */
   recentTurns(n: number): Turn[] {
     return this.history.slice(-n);
-  }
-
-  // ------------------------------------------------------------ 事实写入
-
-  /**
-   * 写入抽取到的事实。
-   *
-   * 三条规则（见 docs/feature-personality-init.md §5）：
-   *  1. 高度重合 → 视为重复，刷新时间与置信度，不新增
-   *  2. 中度重合 → 视为**可能矛盾**，两条都保留（时间戳优先，不静默覆盖）
-   *  3. 否则 → 新增
-   *
-   * @returns 新增的条数与更新的条数
-   */
-  addFacts(inputs: readonly NewFactInput[]): { added: number; merged: number } {
-    let added = 0;
-    let merged = 0;
-    const now = new Date().toISOString();
-
-    for (const input of inputs) {
-      const text = input.text.trim();
-      if (!text) continue;
-
-      const tokens = tokenize(text);
-      const keywords = input.keywords?.length ? input.keywords : tokens.slice(0, 6);
-
-      let bestMatch: Fact | null = null;
-      let bestScore = 0;
-
-      for (const fact of this.facts) {
-        if (fact.supersededBy) continue;
-        const score = jaccard(tokens, tokenize(fact.text));
-        if (score > bestScore) {
-          bestScore = score;
-          bestMatch = fact;
-        }
-      }
-
-      if (bestMatch && bestScore >= 0.85) {
-        // 重复：刷新，并轻微提升置信度（多次提到同一件事 → 更可信）
-        bestMatch.confidence = Math.min(1, bestMatch.confidence + 0.1);
-        bestMatch.updatedAt = now;
-        merged++;
-        continue;
-      }
-
-      const fact: Fact = {
-        id: randomUUID(),
-        text,
-        confidence: input.confidence ?? 0.7,
-        importance: input.importance ?? 0.5,
-        keywords,
-        source: "user",
-        createdAt: now,
-        updatedAt: now,
-      };
-
-      // 中度重合：标记为可能的改口，让 prompt 知道"她可能记岔了"
-      if (bestMatch && bestScore >= 0.5) {
-        fact.revision = (bestMatch.revision ?? 1) + 1;
-      }
-
-      this.facts.push(fact);
-      added++;
-    }
-
-    this.saveFacts();
-    return { added, merged };
-  }
-
-  /**
-   * 删除一条事实 —— 用户纠正她记错的东西。
-   *
-   * ★ 直接移除，不是标记作废：用户说"忘掉这个"，就应该真的不在了。
-   */
-  forget(id: string): boolean {
-    const before = this.facts.length;
-    this.facts = this.facts.filter((fact) => fact.id !== id);
-    if (this.facts.length === before) return false;
-    this.saveFacts();
-    return true;
-  }
-
-  /** 找出可能互相矛盾的事实对（供 prompt 提示"她可能想问一下"） */
-  detectConflicts(facts: readonly Fact[]): Array<[Fact, Fact]> {
-    const pairs: Array<[Fact, Fact]> = [];
-    for (let i = 0; i < facts.length; i++) {
-      for (let j = i + 1; j < facts.length; j++) {
-        const a = facts[i];
-        const b = facts[j];
-        if (!a || !b) continue;
-        const score = jaccard(tokenize(a.text), tokenize(b.text));
-        if (score >= 0.5 && score < 0.85) pairs.push([a, b]);
-      }
-    }
-    return pairs;
-  }
-
-  // ------------------------------------------------------------ 检索
-
-  /**
-   * 检索与当前输入相关的事实。
-   *
-   * 没有向量库，用「时间衰减 + 字符二元组重合 + 重要性」加权。
-   * 见 docs/spec-subject.md —— 权重是核心机制。
-   */
-  retrieve(query: string, limit: number, now: Date): Fact[] {
-    const queryTokens = tokenize(query);
-    const alive = this.facts.filter((f) => !f.supersededBy);
-
-    const scored = alive.map((fact) => {
-      const age = daysSince(fact.updatedAt, now);
-      // 30 天半衰期
-      const recency = Math.exp(-age / 30);
-      const overlap = jaccard(tokenize(fact.text), queryTokens);
-      const score =
-        0.30 * recency + 0.45 * overlap + 0.25 * fact.importance * fact.confidence;
-      return { fact, score };
-    });
-
-    return scored
-      .sort((a, b) => b.score - a.score)
-      .slice(0, limit)
-      .map((entry) => entry.fact);
-  }
-
-  /** 按重要性取事实（用于自我描述的涌现） */
-  topByImportance(limit: number): Fact[] {
-    return [...this.facts]
-      .filter((f) => !f.supersededBy)
-      .sort((a, b) => b.importance * b.confidence - a.importance * a.confidence)
-      .slice(0, limit);
-  }
-
-  // ------------------------------------------------------------ 遗忘
-
-  /**
-   * 归档已经很旧、且不重要的记忆。
-   *
-   * 见 docs/spec-subject.md：**归档而非删除**。
-   * 遗忘必须存在，否则记忆库会变成噪音仓库。
-   */
-  applyForgetting(now: Date): number {
-    const keep: Fact[] = [];
-    const archive: Fact[] = [];
-    const archivePath = this.path("facts.archive.jsonl");
-
-    for (const fact of this.facts) {
-      const age = daysSince(fact.updatedAt, now);
-      // 重要的事实几乎不会忘；不重要的 60 天后归档
-      const lifespanDays = 20 + fact.importance * 400 + fact.confidence * 60;
-      if (age > lifespanDays) archive.push(fact);
-      else keep.push(fact);
-    }
-
-    if (archive.length > 0) {
-      appendFileSync(
-        archivePath,
-        archive.map((row) => JSON.stringify(row)).join("\n") + "\n",
-        "utf8",
-      );
-      this.facts = keep;
-      this.saveFacts();
-    }
-
-    return archive.length;
-  }
-
-  get factCount(): number {
-    return this.facts.filter((f) => !f.supersededBy).length;
   }
 }

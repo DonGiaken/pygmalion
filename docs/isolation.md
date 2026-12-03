@@ -14,7 +14,9 @@ pygmalion/
       virgo/
         config.json  persona.md  behavior.json
         memory/
-          history.jsonl  facts.jsonl  affect.json  mind.json
+          memories.sqlite3              长期记忆（语义向量版，含向量 BLOB）
+          history.jsonl                 对话窗口（工作记忆）
+          affect.json  mind.json
           impressions.jsonl  self_narrative.md
     chatlogs/
       chat.sqlite3                     聊天记录（独立组件）

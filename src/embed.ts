@@ -1,0 +1,200 @@
+/**
+ * Embedding 客户端 —— OpenAI 兼容的 /embeddings 接口 + 本地确定性兜底。
+ *
+ * 设计依据（与用户讨论确定）：
+ *   - 云端 embedding（OpenAI 兼容接口），向量存储本机
+ *   - 无 key 或测试模式（PYGMALION_TEST=1）→ 本地确定性兜底：
+ *     二元组哈希向量。质量不如云端模型，但**零依赖、零外传、可复现**，
+ *     保证单元测试永远不需要 API key，生产缺配置也能降级运行。
+ *
+ * ★ 向量统一 L2 归一化：归一化后余弦相似度 = 点积。
+ *
+ * ★ 换模型 = 换向量空间。每条记忆记录自己的 embedding_model，
+ *   检索时只对同模型向量做点积，其余回退到文本相似度（见 src/memory.ts）。
+ */
+
+import { isTestMode } from "./paths.ts";
+
+/** 兜底模型的标识；云模型的标识用配置里的 EMBED_MODEL 原名 */
+export const FALLBACK_MODEL = "local-bigram-v1";
+export const FALLBACK_DIM = 384;
+
+export interface Embedder {
+  /** 该 embedder 产出的向量空间的唯一标识，会随每条记忆一起存盘 */
+  readonly model: string;
+  embed(texts: string[]): Promise<Float32Array[]>;
+}
+
+// ---------------------------------------------------------------- 向量工具
+
+/** L2 归一化（原地）。零向量保持为零向量。 */
+export function normalize(vec: Float32Array): Float32Array {
+  let sum = 0;
+  for (let i = 0; i < vec.length; i++) sum += vec[i]! * vec[i]!;
+  const norm = Math.sqrt(sum);
+  if (norm > 0) {
+    for (let i = 0; i < vec.length; i++) vec[i] = vec[i]! / norm;
+  }
+  return vec;
+}
+
+/** 两个**已归一化**向量的余弦相似度（= 点积）。维度不同按短的截断。 */
+export function cosine(a: Float32Array, b: Float32Array): number {
+  const n = Math.min(a.length, b.length);
+  let sum = 0;
+  for (let i = 0; i < n; i++) sum += a[i]! * b[i]!;
+  return sum;
+}
+
+// ---------------------------------------------------------------- 本地兜底
+
+/**
+ * 二元组哈希向量。
+ *
+ * 中文按字符二元组、ASCII 词整体保留（与 src/memory.ts 的 tokenize 同口径，
+ * 但这里独立实现，避免模块环依赖）。每个 token 撒到 3 个维度上，
+ * 符号由哈希位决定 —— 共享的 token 越多，余弦相似度越高。
+ * 确定性：同一文本永远得到同一个向量。
+ */
+export function bigramVector(text: string, dim = FALLBACK_DIM): Float32Array {
+  const normalized = text
+    .toLowerCase()
+    .replace(/[\s\p{P}]+/gu, " ")
+    .trim();
+
+  const tokens: string[] = [];
+  for (const chunk of normalized.split(" ")) {
+    if (!chunk) continue;
+    if (/^[a-z0-9]+$/.test(chunk)) {
+      tokens.push(chunk);
+      continue;
+    }
+    if (chunk.length === 1) {
+      tokens.push(chunk);
+      continue;
+    }
+    for (let i = 0; i < chunk.length - 1; i++) {
+      tokens.push(chunk.slice(i, i + 2));
+    }
+  }
+
+  const vec = new Float32Array(dim);
+  for (const token of tokens) {
+    let h = 2166136261;
+    for (let i = 0; i < token.length; i++) {
+      h ^= token.charCodeAt(i);
+      h = Math.imul(h, 16777619);
+    }
+    for (let k = 0; k < 3; k++) {
+      const hk = Math.imul(h + k * 0x9e3779b9, 0x9e3779b1);
+      const idx = ((hk % dim) + dim) % dim;
+      vec[idx] = (vec[idx] ?? 0) + (((hk >>> 1) & 1) === 1 ? 1 : -1);
+    }
+  }
+
+  return normalize(vec);
+}
+
+export function fallbackEmbedder(): Embedder {
+  return {
+    model: FALLBACK_MODEL,
+    async embed(texts: string[]): Promise<Float32Array[]> {
+      return texts.map((text) => bigramVector(text));
+    },
+  };
+}
+
+// ---------------------------------------------------------------- 云端客户端
+
+export interface EmbedConfig {
+  baseUrl: string;
+  apiKey: string;
+  model: string;
+}
+
+export function readEmbedConfig(): EmbedConfig | null {
+  const baseUrl = process.env["EMBED_BASE_URL"];
+  const apiKey = process.env["EMBED_API_KEY"];
+  const model = process.env["EMBED_MODEL"];
+  if (!baseUrl || !apiKey || !model) return null;
+  return { baseUrl, apiKey, model };
+}
+
+/** 单次调用最多 embed 多少条（多数兼容服务的默认限制内） */
+export const EMBED_BATCH_LIMIT = 64;
+
+function cloudEmbedder(cfg: EmbedConfig): Embedder {
+  return {
+    model: cfg.model,
+    async embed(texts: string[]): Promise<Float32Array[]> {
+      const url = `${cfg.baseUrl.replace(/\/+$/, "")}/embeddings`;
+      const response = await fetch(url, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${cfg.apiKey}`,
+        },
+        body: JSON.stringify({ model: cfg.model, input: texts }),
+        // 检索路径等不起无限挂起：超时就降级
+        signal: AbortSignal.timeout(15_000),
+      });
+
+      if (!response.ok) {
+        const body = await response.text().catch(() => "");
+        throw new Error(
+          `Embedding 请求失败 ${response.status} ${response.statusText}\n${body.slice(0, 500)}`,
+        );
+      }
+
+      const data = (await response.json()) as {
+        data?: Array<{ embedding?: number[] }>;
+      };
+      const list = data.data ?? [];
+      if (list.length !== texts.length) {
+        throw new Error(
+          `Embedding 返回条数不符：期望 ${texts.length}，实际 ${list.length}`,
+        );
+      }
+
+      return list.map((item) => {
+        if (!Array.isArray(item.embedding) || item.embedding.length === 0) {
+          throw new Error(`Embedding 响应里没有向量：${JSON.stringify(data).slice(0, 300)}`);
+        }
+        return normalize(Float32Array.from(item.embedding));
+      });
+    },
+  };
+}
+
+// ---------------------------------------------------------------- 选择与告警
+
+let warned = false;
+
+function warnOnce(message: string): void {
+  if (warned) return;
+  warned = true;
+  console.warn(message);
+}
+
+/**
+ * 当前进程用的 embedder。
+ *
+ * 优先云端（EMBED_BASE_URL / EMBED_API_KEY / EMBED_MODEL 三者齐全）；
+ * 测试模式强制本地兜底（测试绝不打网络、绝不需要 key）；
+ * 缺配置时本地兜底 + 一次性告警，语义质量降级但功能不瘫。
+ */
+export function getEmbedder(): Embedder {
+  const cfg = readEmbedConfig();
+  if (cfg && !isTestMode()) return cloudEmbedder(cfg);
+  if (isTestMode()) return fallbackEmbedder();
+  warnOnce(
+    "[memory] 未配置 EMBED_API_KEY，记忆检索退回本地二元组向量（语义质量降级）。\n" +
+      "  在 .env 里配置 EMBED_BASE_URL / EMBED_API_KEY / EMBED_MODEL 即可启用云端语义向量。",
+  );
+  return fallbackEmbedder();
+}
+
+/** 兜底 embedder 的 embed 是纯本地计算，可以同步完成 */
+export function isSyncEmbedder(embedder: Embedder): boolean {
+  return embedder.model === FALLBACK_MODEL;
+}
