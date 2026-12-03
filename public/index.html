@@ -167,7 +167,6 @@
     display: grid;
     place-items: center;
   }
-  #send:disabled { background: #34323a; color: #6b6875; }
 
   /* ── 状态面板 ── */
   #panel {
@@ -291,14 +290,13 @@
 
   input.addEventListener("input", autoGrow);
 
-  // 只锁发送按钮，不锁输入框 —— 她在连发多条时用户仍可以打字
-  function setBusy(busy) {
-    sendBtn.disabled = busy;
-  }
+  // ★ 任何时候都能发送：她正在想、正在打字都不锁输入和发送。
+  //   消息到达服务端就排进她的回合队列，等她说完上一条再回下一条。
+  //   服务端的 typing 只用来显示"正在输入"的小点点，不再控制按钮。
 
   async function send() {
     const text = input.value.trim();
-    if (!text || sendBtn.disabled) return;
+    if (!text) return;
 
     // ★ 本地发送就只发生在本地：生成 id、立刻显示、记入已渲染集合。
     //   上行只是为了存档和别的设备能看到 ——
@@ -308,7 +306,6 @@
     seen.add(clientId);
     input.value = "";
     autoGrow();
-    setBusy(true);
 
     try {
       const res = await fetch("api/send", {
@@ -320,21 +317,18 @@
       const bodyPeek = await res.clone().json().catch(() => ({}));
       if (bodyPeek && bodyPeek.ok === false) {
         addSys(bodyPeek.reason || "镜子还建不起来", true);
-        setBusy(false);
         return;
       }
       void poll();
       if (!res.ok && res.status !== 202) {
         const body = await res.json().catch(() => ({}));
         addSys(body.error || ("请求失败 " + res.status), true);
-        setBusy(false);
       }
     } catch (e) {
       // 没发出去就不能留在界面上 —— 撤回它并说明
       seen.delete(clientId);
       myRow.remove();
       addSys("发送失败：" + e.message, true);
-      setBusy(false);
     }
   }
 
@@ -479,12 +473,10 @@ async function poll() {
         void maybeMirror();
       }
     }
-    // ★ 服务端的 busy 是唯一真相。
-    //   之前这里只切了"正在输入"的动画，却没解锁发送按钮 ——
-    //   一旦发出一条，按钮就永久灰着，再也发不出第二条（实测）。
+    // ★ 服务端的 typing 是唯一真相，但它只驱动"正在输入"的小点点。
+    //   发送按钮不再锁：她说话时用户照样能发，服务端会排队逐条回应。
     if (typeof d.typing === "boolean") {
       typing.classList.toggle("on", d.typing);
-      setBusy(d.typing);
     }
   } catch {
     /* 网络抖动就下一轮再说 */

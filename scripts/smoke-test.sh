@@ -47,6 +47,20 @@ run_chat() {
 
 jsonval() { python3 -c "import json;a=json.load(open('$MEM/affect.json'));print($1)"; }
 
+# 记忆现在存在 sqlite（memories.sqlite3）里，不再是 facts.jsonl。
+mem_live() { python3 - "$1" <<'EOF'
+import sqlite3, sys
+db = sqlite3.connect(sys.argv[1] + "/memories.sqlite3")
+print(db.execute("SELECT COUNT(*) FROM memories WHERE kind='fact' AND archived_at IS NULL").fetchone()[0])
+EOF
+}
+mem_grep() { python3 - "$1" "$2" <<'EOF'
+import sqlite3, sys
+db = sqlite3.connect(sys.argv[1] + "/memories.sqlite3")
+print(db.execute("SELECT COUNT(*) FROM memories WHERE kind='fact' AND archived_at IS NULL AND text LIKE ?", ("%" + sys.argv[2] + "%",)).fetchone()[0])
+EOF
+}
+
 # 记下**真实数据目录**的指纹，结束时校验一个字节都没动过。
 # 这是整个隔离方案的回归守卫。
 REAL_DATA="$ROOT/data"
@@ -81,7 +95,7 @@ done
 echo
 echo "── 1. 首次对话：记忆抽取与落盘 ──"
 run_chat '你好\n我叫Giaken，养了一只叫团子的猫\n我是做产品的，最近老失眠\n/exit\n' > /dev/null
-check "抽取到 3 条事实" "$(grep -c . "$MEM/facts.jsonl" 2>/dev/null || echo 0)" "3"
+check "抽取到 3 条事实" "$(mem_live "$MEM")" "3"
 check "自我描述已生成" "$([ -s "$MEM/self_narrative.md" ] && echo yes || echo no)" "yes"
 EXPECTED_MOOD="$(python3 -c "import json;print(round(json.load(open('$SMOKE_DIR/config.json'))['moodBaseline'],3))")"
 check "首次对话不扣情绪（bug 回归）" "$(jsonval "round(a['mood'],3)")" "$EXPECTED_MOOD"
@@ -153,19 +167,23 @@ fi
 echo
 echo "── 7. 遗忘机制：旧的不重要记忆被归档 ──"
 MEM="$MEM" python3 - <<'EOF'
-import json, datetime, os
-p = os.path.join(os.environ["MEM"], "facts.jsonl")
-old = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=400)).isoformat().replace("+00:00", "Z")
-rows = [json.loads(l) for l in open(p) if l.strip()]
-for r in rows:
-    if r["text"] == "养了一只叫团子的猫":
-        r["updatedAt"] = old
-        r["importance"] = 0.05
-open(p, "w").write("\n".join(json.dumps(r) for r in rows) + "\n")
+import sqlite3, os, time
+p = os.path.join(os.environ["MEM"], "memories.sqlite3")
+db = sqlite3.connect(p)
+old = time.time() - 400 * 86400
+db.execute("UPDATE memories SET updated_at = ?, importance = 0.05 WHERE text LIKE ?", (old, "%团子%"))
+db.commit()
+db.close()
 EOF
 run_chat '/exit\n' > /dev/null
-[ -f "$MEM/facts.archive.jsonl" ] && ok "已归档（而非删除）" || bad "没有归档文件"
-check "归档后剩余 2 条" "$(grep -c . "$MEM/facts.jsonl")" "2"
+check "归档后剩余 2 条" "$(mem_live "$MEM")" "2"
+ARCHIVED="$(python3 - "$MEM" <<'EOF'
+import sqlite3, sys
+db = sqlite3.connect(sys.argv[1] + "/memories.sqlite3")
+print(db.execute("SELECT COUNT(*) FROM memories WHERE archived_at IS NOT NULL").fetchone()[0])
+EOF
+)"
+check "已归档（而非删除）" "$ARCHIVED" "1"
 
 echo
 echo "── 8. 表达层：模糊控制（概率，不是规则） ──"
@@ -189,7 +207,7 @@ else
 fi
 
 echo
-echo "── 9. 网页版（HTTP + SSE） ──"
+echo "── 9. 网页版（HTTP 轮询 + 忙时队列） ──"
 WEB_PORT=8799
 # ★ 必须先确认端口空闲。否则新服务起不来（EADDRINUSE），
 #   curl 会打到上一次残留的进程上 —— 测试就变成在测别人了。
@@ -249,6 +267,30 @@ ms=d.get('messages',[])
 sys.exit(0 if len(ms)>0 else 1)
 EOF
 
+# ★ 忙时发送：她还在回上一条时，新消息不能被拒绝（原来是 409"她还在说上一条"），
+#   两条连发都必须 202，并且两条都要进聊天记录、轮询能拿到。
+CODE_A="$(curl -s -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:$WEB_PORT/api/send" \
+  -H 'Content-Type: application/json' -d '{"text":"排队测试第一条"}')"
+CODE_B="$(curl -s -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:$WEB_PORT/api/send" \
+  -H 'Content-Type: application/json' -d '{"text":"排队测试第二条"}')"
+check "忙时第一条仍被接受" "$CODE_A" "202"
+check "忙时第二条仍被接受" "$CODE_B" "202"
+for _ in $(seq 1 100); do
+  curl -s "http://127.0.0.1:$WEB_PORT/api/since?after=0" -o "$SINCE_FILE" 2>/dev/null
+  python3 -c "
+import json,sys
+d=json.load(open('$SINCE_FILE'))
+texts=[m.get('text','') for m in d.get('messages',[])]
+sys.exit(0 if '排队测试第一条' in texts and '排队测试第二条' in texts else 1)" 2>/dev/null && break
+  sleep 0.25
+done
+python3 - <<'EOF' && ok "忙时连发的两条都进了记录" || bad "忙时连发的两条没都进记录"
+import json,sys
+d=json.load(open('/tmp/pygmalion-smoke-since.json'))
+texts=[m.get('text','') for m in d.get('messages',[])]
+sys.exit(0 if '排队测试第一条' in texts and '排队测试第二条' in texts else 1)
+EOF
+
 # 状态接口正常
 curl -s "http://127.0.0.1:$WEB_PORT/api/state" | grep -q '"state"' && ok "状态接口正常" || bad "状态接口异常"
 
@@ -300,9 +342,8 @@ printf '我叫Giaken，养了一只叫团子的猫\n/exit\n' | \
   PYGMALION_PERSONA="$SMOKE_PERSONA" \
   LLM_BASE_URL=http://127.0.0.1:8899/v1 LLM_API_KEY=test LLM_MODEL=mock PYGMALION_DELAY=0 \
   node --experimental-strip-types src/index.ts > /dev/null 2>&1
-# 注意：grep -c 无匹配时会输出 0 但返回非零，不能写 || echo 0（会拼出两个 0）
-A_HAS="$(grep -c 团子 "$MEM/facts.jsonl" 2>/dev/null)"; A_HAS="${A_HAS:-0}"
-B_HAS="$(grep -c 团子 "$NEW_DIR/memory/facts.jsonl" 2>/dev/null)"; B_HAS="${B_HAS:-0}"
+A_HAS="$(mem_grep "$MEM" 团子)"; A_HAS="${A_HAS:-0}"
+B_HAS="$(mem_grep "$NEW_DIR/memory" 团子)"; B_HAS="${B_HAS:-0}"
 check "A 人格记住了团子" "$A_HAS" "1"
 check "B 人格没有串味" "$B_HAS" "0"
 rm -rf "$NEW_DIR"
@@ -323,7 +364,7 @@ printf '我叫Giaken，养了一只叫团子的猫\n/exit\n' | \
   PYGMALION_PERSONA="$LOSS_PERSONA" PYGMALION_FORCE_SILENCE=1 \
   LLM_BASE_URL=http://127.0.0.1:8899/v1 LLM_API_KEY=test LLM_MODEL=mock PYGMALION_DELAY=0 \
   node --experimental-strip-types src/index.ts > /dev/null 2>&1
-A="$(grep -c 团子 "$LOSS_MEM/facts.jsonl" 2>/dev/null)"; A="${A:-0}"
+A="$(mem_grep "$LOSS_MEM" 团子)"; A="${A:-0}"
 check "沉默时仍然抽取了记忆" "$A" "1"
 
 # 路径 B：模型返回空字符串
@@ -332,7 +373,7 @@ printf '我叫Giaken，养了一只叫团子的猫 __EMPTY__\n/exit\n' | \
   PYGMALION_PERSONA="$LOSS_PERSONA" \
   LLM_BASE_URL=http://127.0.0.1:8899/v1 LLM_API_KEY=test LLM_MODEL=mock PYGMALION_DELAY=0 \
   node --experimental-strip-types src/index.ts > /dev/null 2>&1
-B="$(grep -c 团子 "$LOSS_MEM/facts.jsonl" 2>/dev/null)"; B="${B:-0}"
+B="$(mem_grep "$LOSS_MEM" 团子)"; B="${B:-0}"
 check "模型返回空时仍然抽取" "$B" "1"
 rm -rf "$LOSS_DIR"
 

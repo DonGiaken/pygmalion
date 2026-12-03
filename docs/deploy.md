@@ -222,5 +222,5 @@ tar czf ~/pygmalion-$(date +%F).tgz -C /opt/pygmalion data
 | 登录后立刻又掉 | cookie 没存住 —— 检查 nginx 的 server_name 和访问的域名是否一致 |
 | 想强制所有人重新登录 | 删 `data/auth/sessions.json` 后重启 |
 | 页面能开但没回复 | `docker compose logs`，现在失败会打日志也会显示在界面上 |
-| 发消息按钮灰着 | 她在回上一条时按钮会禁用；超过 30 秒还灰着说明卡住了，看日志 |
+| 发了很多条她都没回 | 按钮不再锁：她回上一条时也能继续发，消息会排队逐条回应；持续没回应看日志 |
 | 数据没了 | 检查 `data/` 有没有挂进去（`docker compose exec pygmalion ls /data`） |

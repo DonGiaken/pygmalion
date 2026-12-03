@@ -37,7 +37,19 @@ class El {
     this.scrollTop = 0;
     this.scrollHeight = 0;
     this.handlers = {};
-    this.classList = { add() {}, remove() {}, toggle() {}, contains: () => false };
+    // 让"正在输入"等 class 切换可被断言
+    this.classList = {
+      _on: new Set(),
+      toggle(name, force) {
+        const want = force === undefined ? !this._on.has(name) : !!force;
+        if (want) this._on.add(name);
+        else this._on.delete(name);
+        return want;
+      },
+      add(name) { this._on.add(name); },
+      remove(name) { this._on.delete(name); },
+      contains(name) { return this._on.has(name); },
+    };
   }
   set className(v) { this._cls = v; }
   get className() { return this._cls; }
@@ -56,7 +68,12 @@ class El {
 /** 每个测试都从干净环境开始 */
 function boot() {
   const els = new Map();
-  const inputs = { log: new El("div"), input: new El("input"), send: new El("button") };
+  const inputs = {
+    log: new El("div"),
+    input: new El("input"),
+    send: new El("button"),
+    typing: new El("div"),
+  };
   for (const [k, v] of Object.entries(inputs)) els.set(k, v);
 
   const bubbles = [];
@@ -189,7 +206,7 @@ console.log("\n── 发消息：立刻显示、带 id、不重复 ──");
   else bad("回声按 id 跳过", String(b.bubbles.filter((x) => x === "我要说的这句").length));
 }
 
-console.log("\n── 发送按钮会被解锁 ──");
+console.log("\n── 发送按钮不再被锁 ──");
 {
   const b = boot();
   new Function(b.js)();
@@ -197,19 +214,33 @@ console.log("\n── 发送按钮会被解锁 ──");
 
   b.inputs.input.value = "第一条";
   b.inputs.send.disabled = false;
-  // ★ 不 await：setBusy(true) 在第一个 await 之前就执行，
-  //   要在这个瞬间检查，否则桩子的 fetch 立刻返回、按钮已被解锁
+  // ★ 不 await：如果代码里还有"发送中禁用"，会在第一个 await 之前执行，
+  //   要在这个瞬间检查才能抓到。
   const pending = (b.inputs.send.handlers["click"] || []).map((fn) => fn());
-  if (b.inputs.send.disabled) ok("发送中按钮禁用（防连点）");
-  else bad("发送中按钮禁用", "仍是 false");
+  if (!b.inputs.send.disabled) ok("发送中按钮不禁用");
+  else bad("发送中按钮不禁用", "仍是 true");
   await Promise.all(pending);
 
-  // 服务端说"不忙了"
+  // 服务端说"她正在输入"——小点点要显示，按钮照样能发第二条
+  b.state.since = { messages: [], typing: true, problem: null };
+  for (const { fn } of globalThis.__intervals) await fn();
+  await new Promise((r) => setTimeout(r, 20));
+  if (b.inputs.typing.classList.contains("on")) ok("正在输入的小点点随轮询显示");
+  else bad("正在输入的小点点随轮询显示", "没有 on");
+
+  b.inputs.input.value = "第二条";
+  await Promise.all((b.inputs.send.handlers["click"] || []).map((fn) => fn()));
+  await new Promise((r) => setTimeout(r, 20));
+  const posts = b.posts.filter((p) => p.text === "第二条");
+  if (posts.length === 1) ok("她说话时仍能发出第二条");
+  else bad("她说话时仍能发出第二条", JSON.stringify(b.posts));
+
+  // 她说完之后小点点熄灭
   b.state.since = { messages: [], typing: false, problem: null };
   for (const { fn } of globalThis.__intervals) await fn();
   await new Promise((r) => setTimeout(r, 20));
-  if (!b.inputs.send.disabled) ok("轮询到达后按钮解锁（能发第二条）");
-  else bad("轮询到达后按钮解锁", "仍然禁用");
+  if (!b.inputs.typing.classList.contains("on")) ok("她说完后小点点熄灭");
+  else bad("她说完后小点点熄灭", "仍有 on");
 }
 
 console.log("\n── 她的回复会显示 ──");

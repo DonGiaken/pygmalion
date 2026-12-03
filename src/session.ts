@@ -599,6 +599,19 @@ export class Session {
     this.logToChatLog(text, false);
   }
 
+  /**
+   * 记下用户刚发的一条消息。
+   *
+   * ★ 为什么单独拆出来：
+   *   网页版允许"她还在回上一条时继续发"。消息在**到达服务端那一刻**就该
+   *   进聊天库 —— 记录的顺序才和真实聊天一致（先有你的两条，再有她的两条），
+   *   换设备刷新也能立刻看到。而 respond() 是在排队轮到它时才跑，
+   *   那时再记就晚了，所以由发送层先记、respond() 跳过重复记录。
+   */
+  logUserMessage(text: string, id?: string | null): void {
+    this.logToChatLog(text, true, id ?? null);
+  }
+
   /** 打开默认聊天库并接上（命令行、网页都写同一份记录） */
   private attachDefaultChatLog(personaId: string): void {
     const log = ChatLog.open(chatlogPath());
@@ -681,7 +694,10 @@ export class Session {
     return chat(this.llm, convo);
   }
 
-  async respond(userText: string, options: { messageId?: string | null } = {}): Promise<string[]> {
+  async respond(
+    userText: string,
+    options: { messageId?: string | null; logUserMessage?: boolean } = {},
+  ): Promise<string[]> {
     this.lastTurnSilent = false;
     await this.flush();
 
@@ -732,6 +748,10 @@ export class Session {
     //   实测提示词怎么改，模型都优先回答问题。
     const pureSpill = spill !== null && this.rng() < 0.4;
 
+    // ★ 语义检索：先把当前这句话的向量算好（云端模式是一次异步调用），
+    //   buildSystemPrompt 里的检索保持同步纯函数。
+    await this.memory.prepareQuery(userText);
+
     const systemPrompt = buildSystemPrompt({
       persona: this.persona,
       personaId: this.personaId,
@@ -751,7 +771,11 @@ export class Session {
 
     this.messages.push({ role: "user", content: userText });
     this.memory.appendTurn({ role: "user", content: userText, at: now.toISOString() });
-    this.logToChatLog(userText, true, options.messageId ?? null);
+    // ★ 默认由 respond 自己记；排队场景下发送层已经先记过（见 logUserMessage），
+    //   这里跳过，否则聊天库会出现两条一模一样的话。
+    if (options.logUserMessage !== false) {
+      this.logToChatLog(userText, true, options.messageId ?? null);
+    }
 
     // ★ 纯溢出：这轮只说她自己的事，不回应
     if (pureSpill && spill) {
@@ -911,6 +935,7 @@ export class Session {
     }
     this.save();
     this.memory.saveHistory();
-    this.memory.saveFacts();
+    // 退出前把在途的向量补算落地（云端 embedder 是异步的）
+    await this.memory.flushEmbeddings();
   }
 }

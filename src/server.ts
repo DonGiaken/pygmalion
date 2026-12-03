@@ -50,6 +50,31 @@ const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve,
 /** 她正在把回复发出去（含多条之间的间隔） */
 let sending = false;
 
+// ---------------------------------------------------------------- 回合队列
+//
+// ★ 用户任何时候都能发消息：她正在想、正在打字、甚至主动搭话说到一半，
+//   新的消息都不会被拒绝（原来直接 409 "她还在说上一条"，前端也锁发送按钮）。
+//   所有回合（用户的、镜子模式的、主动搭话的）都排进一条串行队列，
+//   她一条接一条回应 —— Session.respond 会改写上下文窗口，
+//   并发跑会互相踩踏，所以必须串行。
+
+/** 还在队列里等着的回合数（含正在跑的那一轮）。轮询用它报告"她正在忙"。 */
+let queuedTurns = 0;
+let turnChain: Promise<void> = Promise.resolve();
+
+function enqueueTurn(run: () => Promise<void>): void {
+  queuedTurns++;
+  turnChain = turnChain
+    .then(run)
+    .catch((error) => {
+      sending = false;
+      reportProblem((error as Error).message);
+    })
+    .finally(() => {
+      queuedTurns--;
+    });
+}
+
 // ---------------------------------------------------------------- 服务
 
 const llm = readLlmConfig();
@@ -196,52 +221,55 @@ async function handleSend(req: IncomingMessage, res: ServerResponse): Promise<vo
       return;
     }
     json(res, 202, { ok: true });
+    enqueueTurn(async () => {
+      try {
+        const out = await generateAsMira(llm, mira.profile, text, {
+          temperature: 1.0,
+          targetChars: sampleTargetChars(mira.profile.features, mira.profile.lengths),
+          noPunct: sampleNoPunct(mira.profile.features),
+        });
+        if (out.length === 0) {
+          reportProblem("镜子这次没有输出");
+          return;
+        }
+        for (const m of out) session.logAgentMessage(m);
+      } catch (error) {
+        reportProblem((error as Error).message);
+      }
+    });
+    return;
+  }
+
+  // ★ 她还在回上一条时照样收：消息一到达就进聊天库，
+  //   回应排进串行队列，轮到了再生成。不再拒绝（原来是 409）。
+  session.logUserMessage(text, clientId);
+
+  lastUserTypingAt = 0; // 发出去了就不再算"正在输入"
+
+  // 立刻返回，内容通过轮询拿到 —— 手机端不用干等 HTTP 响应
+  json(res, 202, { ok: true });
+
+  enqueueTurn(async () => {
+    // ★ 轮到这一条时才把它设为"最近的话"：思考延迟要看的是**被回应**的那句
+    lastUserText = text;
     try {
-      sending = true;
-      const out = await generateAsMira(llm, mira.profile, text, {
-        temperature: 1.0,
-        targetChars: sampleTargetChars(mira.profile.features, mira.profile.lengths),
-        noPunct: sampleNoPunct(mira.profile.features),
+      const messages = await session.respond(text, {
+        messageId: clientId,
+        logUserMessage: false, // 上面已经记过了，别再记一遍
       });
-      if (out.length === 0) {
+      if (messages.length === 0) {
         sending = false;
-        reportProblem("镜子这次没有输出");
+        // 她选择不回复，不是出错
+        if (session.lastTurnSilent) return;
+        reportProblem("她这次没有输出");
         return;
       }
-      for (const m of out) session.logAgentMessage(m);
-      sending = false;
+      await pushMessages(messages);
     } catch (error) {
       sending = false;
       reportProblem((error as Error).message);
     }
-    return;
-  }
-
-  if (session.isBusy) {
-    json(res, 409, { error: "她还在说上一条" });
-    return;
-  }
-
-  lastUserText = text;
-  lastUserTypingAt = 0; // 发出去了就不再算"正在输入"
-
-  // 立刻返回，内容通过 SSE 推送 —— 手机端不用干等 HTTP 响应
-  json(res, 202, { ok: true });
-
-  try {
-    const messages = await session.respond(text, { messageId: clientId });
-    if (messages.length === 0) {
-      sending = false;
-      // 她选择不回复，不是出错
-      if (session.lastTurnSilent) return;
-      reportProblem("她这次没有输出");
-      return;
-    }
-    await pushMessages(messages);
-  } catch (error) {
-    sending = false;
-    reportProblem((error as Error).message);
-  }
+  });
 }
 
 
@@ -659,7 +687,7 @@ const server = createServer((req, res) => {
         self: m.senderId === chVirgo.id,
         text: m.content,
       })),
-      typing: sending || session.isBusy,
+      typing: sending || session.isBusy || queuedTurns > 0,
       // 失败要让界面看见，否则"发了没回"变成无声的黑洞
       problem: lastProblem && lastProblem.at > after ? lastProblem : null,
     });
@@ -746,9 +774,11 @@ server.listen(PORT, HOST, () => {
  *
  * ★ 原来它挂在 SSE 连接上（每开一个页面就查一次"该不该先开口"）。
  *   SSE 删掉之后必须自己定时跑，否则她永远不会主动找你。
+ *   现在和用户消息走同一条回合队列：她在主动搭话时收到你的消息，
+ *   等她说完了就轮到回复你 —— 不会两条线同时开口。
  */
 setInterval(() => {
-  void maybeReachOut();
+  enqueueTurn(maybeReachOut);
 }, 5 * 60_000);
 
 let shuttingDown = false;
