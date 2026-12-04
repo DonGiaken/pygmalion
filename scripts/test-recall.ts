@@ -143,6 +143,36 @@ console.log("\n── 太久的只留下「有这回事」──");
   rmSync(d2, { recursive: true, force: true });
 }
 
+console.log("\n── 排队模式：不翻比「正在回的这条」更新的记录 ──");
+{
+  // ★ 排队模式下用户消息"到达即写库"。她回上一条时你新发的消息已经进库了，
+  //   如果不设截止，这一轮生成中的 recall 会把下一轮才该看见的话翻出来。
+  const tNow = Date.now();
+  log.appendMessage({
+    conversationId: "c1",
+    senderId: chen.id,
+    content: "上一条说过的失眠药",
+    createdAt: tNow,
+  });
+  log.appendMessage({
+    conversationId: "c1",
+    senderId: chen.id,
+    content: "刚补的一句失眠（还没轮到回）",
+    createdAt: tNow + 5_000,
+  });
+
+  // 设截止为"正在回的这条"的写入时间：更新的那条不该被翻到
+  const r = runRecall(log, "c1", "失眠", names, new Date(), tNow + 1);
+  const texts = r.hits.map((h) => h.text);
+  if (texts.some((t) => t.includes("还没轮到回"))) {
+    bad("截止外的记录被翻到", JSON.stringify(texts.slice(-3)));
+  } else {
+    ok("比当前消息更晚的记录不会被翻到");
+  }
+  if (texts.some((t) => t.includes("上一条说过的失眠药"))) ok("截止内的记录照常能翻到");
+  else bad("截止内的记录照常能翻到", JSON.stringify(texts.slice(-3)));
+}
+
 console.log(`\n════════════════════════════`);
 console.log(`  通过 ${pass} · 失败 ${fail}`);
 log.close();

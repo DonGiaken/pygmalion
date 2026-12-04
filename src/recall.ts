@@ -72,6 +72,11 @@ export interface RecallHit {
  *
  * 返回给她看的文本：只给**她当时说的话和对方说的话**，
  * 不带任何内部字段（id、会话 id 之类她不该知道的东西）。
+ *
+ * beforeAt：只翻**这条用户消息之前**的记录。
+ * ★ 排队模式下用户消息"到达即写库"，她还在回上一条时你新发的消息已经进库了。
+ *   如果不设截止，这一轮生成中的 recall 会把**下一轮才该看见的话**翻出来，
+ *   她就拿"你刚说还没轮到的内容"回答当前问题 —— 表现为答非所问。
  */
 export function runRecall(
   chatlog: ChatLog,
@@ -79,16 +84,22 @@ export function runRecall(
   query: string,
   participantNames: Map<string, string>,
   now: Date = new Date(),
+  beforeAt?: number,
 ): { hits: RecallHit[]; text: string; vague: boolean } {
   const q = query.trim();
   if (!q) {
     return { hits: [], text: "（你没给出要查的词）", vague: false };
   }
 
-  const found: Message[] = chatlog.search(q, {
+  let found: Message[] = chatlog.search(q, {
     conversationId,
     limit: SAFETY_BOUND,
   });
+
+  // 只翻比"正在回应的这条"更早的记录：这条本身在窗口里，之后的还没轮到
+  if (beforeAt !== undefined) {
+    found = found.filter((m) => m.createdAt < beforeAt);
+  }
 
   if (found.length === 0) {
     return {

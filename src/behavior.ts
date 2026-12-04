@@ -65,6 +65,11 @@ export interface BehaviorSpec {
   lexicon?: string[];
   /** 余念配置 */
   afterthought?: { attemptRate: number; maxLength: number };
+  /**
+   * 记忆 → 行为：记忆里持续出现某些主题时，对行为概率的乘数。
+   * 作用在 modifiers 之后、bounds 之前；x 的 key 是 act 名或 "afterthought"。
+   */
+  memoryModifiers?: Array<{ topics: string[]; x: Record<string, number> }>;
 }
 
 export interface BehaviorContext {
@@ -73,6 +78,11 @@ export interface BehaviorContext {
   affect: Affect;
   consecutiveQuestions: number;
   verbosity: number;
+  /**
+   * 近期记忆事实的关键词集合 —— "记忆 → 行为"通道。
+   * memoryModifiers 里命中的主题会乘到对应行为（或 afterthought）的概率上。
+   */
+  memoryTopics?: ReadonlySet<string>;
 }
 
 export interface TurnSample {
@@ -181,18 +191,45 @@ export function computeSignals(ctx: BehaviorContext): Set<string> {
 
 // ---------------------------------------------------------------- 采样
 
-function applyModifiers(
+/**
+ * p' = clamp(p × Π(命中的乘数), bounds)。
+ *
+ * ★ 不只 acts 用它：余念的 attemptRate 也走这一套（key 是 "afterthought"），
+ *   这样"行为概率随状态实时变"对**所有**概率一视同仁，没有例外。
+ *   extra：记忆命中（memoryModifiers）给出的额外乘数，和 modifiers 一视同仁。
+ */
+export function applyModifiers(
   base: number,
   rules: ReadonlyArray<{ when: string; x: number }> | undefined,
   signals: ReadonlySet<string>,
   bounds: [number, number] | undefined,
+  extra = 1,
 ): number {
-  let p = base;
+  let p = base * extra;
   for (const rule of rules ?? []) {
     if (signals.has(rule.when)) p *= rule.x;
   }
   const [lo, hi] = bounds ?? [0, 1];
   return Math.min(hi, Math.max(lo, p));
+}
+
+/**
+ * 记忆命中给出的乘数表：对每个行为（或 afterthought），
+ * 把所有 topics 命中 memoryTopics 的规则乘起来。
+ */
+export function memoryMultipliers(
+  spec: BehaviorSpec,
+  memoryTopics: ReadonlySet<string> | undefined,
+): Record<string, number> {
+  const out: Record<string, number> = {};
+  if (!memoryTopics || memoryTopics.size === 0) return out;
+  for (const rule of spec.memoryModifiers ?? []) {
+    if (!rule.topics.some((t) => memoryTopics.has(t))) continue;
+    for (const [key, x] of Object.entries(rule.x)) {
+      out[key] = (out[key] ?? 1) * x;
+    }
+  }
+  return out;
 }
 
 /**
@@ -234,6 +271,10 @@ export function sampleTurn(
 ): TurnSample {
   const signals = computeSignals(ctx);
 
+  // ★ 记忆 → 行为：memoryTopics 命中的主题，给对应行为的概率乘系数。
+  //   和状态信号（modifiers）叠加，最后统一夹 bounds —— 三条输入一条公式。
+  const memoryX = memoryMultipliers(spec, ctx.memoryTopics);
+
   // --- 每个 act 独立采样 ---
   const acts = {} as Record<ActName, boolean>;
   const probabilities = {} as Record<ActName, number>;
@@ -245,6 +286,7 @@ export function sampleTurn(
       spec.modifiers[name],
       signals,
       spec.bounds[name],
+      memoryX[name],
     );
     probabilities[act] = p;
     acts[act] = rng() < p;

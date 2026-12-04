@@ -17,11 +17,12 @@ import { join } from "node:path";
 import { replyDelayMs } from "./timing.ts";
 import { chatlogPath } from "./paths.ts";
 import { RECALL_TOOL, runRecall } from "./recall.ts";
-import { ChatLog } from "./chatlog/index.ts";
+import { ChatLog, type Message } from "./chatlog/index.ts";
 
 import {
   applyAgentTurn,
   applyDecay,
+  applyFactStatus,
   applyIgnoredOutreach,
   applyMoodDelta,
   applyUserTurn,
@@ -37,7 +38,10 @@ import {
 } from "./impression.ts";
 import { Extractor, generateSelfNarrative } from "./extract.ts";
 import {
+  applyModifiers,
+  computeSignals,
   loadBehavior,
+  memoryMultipliers,
   renderDirective,
   sampleTurn,
   type BehaviorSpec,
@@ -389,6 +393,22 @@ export class Session {
 
   // ------------------------------------------------------------ 抽取
 
+  /**
+   * 近期记忆的关键词 —— "记忆 → 行为"通道的输入。
+   *
+   * ★ 只取最重要的 12 条事实的关键词：记忆很大，行为调节只该看
+   *   她现在最上心的那部分（和窗口/检索的取舍同一个道理）。
+   */
+  private memoryTopicsForSignals(): Set<string> {
+    const topics = new Set<string>();
+    for (const fact of this.memory.topByImportance(12)) {
+      for (const kw of fact.keywords ?? []) {
+        if (kw.trim()) topics.add(kw.trim());
+      }
+    }
+    return topics;
+  }
+
 /**
    * 对话结束后，可能留下一个"余念"。
    *
@@ -396,9 +416,30 @@ export class Session {
    *   到点之后，她可能不接你当前的话，直接说这件事。
    */
   private scheduleAfterthought(userText: string, agentText: string): void {
-    // ★ attemptRate 是**尝试率**：约一半的尝试会返回 [无] 被丢弃，
-    //   所以有效生成率大约是它的一半。写 0.4 时实测只有 20%。
-    const attemptRate = this.behavior.afterthought?.attemptRate ?? 0.8;
+    // ★ attemptRate 是**基准尝试率**，不是最终概率。
+    //   和 acts 一样，每轮按实时状态调制（behavior.json 的 modifiers["afterthought"]）：
+    //   比如你难受时她更容易被打动（×高），没精力/退缩/只是打招呼时几乎不留余念（×低）。
+    //   记忆命中的主题还能再乘一层（memoryModifiers 的 x["afterthought"]）：
+    //   聊到她在意的事，更容易留下余念。
+    //   触发门槛本身在 prompts/afterthought.md：只有真正打动她的才留下，
+    //   拿不准就输出 [无]。有效生成率 = 调制后的尝试率 × (1 - [无]率) ——
+    //   这是刻意的：余念少了才珍贵，多了就是答非所问。
+    const baseRate = this.behavior.afterthought?.attemptRate ?? 0.4;
+    const signals = computeSignals({
+      userText,
+      energy: this.energyNow(),
+      affect: this.affect,
+      consecutiveQuestions: this.countConsecutiveQuestions(),
+      verbosity: this.verbosity,
+    });
+    const memoryX = memoryMultipliers(this.behavior, this.memoryTopicsForSignals());
+    const attemptRate = applyModifiers(
+      baseRate,
+      this.behavior.modifiers?.["afterthought"],
+      signals,
+      this.behavior.bounds?.["afterthought"],
+      memoryX["afterthought"],
+    );
     if (this.rng() > attemptRate) return;
     this.afterthoughtStats.attempts++;
 
@@ -456,11 +497,18 @@ export class Session {
     this.pendingExtraction = previous
       .then(async () => {
         const result = await this.extractor.extract(userText, agentText);
-        if (result.facts.length > 0) this.memory.addFacts(result.facts);
+        let stateChanged = result.moodDelta !== 0;
+        if (result.facts.length > 0) {
+          this.memory.addFacts(result.facts);
+          // ★ 记忆 → 状态：学到的内容也改变她的状态
+          //   （重要事实加深亲密度；关键词累积成她在意的话题）。
+          this.affect = applyFactStatus(this.affect, result.facts, this.clock());
+          stateChanged = true;
+        }
         if (result.moodDelta !== 0) {
           this.affect = applyMoodDelta(this.affect, result.moodDelta);
-          this.save();
         }
+        if (stateChanged) this.save();
       })
       .catch(() => {
         /* 抽取失败不该打断聊天 */
@@ -568,10 +616,14 @@ export class Session {
    *   各写各的，互不影响。删人格不会影响记录，导出记录也不需要人格。
    *   没注入 chatlog 时这是空操作。
    */
-  private logToChatLog(content: string, fromUser: boolean, id?: string | null): void {
-    if (!this.chatlog || !this.chatlogConversationId || !this.selfParticipantId) return;
+  private logToChatLog(
+    content: string,
+    fromUser: boolean,
+    id?: string | null,
+  ): Message | null {
+    if (!this.chatlog || !this.chatlogConversationId || !this.selfParticipantId) return null;
     try {
-      this.chatlog.appendMessage({
+      return this.chatlog.appendMessage({
         ...(id ? { id } : {}),
         conversationId: this.chatlogConversationId,
         senderId: fromUser
@@ -581,6 +633,7 @@ export class Session {
       });
     } catch {
       /* 记录失败不该打断对话 */
+      return null;
     }
   }
 
@@ -600,7 +653,7 @@ export class Session {
   }
 
   /**
-   * 记下用户刚发的一条消息。
+   * 记下用户刚发的一条消息。返回写入的记录（发送层拿它的 createdAt 当 recall 截止）。
    *
    * ★ 为什么单独拆出来：
    *   网页版允许"她还在回上一条时继续发"。消息在**到达服务端那一刻**就该
@@ -608,8 +661,8 @@ export class Session {
    *   换设备刷新也能立刻看到。而 respond() 是在排队轮到它时才跑，
    *   那时再记就晚了，所以由发送层先记、respond() 跳过重复记录。
    */
-  logUserMessage(text: string, id?: string | null): void {
-    this.logToChatLog(text, true, id ?? null);
+  logUserMessage(text: string, id?: string | null): Message | null {
+    return this.logToChatLog(text, true, id ?? null);
   }
 
   /** 打开默认聊天库并接上（命令行、网页都写同一份记录） */
@@ -645,7 +698,10 @@ export class Session {
    *   最多两轮：先让她决定查不查，查完再生成。
    *   不做无限循环 —— 真人翻两次也就够了。
    */
-  private async generateWithRecall(systemPrompt: string): Promise<string> {
+  private async generateWithRecall(
+    systemPrompt: string,
+    recallBeforeAt?: number,
+  ): Promise<string> {
     if (!this.chatlog || !this.chatlogConversationId) {
       return chat(this.llm, [
         { role: "system", content: systemPrompt },
@@ -685,6 +741,7 @@ export class Session {
           query,
           this.participantNames,
           this.clock(),
+          recallBeforeAt,
         );
         convo.push({ role: "tool", tool_call_id: call.id, content: text });
       }
@@ -696,7 +753,12 @@ export class Session {
 
   async respond(
     userText: string,
-    options: { messageId?: string | null; logUserMessage?: boolean } = {},
+    options: {
+      messageId?: string | null;
+      logUserMessage?: boolean;
+      /** 这一条用户消息入聊天库的时间戳；recall 只翻比它更早的记录 */
+      recallBeforeAt?: number;
+    } = {},
   ): Promise<string[]> {
     this.lastTurnSilent = false;
     await this.flush();
@@ -717,6 +779,8 @@ export class Session {
         affect: this.affect,
         consecutiveQuestions: this.countConsecutiveQuestions(),
         verbosity: this.verbosity,
+        // ★ 记忆 → 行为：近期记忆的关键词，命中 memoryModifiers 时调概率
+        memoryTopics: this.memoryTopicsForSignals(),
       },
       this.rng,
     );
@@ -816,7 +880,7 @@ export class Session {
 
     let reply: string;
     try {
-      reply = await this.generateWithRecall(systemPrompt);
+      reply = await this.generateWithRecall(systemPrompt, options.recallBeforeAt);
     } catch (error) {
       this.messages.pop();
       throw error;

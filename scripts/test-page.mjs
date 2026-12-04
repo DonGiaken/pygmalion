@@ -98,12 +98,13 @@ function boot() {
   };
 
   // 服务器返回什么，由测试控制
-  const state = { history: [], since: { messages: [], typing: false, problem: null } };
+  const state = { history: [], since: { messages: [], typing: false, problem: null }, urls: [] };
   const posts = [];
 
   const fetchStub = async (url, opts = {}) => {
     // 前端现在用相对路径（api/...），去斜杠后统一匹配
     const u = String(url).replace(/^\/+/, "");
+    state.urls.push(u);
     if (u.startsWith("api/send")) {
       posts.push(JSON.parse(opts.body || "{}"));
       return { ok: true, status: 202, clone: () => ({ json: async () => ({ ok: true }) }), json: async () => ({ ok: true }) };
@@ -241,6 +242,34 @@ console.log("\n── 发送按钮不再被锁 ──");
   await new Promise((r) => setTimeout(r, 20));
   if (!b.inputs.typing.classList.contains("on")) ok("她说完后小点点熄灭");
   else bad("她说完后小点点熄灭", "仍有 on");
+}
+
+console.log("\n── 轮询游标按写入序推进 ──");
+{
+  const b = boot();
+  new Function(b.js)();
+  await new Promise((r) => setTimeout(r, 50));
+
+  // 两条同毫秒（at 相同、seq 不同）的消息：都要渲染，游标推进到最大的 seq
+  b.state.since = {
+    messages: [
+      { id: "s1", at: 5000, seq: 10, self: true, text: "她先说的" },
+      { id: "s2", at: 5000, seq: 11, self: false, text: "你后说的" },
+    ],
+    typing: false,
+    problem: null,
+  };
+  for (const { fn } of globalThis.__intervals) await fn();
+  await new Promise((r) => setTimeout(r, 20));
+  if (b.bubbles.includes("她先说的") && b.bubbles.includes("你后说的")) ok("同毫秒的两条都渲染");
+  else bad("同毫秒的两条都渲染", JSON.stringify(b.bubbles));
+
+  // 下一轮轮询必须带 afterSeq=11（写入序游标），同毫秒消息才不会被漏掉
+  for (const { fn } of globalThis.__intervals) await fn();
+  await new Promise((r) => setTimeout(r, 20));
+  const lastSince = [...b.state.urls].reverse().find((u) => u.startsWith("api/since"));
+  if (lastSince && lastSince.includes("afterSeq=11")) ok("游标推进到最大 seq（11）");
+  else bad("游标推进到最大 seq", JSON.stringify(lastSince));
 }
 
 console.log("\n── 她的回复会显示 ──");

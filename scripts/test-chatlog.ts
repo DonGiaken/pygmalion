@@ -143,6 +143,50 @@ console.log("\n── meta 与 reply_to ──");
   log.close();
 }
 
+console.log("\n── ★ 同毫秒并列：分页不漏不重 ──");
+{
+  const log = ChatLog.open(path);
+  const alice = log.upsertParticipant({ handle: "alice" });
+  // 故意取未来时间戳：保证这组是最新的一页（库里还有之前的测试数据）
+  const T = Date.now() + 60_000;
+  for (let i = 0; i < 6; i++) {
+    log.appendMessage({ conversationId: "c1", senderId: alice.id, content: `并列${i}`, createdAt: T });
+  }
+
+  const page1 = log.listMessages({ conversationId: "c1", limit: 3 });
+  eq("第一页是最新 3 条", page1.map((m) => m.content).join(","), "并列3,并列4,并列5");
+  eq("页内按写入序升序", page1.map((m) => m.seq).join(","), [
+    page1[0]!.seq,
+    page1[0]!.seq + 1,
+    page1[0]!.seq + 2,
+  ].join(","));
+
+  // 老式翻页（只传 before）：同毫秒的并列消息一条都翻不到 —— 正是要修的坑
+  const legacy = log.listMessages({
+    conversationId: "c1",
+    limit: 3,
+    before: page1[0]!.createdAt,
+  });
+  if (legacy.every((m) => !m.content.startsWith("并列"))) {
+    ok("只按时间戳翻页会跳过并列消息（旧行为，bug 形状）");
+  } else {
+    bad("只按时间戳翻页会跳过并列消息", JSON.stringify(legacy.map((m) => m.content)));
+  }
+
+  // 复合游标（before + beforeSeq）：拿回剩下的 3 条
+  const page2 = log.listMessages({
+    conversationId: "c1",
+    limit: 3,
+    before: page1[0]!.createdAt,
+    beforeSeq: page1[0]!.seq,
+  });
+  eq("复合游标翻到剩余 3 条", page2.map((m) => m.content).join(","), "并列0,并列1,并列2");
+
+  const all = [...page2, ...page1].map((m) => m.content);
+  eq("两页拼齐全部 6 条不重复", all.join(","), "并列0,并列1,并列2,并列3,并列4,并列5");
+  log.close();
+}
+
 console.log(`\n════════════════════════════`);
 console.log(`  通过 ${pass} · 失败 ${fail}`);
 rmSync(dir, { recursive: true, force: true });

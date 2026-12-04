@@ -242,7 +242,9 @@ async function handleSend(req: IncomingMessage, res: ServerResponse): Promise<vo
 
   // ★ 她还在回上一条时照样收：消息一到达就进聊天库，
   //   回应排进串行队列，轮到了再生成。不再拒绝（原来是 409）。
-  session.logUserMessage(text, clientId);
+  //   拿写入记录的时间戳：这一轮的 recall 只许翻比它更早的，
+  //   否则排队期间新发进来的话会被她"提前看到"（答非所问）。
+  const logged = session.logUserMessage(text, clientId);
 
   lastUserTypingAt = 0; // 发出去了就不再算"正在输入"
 
@@ -256,6 +258,7 @@ async function handleSend(req: IncomingMessage, res: ServerResponse): Promise<vo
       const messages = await session.respond(text, {
         messageId: clientId,
         logUserMessage: false, // 上面已经记过了，别再记一遍
+        recallBeforeAt: logged?.createdAt,
       });
       if (messages.length === 0) {
         sending = false;
@@ -655,15 +658,21 @@ const server = createServer((req, res) => {
     //   这是两件事，不要混。
     const limitRaw = Number(url.searchParams.get("limit") ?? 50);
     const beforeRaw = url.searchParams.get("before");
+    // ★ 翻页游标用 (before, beforeSeq) 复合：同毫秒写进的多条消息，
+    //   只按时间分页会把跨页的并列消息永久跳过。
+    const beforeSeqRaw = url.searchParams.get("beforeSeq");
+    const beforeSeq = beforeSeqRaw === null ? undefined : Number(beforeSeqRaw);
     const messages = chatlog.listMessages({
       conversationId: CHATLOG_CONV,
       limit: Number.isFinite(limitRaw) ? limitRaw : 50,
-      ...(beforeRaw ? { before: Number(beforeRaw) } : {}),
+      ...(beforeRaw !== null ? { before: Number(beforeRaw) } : {}),
+      ...(Number.isFinite(beforeSeq) ? { beforeSeq } : {}),
     });
     json(res, 200, {
       messages: messages.map((m) => ({
         id: m.id,
         at: m.createdAt,
+        seq: m.seq,
         self: m.senderId === chVirgo.id,
         text: m.content,
       })),
@@ -675,15 +684,21 @@ const server = createServer((req, res) => {
     // ★ 轮询取新消息。
     //   为什么不用 SSE：Cloudflare 隧道会把 text/event-stream 缓冲住，
     //   本地正常、公网一个字节都不流（实测）。轮询任何代理都能过。
+    //   ★ 游标优先用 afterSeq（写入序，严格单调，同毫秒也不漏不重）；
+    //   after 是旧客户端的回退。
     const after = Number(url.searchParams.get("after") ?? 0);
-    const fresh = chatlog
-      .listMessages({ conversationId: CHATLOG_CONV, limit: 100 })
-      .filter((m) => m.createdAt > after);
+    const afterSeqRaw = url.searchParams.get("afterSeq");
+    const afterSeq = afterSeqRaw === null ? 0 : Number(afterSeqRaw);
+    const all = chatlog.listMessages({ conversationId: CHATLOG_CONV, limit: 100 });
+    const fresh = Number.isFinite(afterSeq) && afterSeq > 0
+      ? all.filter((m) => m.seq > afterSeq)
+      : all.filter((m) => m.createdAt > after);
 
     json(res, 200, {
       messages: fresh.map((m) => ({
         id: m.id,
         at: m.createdAt,
+        seq: m.seq,
         self: m.senderId === chVirgo.id,
         text: m.content,
       })),

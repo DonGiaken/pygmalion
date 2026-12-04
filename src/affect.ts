@@ -26,6 +26,7 @@ export function defaultAffect(moodBaseline = 0.1): Affect {
     lastAgentAt: null,
     unansweredOutreach: 0,
     ended: false,
+    cares: [],
     updatedAt: new Date().toISOString(),
   };
 }
@@ -78,6 +79,16 @@ export function applyDecay(affect: Affect, now: Date): Affect {
   // 退缩不会随时间自动消失 —— 被冷落这件事她想得起来。
   // 但会极缓慢地软化。
   next.withdrawal = clamp(affect.withdrawal * (1 - Math.min(0.3, hours / (24 * 30))), 0, 1);
+
+  // ★ 在意的话题也会慢慢淡：他很久不提，她就不再总想起。
+  //   一天约衰减 8%，低于 0.05 就丢掉。
+  if (affect.cares && affect.cares.length > 0) {
+    const days = hours / 24;
+    const kept = affect.cares
+      .map((c) => ({ topic: c.topic, weight: c.weight * Math.exp(-0.08 * days) }))
+      .filter((c) => c.weight >= 0.05);
+    next.cares = kept;
+  }
 
   return next;
 }
@@ -155,6 +166,57 @@ export function applyUserTurn(
 export function applyMoodDelta(affect: Affect, moodDelta: number): Affect {
   // 惯性：只吸收一部分
   return { ...affect, mood: clamp(affect.mood + moodDelta * 0.6, -1, 1) };
+}
+
+/**
+ * 抽取到的**事实**对状态的修正 —— "记忆 → 状态"通道。
+ *
+ * ★ 为什么需要：原来的状态只吃两个输入（时间衰减 + 每轮固定的陪伴加分），
+ *   她记住的**内容**从来不改变状态。结果就是：他失业了、失眠了、养猫了，
+ *   她记得这些事实，但状态毫无反应。
+ *
+ * 两条规则（确定性、可离线测）：
+ *   1. 亲密度：学到关于他的**重要**事实（importance ≥ 0.7）→ 每轮最多 +0.02，
+ *      单条 +0.004 —— 了解加深，关系就该加深一点。
+ *   2. 在意话题：事实的关键词累积成 cares（每个 +0.25，封顶 1），
+ *      之后喂给行为调节（memoryModifiers）和状态描述。
+ */
+export interface FactStatusInput {
+  importance?: number;
+  keywords?: string[];
+}
+
+export function applyFactStatus(
+  affect: Affect,
+  facts: readonly FactStatusInput[],
+  now: Date,
+): Affect {
+  const next: Affect = { ...affect, updatedAt: now.toISOString() };
+  if (!facts || facts.length === 0) return next;
+
+  // 1. 亲密度：重要事实带来的"更了解他了"
+  const meaningful = facts.filter((f) => (f.importance ?? 0) >= 0.7).length;
+  if (meaningful > 0) {
+    next.intimacy = clamp(affect.intimacy + Math.min(0.02, meaningful * 0.004), 0, 1);
+  }
+
+  // 2. 在意话题：关键词累积
+  const cares = new Map<string, number>(
+    (affect.cares ?? []).map((c) => [c.topic, c.weight]),
+  );
+  for (const f of facts) {
+    for (const kw of new Set(f.keywords ?? [])) {
+      const t = kw.trim();
+      if (!t) continue;
+      cares.set(t, Math.min(1, (cares.get(t) ?? 0) + 0.25));
+    }
+  }
+  next.cares = [...cares.entries()]
+    .map(([topic, weight]) => ({ topic, weight }))
+    .sort((a, b) => b.weight - a.weight)
+    .slice(0, 30); // 状态不该无限膨胀：只留最在意的 30 个
+
+  return next;
 }
 
 /** 她主动搭话，但用户没回应 */
@@ -271,6 +333,16 @@ export function describeAffect(affect: Affect): string {
 
   if (delta < -0.1) {
     lines.push("情绪低的时候：话更少，不爱展开，不用力安慰别人。");
+  }
+
+  // ★ 记忆 → 状态 → 内容：她在意的话题直接进状态描述，
+  //   让她聊到相关话题时自然带上"你记得这件事、在意这件事"的分量。
+  const topCares = (affect.cares ?? [])
+    .filter((c) => c.weight >= 0.5)
+    .slice(0, 3)
+    .map((c) => c.topic);
+  if (topCares.length > 0) {
+    lines.push(`你很在意这些话题（他说起时你会更上心）：${topCares.join("、")}。`);
   }
 
   return lines.join("\n");

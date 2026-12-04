@@ -19,6 +19,7 @@ import { describeEnergy, energyAt } from "../src/state.ts";
 import {
   applyAgentTurn,
   applyDecay,
+  applyFactStatus,
   applyIgnoredOutreach,
   applyMoodDelta,
   applyUserTurn,
@@ -386,6 +387,66 @@ console.log("\n── 没说完的判定 ──");
   const b = thinkDelayMs(0.8, 10, "那个东西我");
   if (b > a) ok(`没说完会多等（${((b - a) / 1000).toFixed(1)}s）`);
   else bad("没说完会多等", `${b} vs ${a}`);
+}
+
+// ---------------------------------------------------------------- 记忆 → 状态
+
+console.log("\n── 记忆 → 状态：重要事实加深亲密度、关键词累积成在意话题 ──");
+{
+  const now = new Date("2026-01-01T00:00:00Z");
+
+  // 1. 重要事实：每轮最多 +0.02，单条 +0.004
+  let a = defaultAffect(0.1);
+  a = applyFactStatus(
+    a,
+    [
+      { importance: 0.9, keywords: ["失业"] },
+      { importance: 0.8, keywords: ["失眠"] },
+      { importance: 0.8, keywords: ["失眠"] },
+      { importance: 0.5, keywords: ["猫"] },
+    ],
+    now,
+  );
+  const expectedIntimacy = 0.004 * 3; // 三条 ≥0.7
+  if (Math.abs(a.intimacy - expectedIntimacy) < 1e-9) ok(`亲密度 +${expectedIntimacy.toFixed(3)}（3 条重要事实）`);
+  else bad("亲密度按重要事实增加", String(a.intimacy));
+
+  // 低重要性的不算
+  let low = defaultAffect(0.1);
+  low = applyFactStatus(low, [{ importance: 0.4, keywords: ["猫"] }], now);
+  if (low.intimacy === 0) ok("低重要性事实不加亲密度");
+  else bad("低重要性事实不加亲密度", String(low.intimacy));
+
+  // 2. 在意话题：关键词累积（去重、封顶 1、按权重排序）
+  //    注意：importance 0.5 的「猫」不加亲密度，但关键词照样进 cares
+  const cares = (a.cares ?? []).map((c) => `${c.topic}:${c.weight.toFixed(2)}`).join(",");
+  if (cares === "失眠:0.50,失业:0.25,猫:0.25") ok("在意话题按权重累积（失眠 0.5 > 失业 0.25 = 猫 0.25）");
+  else bad("在意话题按权重累积", cares);
+
+  let capped = defaultAffect(0.1);
+  for (let i = 0; i < 10; i++) {
+    capped = applyFactStatus(capped, [{ importance: 0.1, keywords: ["失眠"] }], now);
+  }
+  const w = capped.cares?.find((c) => c.topic === "失眠")?.weight ?? 0;
+  if (w === 1) ok("话题权重封顶 1");
+  else bad("话题权重封顶 1", String(w));
+
+  // 3. 衰减：很久不提，在意的话题慢慢淡掉
+  //    起点 0.25（一次命中），10 天后 ≈ 0.25 × exp(-0.8) ≈ 0.112
+  const later = applyDecay(
+    applyFactStatus(defaultAffect(0.1), [{ importance: 0.1, keywords: ["失眠"] }], now),
+    new Date(now.getTime() + 10 * 86_400_000),
+  );
+  const after10d = later.cares?.find((c) => c.topic === "失眠")?.weight ?? 0;
+  if (after10d > 0.1 && after10d < 0.13) ok(`10 天不提衰减到约 45%（实测 ${(after10d * 100).toFixed(0)}%）`);
+  else bad("在意话题随时间衰减", String(after10d));
+
+  const gone = applyDecay(
+    applyFactStatus(defaultAffect(0.1), [{ importance: 0.1, keywords: ["失眠"] }], now),
+    new Date(now.getTime() + 60 * 86_400_000),
+  );
+  if ((gone.cares ?? []).length === 0) ok("60 天不提彻底淡出");
+  else bad("60 天不提彻底淡出", JSON.stringify(gone.cares));
 }
 
 console.log(`\n════════════════════════════`);

@@ -139,6 +139,14 @@ export interface Affect {
   unansweredOutreach: number;
   /** 关系是否已被用户明确终结 */
   ended: boolean;
+  /**
+   * 她在意的话题（0..1 权重）—— 从抽取的事实关键词累积而来。
+   *
+   * ★ 这是"记忆 → 状态"的通道：她记得他反复提起什么，
+   *   这些话题就变成她状态的一部分（影响行为和 prompt），
+   *   和情绪/亲密度一样随时间衰减。老数据没有这个字段时按空处理。
+   */
+  cares?: Array<{ topic: string; weight: number }>;
   updatedAt: string;
 }
 

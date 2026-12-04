@@ -425,13 +425,21 @@ async function maybeMirror() {
 //   SSE 在 Cloudflare 隧道里会被缓冲（本地正常、公网不流），
 //   所以消息一律走轮询 —— 任何代理、任何网络都能过。
 let lastSeenAt = 0;
+/**
+ * 已见过的最大写入序（seq）。
+ * ★ 轮询游标用 seq 而不是时间戳：两条消息可能同毫秒写进，
+ *   用 `at > lastSeenAt` 会把同毫秒的兄弟消息跳过 —— 时序会错。
+ *   seq 是服务端写入序，严格单调，不漏不重。
+ */
+let lastSeenSeq = 0;
 let polling = false;
 /** 历史加载完之后才允许轮询 —— 否则会把已渲染的历史再画一遍 */
 let historyLoaded = false;
-/** 已渲染的最早一条的时间戳，往上翻页用。
+/** 已渲染的最早一条的时间戳和写入序，往上翻页用。
  *  ★ 必须在模块作用域：loadHistory 在 connect() 开头就被调用，
  *    如果它声明在后面会撞上 TDZ，历史永远加载不出来（实测白屏）。 */
 let oldestAt = null;
+let oldestSeq = null;
 /** 已经提示过的错误时间戳，避免同一件事每秒刷屏 */
 let lastProblemAt = 0;
 /** 当前模式：她 / 我（镜子）。send() 也要用，所以放模块作用域。 */
@@ -460,10 +468,12 @@ async function poll() {
   if (!historyLoaded || polling) return;
   polling = true;
   try {
-    const r = await fetch("api/since?after=" + lastSeenAt);
+    const r = await fetch("api/since?after=" + lastSeenAt + "&afterSeq=" + lastSeenSeq);
     const d = await r.json();
     for (const m of d.messages || []) {
       if (m.at > lastSeenAt) lastSeenAt = m.at;
+      // 旧服务端可能不回 seq —— 有就用，没有就退回时间戳游标
+      if (typeof m.seq === "number" && m.seq > lastSeenSeq) lastSeenSeq = m.seq;
       if (seen.has(m.id)) continue;   // ← 渲染过就不再画
       seen.add(m.id);
 
@@ -524,8 +534,13 @@ setInterval(poll, 1000);
     });
 
     // ★ 界面显示全部历史；她只看到窗口内的那些（这是两件事）
-    async function loadHistory(before) {
-      const q = before ? `?before=${before}&limit=50` : "?limit=50";
+    async function loadHistory(before, beforeSeq) {
+      let q = before ? `?before=${before}` : "";
+      // 同毫秒并列的消息光靠时间戳翻页会漏 —— seq 一起当游标
+      if (beforeSeq !== null && beforeSeq !== undefined) {
+        q += (q ? "&" : "?") + "beforeSeq=" + beforeSeq;
+      }
+      q += (q ? "&" : "?") + "limit=50";
       let d;
       try {
         const r = await fetch("api/history" + q);
@@ -553,7 +568,11 @@ setInterval(poll, 1000);
       }
       log.insertBefore(frag, log.firstChild);
       oldestAt = msgs[0].at;
+      oldestSeq = typeof msgs[0].seq === "number" ? msgs[0].seq : null;
       if (lastSeenAt === 0) lastSeenAt = msgs[msgs.length - 1].at;
+      if (lastSeenSeq === 0 && typeof msgs[msgs.length - 1].seq === "number") {
+        lastSeenSeq = msgs[msgs.length - 1].seq;
+      }
       historyLoaded = true;
       scroll();
     }
@@ -567,7 +586,7 @@ setInterval(poll, 1000);
       if (log.scrollTop > 40 || loadingOlder || !oldestAt) return;
       loadingOlder = true;
       const prevHeight = log.scrollHeight;
-      loadHistory(oldestAt).finally(() => {
+      loadHistory(oldestAt, oldestSeq).finally(() => {
         // 保持视口位置，不要跳
         log.scrollTop = log.scrollHeight - prevHeight;
         loadingOlder = false;

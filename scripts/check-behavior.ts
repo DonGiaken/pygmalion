@@ -8,9 +8,12 @@
  * 用法：node --experimental-strip-types scripts/check-behavior.ts
  */
 
-import { loadBehavior, sampleTurn, type ActName } from "../src/behavior.ts";
+import { applyModifiers, loadBehavior, memoryMultipliers, sampleTurn, type ActName, type BehaviorSpec } from "../src/behavior.ts";
 import { makeRng } from "../src/rng.ts";
 import type { Affect } from "../src/types.ts";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { PROJECT_ROOT } from "../src/paths.ts";
 
 const spec = loadBehavior("virgo");
 const N = 40000;
@@ -103,6 +106,82 @@ for (const c of cases) {
       `不回 ${((silent / N) * 100).toFixed(0)}% · 均值 ${(sumCount / N).toFixed(2)} 条 · 最大 ${maxCount} · ` +
       [1, 2, 3, 5, 8, 12].map((k) => `${k}条/${(((msgCounts[k] ?? 0) / N) * 100).toFixed(1)}%`).join(" "),
   );
+}
+
+console.log("\n── 余念 attemptRate 的状态调制 ──");
+{
+  // ★ 读 seed 配置（进 git，是权威副本）。测试模式下 loadBehavior("virgo")
+  //   指向临时目录拿不到真实数，所以这里直接读文件。
+  const seed = JSON.parse(
+    readFileSync(join(PROJECT_ROOT, "seed/personas/virgo/behavior.json"), "utf8"),
+  ) as BehaviorSpec;
+  const base = seed.afterthought?.attemptRate ?? 0.4;
+  const rules = seed.modifiers?.["afterthought"];
+  const bounds = seed.bounds?.["afterthought"];
+  if (!rules || rules.length === 0) {
+    console.log("  ✗ seed 里没有 afterthought modifiers");
+    failures++;
+  } else {
+    const rate = (signals: string[]) =>
+      applyModifiers(base, rules, new Set(signals), bounds);
+    const cases: Array<[string, string[], number]> = [
+      ["基线（无信号）", [], 0.4],
+      ["对方难过", ["userNegative"], 0.72],
+      ["亲密度高", ["intimacyGt50"], 0.6],
+      ["只是打招呼", ["userInputTiny"], 0.12],
+      ["没精力+退缩+招呼", ["energyLt30", "withdrawalGt60", "userInputTiny"], 0.02],
+      ["难过+亲密度高（顶到上限）", ["userSad", "intimacyGt50"], 0.9],
+    ];
+    for (const [label, signals, expect] of cases) {
+      const got = rate(signals);
+      const ok = Math.abs(got - expect) < 1e-9;
+      if (!ok) failures++;
+      console.log(`  ${ok ? "✓" : "✗"} ${label}：${got.toFixed(3)}${ok ? "" : `（期望 ${expect}）`}`);
+    }
+  }
+}
+
+console.log("\n── 记忆 → 行为（memoryModifiers）──");
+{
+  const seed = JSON.parse(
+    readFileSync(join(PROJECT_ROOT, "seed/personas/virgo/behavior.json"), "utf8"),
+  ) as BehaviorSpec;
+  if (!seed.memoryModifiers || seed.memoryModifiers.length === 0) {
+    console.log("  ✗ seed 里没有 memoryModifiers");
+    failures++;
+  } else {
+    // 1. 纯函数：命中主题 → 乘数合并
+    const noMem = memoryMultipliers(seed, new Set<string>());
+    if (Object.keys(noMem).length === 0) console.log("  ✓ 无命中时乘数表为空");
+    else { failures++; console.log(`  ✗ 无命中时乘数表为空 — ${JSON.stringify(noMem)}`); }
+
+    const hit = memoryMultipliers(seed, new Set(["失眠"]));
+    const expectComfort = 1.3;
+    if (Math.abs((hit["comfort"] ?? 1) - expectComfort) < 1e-9) console.log("  ✓ 命中「失眠」→ comfort ×1.3");
+    else { failures++; console.log(`  ✗ 命中「失眠」→ comfort ×1.3 — ${JSON.stringify(hit)}`); }
+    if (Math.abs((hit["afterthought"] ?? 1) - 1.3) < 1e-9) console.log("  ✓ 余念也吃记忆乘数（×1.3）");
+    else { failures++; console.log(`  ✗ 余念也吃记忆乘数 — ${JSON.stringify(hit)}`); }
+
+    // 2. 集成：sampleTurn 里 comfort 概率 = 0.55 × 1.3，夹 bounds 后
+    const ctx = {
+      userText: "今天还行",
+      energy: 0.8,
+      affect: baseAffect(),
+      consecutiveQuestions: 0,
+      verbosity: 0.3,
+      memoryTopics: new Set(["失眠"]),
+    };
+    const s = sampleTurn(seed, ctx, makeRng(12345));
+    const comfortP = s.probabilities["comfort"];
+    const expected = Math.min(0.95, 0.55 * 1.3); // bounds comfort = [0, 0.95]
+    if (Math.abs(comfortP - expected) < 1e-9) console.log(`  ✓ 采样概率吃到记忆乘数（comfort ${comfortP.toFixed(3)}）`);
+    else { failures++; console.log(`  ✗ 采样概率吃到记忆乘数 — comfort=${comfortP}，期望 ${expected}`); }
+
+    // 3. 不相关主题不影响
+    const s2 = sampleTurn(seed, { ...ctx, memoryTopics: new Set(["无关主题"]) }, makeRng(12345));
+    if (Math.abs(s2.probabilities["comfort"] - 0.55) < 1e-9) console.log("  ✓ 无关主题不改概率");
+    else { failures++; console.log(`  ✗ 无关主题不改概率 — ${s2.probabilities["comfort"]}`); }
+  }
 }
 
 console.log(failures === 0 ? "\nPASS（所有经验频率与配置概率一致）" : `\nFAIL（${failures} 项偏离超出容差）`);

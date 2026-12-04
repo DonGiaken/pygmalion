@@ -211,6 +211,32 @@
         "when": "withdrawalGt60",
         "x": 0.2
       }
+    ],
+    "afterthought": [
+      {
+        "when": "userNegative",
+        "x": 1.8
+      },
+      {
+        "when": "userSad",
+        "x": 1.8
+      },
+      {
+        "when": "intimacyGt50",
+        "x": 1.5
+      },
+      {
+        "when": "energyLt30",
+        "x": 0.4
+      },
+      {
+        "when": "withdrawalGt60",
+        "x": 0.3
+      },
+      {
+        "when": "userInputTiny",
+        "x": 0.3
+      }
     ]
   },
   "bounds": {
@@ -254,6 +280,10 @@
     "bringOwnThing": [
       0.0,
       0.65
+    ],
+    "afterthought": [
+      0.02,
+      0.9
     ]
   },
   "lengthModifiers": {
@@ -284,8 +314,61 @@
   ],
   "_lexiconNote": "她反复用的词。真人词汇离散度 0.54，模型 0.87 —— 差就差在不敢重复。",
   "afterthought": {
-    "_note": "attemptRate 是尝试率。实测丢弃率接近 0，有效生成率 ≈ attemptRate。（早期注释写「约一半会被丢弃」，那是测试竞态导致的误判，已更正）",
-    "attemptRate": 0.8,
+    "_note": "attemptRate 是基准尝试率，每轮按实时状态经 modifiers[\"afterthought\"] 调制：对方难过/负面 ×1.8（更容易被打动）、亲密度>0.5 ×1.5、精力<0.3 ×0.4、退缩>0.6 ×0.3、短招呼 ×0.3。触发门槛由 prompts/afterthought.md 把关（只有真正打动她的才留下，[无] 率会明显上升），有效生成率 ≈ 调制后的尝试率 × (1 - [无]率)，预期 10-20%。",
+    "attemptRate": 0.4,
     "maxLength": 60
-  }
+  },
+  "memoryModifiers": [
+    {
+      "_note": "记忆→行为：近期记忆的事实关键词命中这些主题时，对行为概率的乘数（作用在 modifiers 之后、bounds 之前）。key 是 act 名或 afterthought。",
+      "topics": [
+        "失业",
+        "被裁",
+        "找工作",
+        "辞职"
+      ],
+      "x": {
+        "comfort": 1.4,
+        "giveAdvice": 0.5,
+        "afterthought": 1.4
+      }
+    },
+    {
+      "topics": [
+        "失眠",
+        "睡不着",
+        "熬夜",
+        "累",
+        "累死"
+      ],
+      "x": {
+        "comfort": 1.3,
+        "askQuestion": 0.7,
+        "afterthought": 1.3
+      }
+    },
+    {
+      "topics": [
+        "讨厌被问",
+        "不喜欢被问",
+        "别问了",
+        "不想说"
+      ],
+      "x": {
+        "askQuestion": 0.4
+      }
+    },
+    {
+      "topics": [
+        "开心",
+        "好消息",
+        "升职",
+        "发工资"
+      ],
+      "x": {
+        "expressOwnFeeling": 1.3,
+        "initiateTopic": 1.2
+      }
+    }
+  ]
 }

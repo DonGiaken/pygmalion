@@ -45,6 +45,16 @@ export interface Message {
   createdAt: number;
   replyTo: string | null;
   meta: Record<string, unknown> | null;
+  /**
+   * 写入序号（表 rowid），严格单调递增。
+   *
+   * ★ 为什么要有它：createdAt 是毫秒时间戳，**两条消息完全可能同毫秒**
+   *   （连发两条、排队模式下到达即写库时尤其常见）。
+   *   只按 createdAt 排序时，并列的消息顺序没有定义；
+   *   分页用 `created_at < before` 会把跨页的并列消息永久跳过。
+   *   轮询 / 翻页一律用 seq 当游标，时序才有保证。
+   */
+  seq: number;
 }
 
 export interface AppendMessageInput {
@@ -69,6 +79,7 @@ export interface AppendMessageInput {
 }
 
 interface MessageRow {
+  seq: number;
   id: string;
   conversation_id: string;
   sender_id: string;
@@ -235,7 +246,7 @@ export class ChatLog {
     const meta = input.meta ? JSON.stringify(input.meta) : null;
 
     // OR IGNORE：同一个 id 重复提交（网络重试）不会写两条
-    this.db
+    const info = this.db
       .prepare(
         `INSERT OR IGNORE INTO messages (id, conversation_id, sender_id, type, content, created_at, reply_to, meta)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -260,6 +271,7 @@ export class ChatLog {
       createdAt,
       replyTo: input.replyTo ?? null,
       meta: input.meta ?? null,
+      seq: Number(info.lastInsertRowid),
     };
   }
 
@@ -268,24 +280,39 @@ export class ChatLog {
     limit?: number;
     /** 只取这个时间之前（用于翻页） */
     before?: number;
+    /**
+     * before 那条消息的 seq（rowid）。
+     *
+     * ★ 必须和 before 成对传：同毫秒写进的多条消息，光靠 `created_at < before`
+     *   会把跨页边界的并列消息跳过。复合游标 (created_at, rowid) 才不漏不重。
+     *   只传 before（老调用方）时保持旧行为。
+     */
+    beforeSeq?: number;
     includeDeleted?: boolean;
   }): Message[] {
     const limit = Math.max(1, Math.min(1000, options.limit ?? 50));
     const clauses = ["conversation_id = ?", "deleted_at IS NULL"];
     const params: Array<string | number> = [options.conversationId];
     if (options.before !== undefined) {
-      clauses.push("created_at < ?");
-      params.push(options.before);
+      if (options.beforeSeq !== undefined) {
+        // 复合游标：时间在前，或时间相同但写入序在前
+        clauses.push("(created_at < ? OR (created_at = ? AND rowid < ?))");
+        params.push(options.before, options.before, options.beforeSeq);
+      } else {
+        clauses.push("created_at < ?");
+        params.push(options.before);
+      }
     }
     params.push(limit);
 
     const rows = this.db
       .prepare(
-        `SELECT * FROM messages WHERE ${clauses.join(" AND ")} ORDER BY created_at DESC LIMIT ?`,
+        `SELECT rowid AS seq, * FROM messages WHERE ${clauses.join(" AND ")}
+         ORDER BY created_at DESC, rowid DESC LIMIT ?`,
       )
       .all(...params) as unknown as MessageRow[];
 
-    // 返回按时间正序，方便直接读
+    // 返回按写入序正序，方便直接读
     return rows.reverse().map(rowToMessage);
   }
 
@@ -324,10 +351,10 @@ export class ChatLog {
       params.push(limit);
       rows = this.db
         .prepare(
-          `SELECT m.* FROM messages m
+          `SELECT m.rowid AS seq, m.* FROM messages m
            JOIN messages_fts f ON f.message_id = m.id
            WHERE f.content MATCH ? AND ${clauses.join(" AND ")}
-           ORDER BY m.created_at DESC LIMIT ?`,
+           ORDER BY m.created_at DESC, m.rowid DESC LIMIT ?`,
         )
         .all(...params) as unknown as MessageRow[];
     } else {
@@ -340,7 +367,8 @@ export class ChatLog {
       params.push(limit);
       rows = this.db
         .prepare(
-          `SELECT * FROM messages WHERE ${clauses.join(" AND ")} ORDER BY created_at DESC LIMIT ?`,
+          `SELECT rowid AS seq, * FROM messages WHERE ${clauses.join(" AND ")}
+           ORDER BY created_at DESC, rowid DESC LIMIT ?`,
         )
         .all(...params) as unknown as MessageRow[];
     }
@@ -354,10 +382,12 @@ export class ChatLog {
   exportJsonl(conversationId?: string): string {
     const rows = conversationId
       ? (this.db
-          .prepare("SELECT * FROM messages WHERE conversation_id = ? ORDER BY created_at")
+          .prepare(
+            "SELECT rowid AS seq, * FROM messages WHERE conversation_id = ? ORDER BY created_at, rowid",
+          )
           .all(conversationId) as unknown as MessageRow[])
       : (this.db
-          .prepare("SELECT * FROM messages ORDER BY created_at")
+          .prepare("SELECT rowid AS seq, * FROM messages ORDER BY created_at, rowid")
           .all() as unknown as MessageRow[]);
     return rows.map((r) => JSON.stringify(rowToMessage(r))).join("\n") + (rows.length ? "\n" : "");
   }
@@ -406,5 +436,6 @@ function rowToMessage(r: MessageRow): Message {
     createdAt: r.created_at,
     replyTo: r.reply_to,
     meta: r.meta ? (JSON.parse(r.meta) as Record<string, unknown>) : null,
+    seq: r.seq,
   };
 }
