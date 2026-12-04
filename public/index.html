@@ -350,15 +350,13 @@
     if (s.displayName) nameEl.textContent = s.displayName;
     meta.innerHTML =
       (s.typeLabel || "") + " · " + (s.chronotype || "") + "<br>" +
-      "精力 " + (s.energy ?? 0).toFixed(2) +
-      " · 记得 " + (s.factCount ?? 0) + " 件";
+      "精力 " + (s.energy ?? 0).toFixed(2);
 
     const rows = [
       ["精力", (s.energy ?? 0).toFixed(2)],
       ["情绪", (s.mood ?? 0).toFixed(2) + "（基线 " + (s.moodBaseline ?? 0).toFixed(2) + "）"],
       ["亲密度", (s.intimacy ?? 0).toFixed(2)],
       ["退缩", (s.withdrawal ?? 0).toFixed(2)],
-      ["记得", (s.factCount ?? 0) + " 件事"],
     ];
     stateEl.innerHTML = rows.map(([k, v]) =>
       '<div class="kv"><span>' + k + '</span><span>' + v + '</span></div>'
