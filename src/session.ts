@@ -70,8 +70,43 @@ import { rngFromEnv } from "./rng.ts";
 import { describeEnergy, energyAt } from "./state.ts";
 import type { Affect } from "./types.ts";
 
-/** 启动时回灌多少轮历史对话 */
+/** 启动时回灌多少轮历史对话；也是上下文窗口的固定大小（见 CONTEXT_WINDOW_ROUNDS） */
 const HISTORY_REPLAY = 12;
+
+/**
+ * 上下文窗口：她真正看得到的最近轮数（以 user 消息为界）。
+ *
+ * ★ 必须和 prompt.ts 里写的「你只看得到最近 12 轮」一致。
+ *   原来是只在启动时回灌 12 轮、之后只 push 不裁剪 —— 服务跑得越久，
+ *   实际喂给模型的窗口越长，而她被明确告知自己只有 12 轮：
+ *   在"被告知看不到"的内容里做判断会抑制 recall，token 成本也无上限增长。
+ *   现在每轮裁剪，窗口恒定。
+ */
+const CONTEXT_WINDOW_ROUNDS = HISTORY_REPLAY;
+
+/**
+ * 把对话窗口裁剪到最近 maxRounds 轮（以 user 消息为界）。
+ *
+ * ★ 以 user 消息为界而不是按条数切：一条 user 后面跟的若干条她的回复
+ *   是一轮，不能从中间切开。裁剪只从最前面整轮移除。
+ */
+export function trimWindow(messages: ChatMessage[], maxRounds: number): ChatMessage[] {
+  let userCount = 0;
+  for (const m of messages) if (m.role === "user") userCount++;
+  if (userCount <= maxRounds) return messages;
+
+  const out = [...messages];
+  while (userCount > maxRounds) {
+    // 移除最前面**一整轮**：先清掉轮首可能残留的她的连发（属于已删轮），
+    // 再删那条 user —— 保证窗口永远从 user 消息开始。
+    while (out.length > 0 && out[0]!.role !== "user") out.shift();
+    out.shift();
+    userCount--;
+  }
+  // 最后再清一次轮首残留（首轮可能恰好以 user 开头，删完会留下它的连发）
+  while (out.length > 0 && out[0]!.role !== "user") out.shift();
+  return out;
+}
 
 /** 每多少轮用户发言重算一次她的自我描述（网页版不会"退出"，所以不能只靠 shutdown） */
 const NARRATIVE_EVERY_TURNS = 10;
@@ -834,6 +869,9 @@ export class Session {
     });
 
     this.messages.push({ role: "user", content: userText });
+    // ★ 窗口恒定：只保留最近 12 轮。否则服务跑得越久上下文越长，
+    //   和提示词「你只看得到最近 12 轮」自相矛盾（见 CONTEXT_WINDOW_ROUNDS）。
+    this.messages = trimWindow(this.messages, CONTEXT_WINDOW_ROUNDS);
     this.memory.appendTurn({ role: "user", content: userText, at: now.toISOString() });
     // ★ 默认由 respond 自己记；排队场景下发送层已经先记过（见 logUserMessage），
     //   这里跳过，否则聊天库会出现两条一模一样的话。

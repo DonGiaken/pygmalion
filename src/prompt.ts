@@ -226,6 +226,9 @@ export function buildSystemPrompt(context: PromptContext): string {
   // ★ 关键：她能查，就必须告诉她"不确定时去查，别直接断言没发生过"。
   //   实测没有这句时，面对"我提过失眠吗"，她会直接答"没提过"——
   //   而记录里明明有。那是幻觉式的否定，比记不清更糟。
+  //   ★ 这里写的轮数必须等于 session.ts 的 CONTEXT_WINDOW_ROUNDS：
+  //   窗口现在每轮裁剪，说的话和实际看到的一致（曾有过窗口不裁剪、
+  //   提示词却说 12 轮的矛盾 —— 她会在"其实看得到"的内容里以为看不到）。
   if (context.canRecall) {
     blocks.push(
       "",

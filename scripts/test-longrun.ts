@@ -13,7 +13,7 @@
  * 全部不需要 API key。
  */
 
-import { thinkDelayMs } from "../src/session.ts";
+import { thinkDelayMs, trimWindow } from "../src/session.ts";
 import { looksIncomplete } from "../src/timing.ts";
 import { describeEnergy, energyAt } from "../src/state.ts";
 import {
@@ -447,6 +447,49 @@ console.log("\n── 记忆 → 状态：重要事实加深亲密度、关键�
   );
   if ((gone.cares ?? []).length === 0) ok("60 天不提彻底淡出");
   else bad("60 天不提彻底淡出", JSON.stringify(gone.cares));
+}
+
+// ---------------------------------------------------------------- 上下文窗口
+
+console.log("\n── 上下文窗口：每轮裁剪到最近 12 轮（bug 回归守卫）──");
+{
+  // 40 条消息（20 轮 user+assistant 交替）→ 裁剪后只剩最近 12 轮 = 24 条
+  const msgs: Array<{ role: "user" | "assistant"; content: string }> = [];
+  for (let i = 0; i < 40; i++) {
+    msgs.push({ role: i % 2 === 0 ? "user" : "assistant", content: `m${i}` });
+  }
+  const trimmed = trimWindow(msgs, 12);
+  const users = trimmed.filter((m) => m.role === "user").length;
+  if (users === 12) ok("裁剪后恰好 12 轮（user 消息为界）");
+  else bad("裁剪后恰好 12 轮", `${users} 轮`);
+
+  if (trimmed.length === 24) ok("20 轮 → 剩 24 条（12 轮 × 一问一答）");
+  else bad("20 轮 → 剩 24 条", String(trimmed.length));
+
+  if (trimmed[0]?.role === "user") ok("从整轮边界切（不把她的回复和你的话切散）");
+  else bad("从整轮边界切", String(trimmed[0]?.role));
+
+  if (trimmed[trimmed.length - 1]?.content === "m39") ok("最新一轮完整保留在末尾");
+  else bad("最新一轮完整保留在末尾", String(trimmed[trimmed.length - 1]?.content));
+
+  // 不足 12 轮时不裁剪
+  const few = trimWindow(msgs.slice(0, 10), 12);
+  if (few.length === 10) ok("不足 12 轮时原样保留");
+  else bad("不足 12 轮时原样保留", String(few.length));
+
+  // 一条 user 后面跟两条她的回复：是同一轮，不能切散
+  const multi = [
+    { role: "user", content: "a" },
+    { role: "assistant", content: "a1" },
+    { role: "assistant", content: "a2" },
+    ...Array.from({ length: 24 }, (_, i) => ({
+      role: i % 2 === 0 ? "user" : "assistant",
+      content: `x${i}`,
+    })),
+  ];
+  const t2 = trimWindow(multi as Array<{ role: "user" | "assistant"; content: string }>, 12);
+  if (t2[0]?.content === "x0" && t2[1]?.content === "x1") ok("多回复轮从整轮边界切（她的连发不被拆开）");
+  else bad("多回复轮从整轮边界切", JSON.stringify(t2.slice(0, 3)));
 }
 
 console.log(`\n════════════════════════════`);
