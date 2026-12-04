@@ -193,6 +193,36 @@ export function buildMiraProfile(
   };
 }
 
+/** 镜子房间带进上下文的最近消息条数（含你自己那边） */
+export const MIRA_HISTORY_LIMIT = 12;
+
+/** 一条对话消息（与 chatlog 的角色映射无关的纯结构，便于单测） */
+export interface MiraHistoryMessage {
+  role: "user" | "assistant";
+  content: string;
+}
+
+/**
+ * 组装发给模型的完整消息列表。
+ *
+ * ★ 为什么必须有 history：
+ *   镜子也不能是个"金鱼脑"——用户会引用两句话之前的事
+ *   （"为什么突然提起这个"），没有历史就只能答非所问。
+ *   历史由 server 从 mirror 会话（chatlog）里取，限最近若干条。
+ */
+export function buildMiraMessages(
+  system: string,
+  history: readonly MiraHistoryMessage[],
+  prompt: string,
+): Array<{ role: "system" | "user" | "assistant"; content: string }> {
+  const recent = history.slice(-MIRA_HISTORY_LIMIT);
+  return [
+    { role: "system", content: system },
+    ...recent.map((m) => ({ role: m.role, content: m.content })),
+    { role: "user", content: prompt },
+  ];
+}
+
 /** 生成一条（或一组）"像他会说的话" */
 export async function generateAsMira(
   llm: LlmConfig,
@@ -203,6 +233,8 @@ export async function generateAsMira(
     targetChars?: number;
     noPunct?: boolean;
     keepParticle?: boolean;
+    /** 本房间的最近对话（限条数由 buildMiraMessages 统一裁） */
+    history?: readonly MiraHistoryMessage[];
   } = {},
 ): Promise<string[]> {
   const targetChars = options.targetChars;
@@ -220,15 +252,15 @@ export async function generateAsMira(
     options.noPunct
       ? "★ 这一条完全不用标点符号。不打句号、逗号、问号，就像随手打几个字发出去。"
       : "",
+    options.history && options.history.length > 0
+      ? "下面是这个房间里之前的对话。回答时要接着上面说，不要重复已经说过的话。"
+      : "",
     `根据这些，用**他的方式**说下面这句话的回应。只输出他会发出的内容，不要解释。`,
   ].join("\n");
 
   const reply = await chat(
     llm,
-    [
-      { role: "system", content: system },
-      { role: "user", content: prompt },
-    ],
+    buildMiraMessages(system, options.history ?? [], prompt),
     { temperature: options.temperature ?? 1.0 },
   );
 

@@ -65,8 +65,8 @@ class El {
   get firstChild() { return this.children[0] ?? null; }
 }
 
-/** 每个测试都从干净环境开始 */
-function boot() {
+/** 每个测试都从干净环境开始。search 模拟 URL 查询串（?m=mira = 镜子房间） */
+function boot(search = "") {
   const els = new Map();
   const inputs = {
     log: new El("div"),
@@ -126,7 +126,7 @@ function boot() {
 
   globalThis.document = doc;
   globalThis.window = globalThis;
-  globalThis.location = { href: "http://x/", search: "" };
+  globalThis.location = { href: "http://x/", search };
   globalThis.localStorage = { getItem: () => null, setItem() {} };
   globalThis.EventSource = class { addEventListener() {} close() {} };
   globalThis.fetch = fetchStub;
@@ -302,6 +302,45 @@ console.log("\n── 出错要能看见 ──");
   const sysTexts = [];
   if (!shown) bad("出错提示", "未渲染");
   else ok("失败不再静默（走 sys 提示）");
+}
+
+console.log("\n── 镜子和她是两间房（URL 决定，无切换按钮）──");
+{
+  const b = boot("?m=mira");
+  new Function(b.js)();
+  await new Promise((r) => setTimeout(r, 50));
+
+  b.inputs.input.value = "镜子你好";
+  await Promise.all((b.inputs.send.handlers["click"] || []).map((fn) => fn()));
+  await new Promise((r) => setTimeout(r, 20));
+
+  const sent = b.posts[0];
+  if (sent && sent.mode === "mira") ok("镜子房间发出的消息带 mode=mira");
+  else bad("镜子房间发出的消息带 mode=mira", JSON.stringify(sent));
+
+  const sinceUrl = b.state.urls.find((u) => u.startsWith("api/since"));
+  if (sinceUrl && sinceUrl.includes("conv=mirror")) ok("轮询取的是镜子的会话（conv=mirror）");
+  else bad("轮询取的是镜子的会话", JSON.stringify(sinceUrl));
+
+  const historyUrl = b.state.urls.find((u) => u.startsWith("api/history"));
+  if (historyUrl && historyUrl.includes("conv=mirror")) ok("历史也取镜子的会话");
+  else bad("历史也取镜子的会话", JSON.stringify(historyUrl));
+}
+
+console.log("\n── 她的房间默认取主会话 ──");
+{
+  const b = boot();
+  new Function(b.js)();
+  await new Promise((r) => setTimeout(r, 50));
+  b.inputs.input.value = "在吗";
+  await Promise.all((b.inputs.send.handlers["click"] || []).map((fn) => fn()));
+  await new Promise((r) => setTimeout(r, 20));
+  const sent = b.posts[0];
+  if (sent && sent.mode === "virgo") ok("默认房间发出的消息带 mode=virgo");
+  else bad("默认房间发出的消息带 mode=virgo", JSON.stringify(sent));
+  const sinceUrl = b.state.urls.find((u) => u.startsWith("api/since"));
+  if (sinceUrl && sinceUrl.includes("conv=main")) ok("轮询取主会话（conv=main）");
+  else bad("轮询取主会话", JSON.stringify(sinceUrl));
 }
 
 console.log(`\n════════════════════════════`);

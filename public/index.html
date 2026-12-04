@@ -207,7 +207,6 @@
   <i class="dot"></i>
   <span class="name" id="name">…</span>
   <span class="meta" id="meta"></span>
-  <button id="mode" title="切换：跟她说话 / 跟自己的残像说话">她</button>
   <button id="toggle">状态</button>
 </header>
 
@@ -347,6 +346,8 @@
 
   // ── SSE ──
   function renderState(s) {
+    // ★ 镜子的房间不显示她的状态：那是她的房间的东西
+    if (mode !== "virgo") return;
     if (s.displayName) nameEl.textContent = s.displayName;
     meta.innerHTML =
       (s.typeLabel || "") + " · " + (s.chronotype || "") + "<br>" +
@@ -440,8 +441,13 @@ let oldestAt = null;
 let oldestSeq = null;
 /** 已经提示过的错误时间戳，避免同一件事每秒刷屏 */
 let lastProblemAt = 0;
-/** 当前模式：她 / 我（镜子）。send() 也要用，所以放模块作用域。 */
-let mode = "virgo";
+/**
+ * 当前模式：她 / 镜子。send() 也要用，所以放模块作用域。
+ * ★ 没有切换按钮 —— 镜子和她是两间房，URL 决定你在哪间：
+ *   打开 / 是"她"，打开 /?m=mira 是"镜子"。两边的聊天记录完全分开
+ *   （服务端存成两个会话），互相看不到。
+ */
+let mode = new URLSearchParams(location.search).get("m") === "mira" ? "mira" : "virgo";
 // ★ 按消息 id 去重。
 //   只比较时间戳不够：自己发的那句会先乐观渲染一次，
 //   轮询又拉回来一次 —— 实测界面上出现两条一模一样的话。
@@ -466,7 +472,11 @@ async function poll() {
   if (!historyLoaded || polling) return;
   polling = true;
   try {
-    const r = await fetch("api/since?after=" + lastSeenAt + "&afterSeq=" + lastSeenSeq);
+    const r = await fetch(
+      "api/since?after=" + lastSeenAt +
+      "&afterSeq=" + lastSeenSeq +
+      "&conv=" + (mode === "mira" ? "mirror" : "main"),
+    );
     const d = await r.json();
     for (const m of d.messages || []) {
       if (m.at > lastSeenAt) lastSeenAt = m.at;
@@ -476,7 +486,8 @@ async function poll() {
       seen.add(m.id);
 
       addBubble(m.text, m.self ? "agent" : "user");
-      if (m.self) {
+      // 照见（镜子式提醒）只在她的房间出现
+      if (m.self && mode === "virgo") {
         turnCount++;
         void maybeMirror();
       }
@@ -520,16 +531,15 @@ setInterval(poll, 1000);
     // 状态（精力、情绪）不用每秒拉，10 秒够了
     setInterval(pullState, 10000);
 
-    // ── 模式：她 / 我（镜子）──
-    //   "跟自己的残像说话"不是另一个助手，它的目标不是有用，
-    //   是让你看见自己怎么说话（docs/mira-spec.md §1）。
-    const modeBtn = document.getElementById("mode");
-    modeBtn.addEventListener("click", () => {
-      mode = mode === "virgo" ? "mira" : "virgo";
-      modeBtn.textContent = mode === "virgo" ? "她" : "我";
-      modeBtn.style.opacity = mode === "virgo" ? "1" : "0.7";
-      addSys(mode === "virgo" ? "切回她了" : "现在是镜子：她用你的方式说话");
-    });
+    // ── 模式：她 / 镜子 ──
+    //   ★ 没有切换按钮。镜子和她是两间房（URL 决定，见 mode 的声明）：
+    //   镜子的房间不显示她的状态，名字就叫"镜子"。
+    if (mode === "mira") {
+      nameEl.textContent = "镜子";
+      meta.innerHTML = "";
+      document.getElementById("toggle").style.display = "none";
+      addSys("这里是镜子：她用你的方式说话。");
+    }
 
     // ★ 界面显示全部历史；她只看到窗口内的那些（这是两件事）
     async function loadHistory(before, beforeSeq) {
@@ -539,6 +549,7 @@ setInterval(poll, 1000);
         q += (q ? "&" : "?") + "beforeSeq=" + beforeSeq;
       }
       q += (q ? "&" : "?") + "limit=50";
+      q += "&conv=" + (mode === "mira" ? "mirror" : "main");
       let d;
       try {
         const r = await fetch("api/history" + q);

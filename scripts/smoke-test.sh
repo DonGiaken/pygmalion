@@ -378,7 +378,64 @@ check "模型返回空时仍然抽取" "$B" "1"
 rm -rf "$LOSS_DIR"
 
 echo
-echo "── 13. 测试隔离 ──"
+echo "── 13. 她自己的话必须进下一轮上下文（回归守卫）──"
+# ★ 真实发生过的 bug：余念溢出/主动搭话说的话只进 history 和聊天库，
+#   不进模型的对话窗口 —— 下一轮她"看不见"自己刚说的，答非所问。
+#   这里造一条到点的余念，强制溢出，再检查第二轮 LLM 请求的 messages
+#   里有没有她这句（mock 会把每次请求的完整 messages 落盘）。
+SPILL_PERSONA="_smoke_spill"
+SPILL_DIR="$TEST_DATA_ROOT/personas/$SPILL_PERSONA"
+rm -rf "$SPILL_DIR"
+node --experimental-strip-types src/new-persona.ts "$SPILL_PERSONA" --seed=4 --force > /dev/null 2>&1
+# ★ new-persona 不建 memory/ 目录 —— 不先建目录，下面写 mind.json 会静默失败
+mkdir -p "$SPILL_DIR/memory"
+SPILL_TEXT="你说一开始是她主动的，可你只记得自己搞砸了"
+MEM="$SPILL_DIR/memory" python3 - "$SPILL_TEXT" <<'EOF'
+import json, os, sys, datetime
+p = os.path.join(os.environ["MEM"], "mind.json")
+m = json.load(open(p)) if os.path.exists(p) else {"lastTick": "", "thoughts": []}
+# ★ mind.json 的时间字段是 ISO 字符串（mind.ts 里 addThought 用 toISOString）。
+#   种 epoch 数字会被 new Date(number) 当成毫秒 → 1970 年 → 立刻被当过期丢掉。
+now = datetime.datetime.now(datetime.timezone.utc)
+iso = lambda dt: dt.isoformat().replace("+00:00", "Z")
+m["thoughts"] = [{
+    "id": "smoke-spill",
+    "text": sys.argv[1],
+    "source": "测试",
+    "createdAt": iso(now - datetime.timedelta(hours=1)),
+    "dueAt": iso(now - datetime.timedelta(minutes=30)),
+}]
+json.dump(m, open(p, "w"), ensure_ascii=False)
+EOF
+printf '在吗\n为什么突然提起这个\n/exit\n' | \
+  PYGMALION_PERSONA="$SPILL_PERSONA" PYGMALION_SPILL_FORCE_DUE=1 \
+  LLM_BASE_URL=http://127.0.0.1:8899/v1 LLM_API_KEY=test LLM_MODEL=mock PYGMALION_DELAY=0 \
+  node --experimental-strip-types src/index.ts > /dev/null 2>&1
+# 在第二轮（"为什么突然提起这个"）的请求里，她的上一条消息必须在场
+SEEN="$(python3 - "$DUMP" "$SPILL_TEXT" <<'EOF'
+import json, sys, glob
+dump, spill = sys.argv[1], sys.argv[2]
+for path in sorted(glob.glob(dump + "/*.messages.json")):
+    try:
+        data = json.load(open(path))
+    except Exception:
+        continue
+    msgs = data.get("messages", [])
+    users = [m.get("content", "") for m in msgs if m.get("role") == "user"]
+    if "为什么突然提起这个" not in users:
+        continue
+    assistants = [m.get("content", "") for m in msgs if m.get("role") == "assistant"]
+    print("1" if any(spill in a for a in assistants) else "0")
+    break
+else:
+    print("0")
+EOF
+)"
+check "溢出后她自己说的话在下一轮上下文里" "$SEEN" "1"
+rm -rf "$SPILL_DIR"
+
+echo
+echo "── 14. 测试隔离 ──"
 REAL_DATA_AFTER="$(cd "$REAL_DATA" 2>/dev/null && find . -type f | sort | xargs shasum 2>/dev/null | shasum | cut -d' ' -f1)"
 # ★ 字节一致只在"你本机的服务没在跑"时才有意义 —— 服务自己会正常保存状态，
 #   拿它当污染证据会误伤（实测过）。
@@ -397,7 +454,7 @@ rm -rf "$SMOKE_DIR"
 
 
 echo
-echo "── 14. 镜子模式（mode: mira）──"
+echo "── 15. 镜子模式（mode: mira）──"
 # 回归守卫：web 端 Mira 是后加的，之前完全没有测试覆盖。
 # 注意：第 12 节已经把 $SMOKE_PERSONA 删了，这里必须重建。
 
@@ -440,16 +497,24 @@ sleep 2
 CODE="$(curl -s -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:$((WEB_PORT + 2))/api/send" \
   -H 'Content-Type: application/json' -d '{"text":"今天有点累","mode":"mira"}')"
 check "镜子模式返回 202" "$CODE" "202"
+# ★ 镜子和她是两间房：镜子的记录在 conv=mirror，不进 main
 for _ in $(seq 1 60); do
-  N=$(curl -s "http://127.0.0.1:$((WEB_PORT + 2))/api/since?after=0" | python3 -c "import json,sys;print(sum(1 for m in json.load(sys.stdin).get('messages',[]) if m['self']))" 2>/dev/null || echo 0)
+  N=$(curl -s "http://127.0.0.1:$((WEB_PORT + 2))/api/since?after=0&conv=mirror" | python3 -c "import json,sys;print(sum(1 for m in json.load(sys.stdin).get('messages',[]) if m['self']))" 2>/dev/null || echo 0)
   [ "$N" -ge 1 ] && break
   sleep 0.25
 done
-[ "$N" -ge 1 ] && ok "镜子模式下能通过轮询拿到她的消息" || bad "镜子模式轮询没拿到消息"
+[ "$N" -ge 1 ] && ok "镜子模式下能通过轮询拿到她的消息（conv=mirror）" || bad "镜子模式轮询没拿到消息"
+# ★ 注意：这里必须用不转义的 heredoc，让 $((WEB_PORT + 2)) 先被 shell 展开
+python3 - <<EOF && ok "镜子的对话不进她的记录（conv=main 看不到）" || bad "镜子的对话混进了她的记录"
+import json, sys, urllib.request
+d = json.load(urllib.request.urlopen("http://127.0.0.1:$((WEB_PORT + 2))/api/since?after=0"))
+texts = [m.get("text", "") for m in d.get("messages", [])]
+sys.exit(0 if not any("今天有点累" in t for t in texts) else 1)
+EOF
 kill $MIRA_B 2>/dev/null; wait $MIRA_B 2>/dev/null
 rm -f "$TMP_CORPUS"
 
-echo "── 15. 类型安全 ──"
+echo "── 16. 类型安全 ──"
 if pnpm typecheck > /dev/null 2>&1; then ok "tsc 无错误"; else bad "tsc 报错"; fi
 
 echo

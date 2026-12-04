@@ -73,6 +73,16 @@ const server = createServer((req, res) => {
     requestIndex += 1;
     const dumpPath = join(DUMP_DIR, `${String(requestIndex).padStart(3, "0")}.txt`);
     writeFileSync(dumpPath, system, "utf8");
+    // ★ 完整 messages 也落盘：守卫"她自己的话必须进下一轮上下文"。
+    //   历史上她说过的话只进 history/chatlog、不进模型上下文，
+    //   下一轮她看不见自己刚说的话，实测答非所问。
+    writeFileSync(
+      join(DUMP_DIR, `${String(requestIndex).padStart(3, "0")}.messages.json`),
+      JSON.stringify({
+        messages: messages.map((m) => ({ role: m.role, content: m.content })),
+      }),
+      "utf8",
+    );
 
     let content;
     let kind;

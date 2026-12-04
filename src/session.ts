@@ -621,6 +621,9 @@ export class Session {
         at: new Date().toISOString(),
       });
       this.memory.saveHistory();
+      // ★ 她主动说过的话也必须进自己的上下文 —— 否则下次接话时
+      //   她不记得自己开过这个头（和余念溢出是同一类 bug）。
+      this.messages.push({ role: "assistant", content: agentText });
       this.affect = applyAgentTurn(this.affect, new Date());
       this.save();
 
@@ -889,6 +892,9 @@ export class Session {
         at: now.toISOString(),
       });
       this.memory.saveHistory();
+      // ★ 她说过的话必须进自己的上下文窗口 —— 否则下一轮她会
+      //   "看不见"自己刚说的这句（用户实测：她答非所问，还不如普通大模型）。
+      this.messages.push({ role: "assistant", content: spill.text });
       // ★ 就算这轮她只说自己的事，你刚才那句话也必须被抽取。
       //   早期返回漏掉这一步的后果是：你说的东西永远不会进记忆。
       this.scheduleExtraction(userText, spill.text);
@@ -977,6 +983,9 @@ export class Session {
     if (spill) result = [spill.text, ...result];
 
     const agentText = result.join("\n");
+    // ★ 上下文里存她**实际发出去的内容**（含拼在前面的溢出句、去标点后的样子），
+    //   不能是生成前的原文 —— 否则她看到的自己和人看到的不一样。
+    this.messages[this.messages.length - 1] = { role: "assistant", content: agentText };
     this.memory.appendTurn({
       role: "agent",
       content: agentText,

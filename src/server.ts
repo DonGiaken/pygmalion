@@ -81,12 +81,17 @@ const llm = readLlmConfig();
 // ── 聊天记录库（独立组件；这里只是接上，不侵入记忆）──
 const CHATLOG_PATH = chatlogPath();
 const CHATLOG_CONV = "main";
+/** 镜子的会话：和她完全分开的两份记录 */
+const CHATLOG_MIRROR_CONV = "mirror";
 const chatlog = ChatLog.open(CHATLOG_PATH);
 
 const chUser = chatlog.upsertParticipant({ handle: "chen", displayName: "你", kind: "human" });
 const chVirgo = chatlog.upsertParticipant({ handle: PERSONA_ID, displayName: PERSONA_ID, kind: "bot" });
 if (!chatlog.listConversations().some((c) => c.id === CHATLOG_CONV)) {
   chatlog.createConversation({ id: CHATLOG_CONV, title: "和她的对话", members: [chUser.id, chVirgo.id] });
+}
+if (!chatlog.listConversations().some((c) => c.id === CHATLOG_MIRROR_CONV)) {
+  chatlog.createConversation({ id: CHATLOG_MIRROR_CONV, title: "和镜子的对话", members: [chUser.id, chVirgo.id] });
 }
 const participantNames = new Map<string, string>([
   [chUser.id, "你"],
@@ -221,6 +226,13 @@ async function handleSend(req: IncomingMessage, res: ServerResponse): Promise<vo
       return;
     }
     json(res, 202, { ok: true });
+    // ★ 镜子和她各有一份记录：写进 mirror 会话，不碰 main。
+    chatlog.appendMessage({
+      ...(clientId ? { id: clientId } : {}),
+      conversationId: CHATLOG_MIRROR_CONV,
+      senderId: chUser.id,
+      content: text,
+    });
     enqueueTurn(async () => {
       try {
         const out = await generateAsMira(llm, mira.profile, text, {
@@ -232,7 +244,13 @@ async function handleSend(req: IncomingMessage, res: ServerResponse): Promise<vo
           reportProblem("镜子这次没有输出");
           return;
         }
-        for (const m of out) session.logAgentMessage(m);
+        for (const m of out) {
+          chatlog.appendMessage({
+            conversationId: CHATLOG_MIRROR_CONV,
+            senderId: chVirgo.id,
+            content: m,
+          });
+        }
       } catch (error) {
         reportProblem((error as Error).message);
       }
@@ -498,7 +516,10 @@ function guard(req: IncomingMessage, res: ServerResponse, url: URL): boolean {
       "Set-Cookie",
       `${COOKIE_NAME}=${fromQuery}; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000`,
     );
-    res.writeHead(302, { Location: url.pathname || "/" });
+    // ★ 只摘掉令牌本身，其余参数（如 ?m=mira 的镜子房间）要保留
+    url.searchParams.delete("t");
+    const qs = url.searchParams.toString();
+    res.writeHead(302, { Location: (url.pathname || "/") + (qs ? `?${qs}` : "") });
     res.end();
     return false;
   }
@@ -656,6 +677,8 @@ const server = createServer((req, res) => {
   if (req.method === "GET" && url.pathname === "/api/history") {
     // ★ 界面显示**全部**历史；但她只看到窗口内的那些（HISTORY_REPLAY）。
     //   这是两件事，不要混。
+    //   conv=mirror 时取镜子的会话 —— 两间房的记录完全分开。
+    const conv = url.searchParams.get("conv") === "mirror" ? CHATLOG_MIRROR_CONV : CHATLOG_CONV;
     const limitRaw = Number(url.searchParams.get("limit") ?? 50);
     const beforeRaw = url.searchParams.get("before");
     // ★ 翻页游标用 (before, beforeSeq) 复合：同毫秒写进的多条消息，
@@ -663,7 +686,7 @@ const server = createServer((req, res) => {
     const beforeSeqRaw = url.searchParams.get("beforeSeq");
     const beforeSeq = beforeSeqRaw === null ? undefined : Number(beforeSeqRaw);
     const messages = chatlog.listMessages({
-      conversationId: CHATLOG_CONV,
+      conversationId: conv,
       limit: Number.isFinite(limitRaw) ? limitRaw : 50,
       ...(beforeRaw !== null ? { before: Number(beforeRaw) } : {}),
       ...(Number.isFinite(beforeSeq) ? { beforeSeq } : {}),
@@ -685,11 +708,12 @@ const server = createServer((req, res) => {
     //   为什么不用 SSE：Cloudflare 隧道会把 text/event-stream 缓冲住，
     //   本地正常、公网一个字节都不流（实测）。轮询任何代理都能过。
     //   ★ 游标优先用 afterSeq（写入序，严格单调，同毫秒也不漏不重）；
-    //   after 是旧客户端的回退。
+    //   after 是旧客户端的回退。conv=mirror 取镜子的会话。
+    const conv = url.searchParams.get("conv") === "mirror" ? CHATLOG_MIRROR_CONV : CHATLOG_CONV;
     const after = Number(url.searchParams.get("after") ?? 0);
     const afterSeqRaw = url.searchParams.get("afterSeq");
     const afterSeq = afterSeqRaw === null ? 0 : Number(afterSeqRaw);
-    const all = chatlog.listMessages({ conversationId: CHATLOG_CONV, limit: 100 });
+    const all = chatlog.listMessages({ conversationId: conv, limit: 100 });
     const fresh = Number.isFinite(afterSeq) && afterSeq > 0
       ? all.filter((m) => m.seq > afterSeq)
       : all.filter((m) => m.createdAt > after);
