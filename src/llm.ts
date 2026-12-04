@@ -40,6 +40,64 @@ export interface LlmConfig {
   model: string;
 }
 
+// ---------------------------------------------------------------- 请求抓包
+
+/**
+ * 抓包开关：LLM_TRACE=1 时，把发往 LLM 的请求与响应**逐行追加**到一个日志文件。
+ *
+ * 一行一个 JSON 事件，可以直接 `tail -f` 实时看：
+ *   {"t":时间,"event":"req", "kind":"chat-main", "url":…, "model":…, "messages":[…完整对话…]}
+ *   {"t":时间,"event":"res", "kind":"chat-main", "seq":1, "content":"她这句的原始输出"}
+ *   {"t":时间,"event":"err", "kind":…, "seq":…, "error":…}
+ *
+ * kind 一眼可辨：
+ *   chat-main     主对话（唯一带完整对话历史的调用）
+ *   extract       记忆抽取（只拿当前一轮，按设计如此）
+ *   afterthought  余念生成（只拿当前一轮，按设计如此）
+ *   narrative     自我描述重算
+ *   chat          其它普通调用
+ *
+ * ★ 日志永远不含 Authorization（API key 不落盘）。
+ */
+import { appendFileSync } from "node:fs";
+
+const traceEnabled = ["1", "on", "true"].includes(
+  (process.env["LLM_TRACE"] ?? "").toLowerCase(),
+);
+/** 日志文件位置；默认 /tmp/pygmalion-llm.log，可用 LLM_TRACE_LOG 改 */
+export const TRACE_LOG_PATH =
+  process.env["LLM_TRACE_LOG"] ?? "/tmp/pygmalion-llm.log";
+let traceSeq = 0;
+
+function traceLine(entry: Record<string, unknown>): void {
+  if (!traceEnabled) return;
+  try {
+    appendFileSync(
+      TRACE_LOG_PATH,
+      JSON.stringify({ t: new Date().toISOString(), ...entry }) + "\n",
+      "utf8",
+    );
+  } catch {
+    /* 抓包失败不能影响正常调用 */
+  }
+}
+
+/** 给 session/server 记录非 LLM 事件（溢出、沉默、最终发出的话） */
+export function traceEvent(event: string, data: unknown): void {
+  traceLine({ event, data });
+}
+
+/**
+ * 按 system 内容识别这次调用是哪个任务。
+ */
+function classifyTrace(messages: ChatMessage[]): string {
+  const system = messages.find((m) => m.role === "system")?.content ?? "";
+  if (system.includes("记忆抽取器")) return "extract";
+  if (system.includes("你在回忆刚才的对话")) return "afterthought";
+  if (system.includes("自我描述")) return "narrative";
+  return "chat";
+}
+
 export function readLlmConfig(): LlmConfig {
   const baseUrl = process.env["LLM_BASE_URL"];
   const apiKey = process.env["LLM_API_KEY"];
@@ -85,24 +143,36 @@ export async function chat(
 ): Promise<string> {
   const url = `${config.baseUrl.replace(/\/+$/, "")}/chat/completions`;
 
+  const body = {
+    model: config.model,
+    messages,
+    temperature: options.temperature ?? 1.0,
+    ...thinkingParam(config.model),
+  };
+  const kind = classifyTrace(messages);
+  const seq = ++traceSeq;
+  traceLine({ event: "req", seq, kind, url, model: config.model, messages });
+
   const response = await fetch(url, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
       Authorization: `Bearer ${config.apiKey}`,
     },
-    body: JSON.stringify({
-      model: config.model,
-      messages,
-      temperature: options.temperature ?? 1.0,
-      ...thinkingParam(config.model),
-    }),
+    body: JSON.stringify(body),
   });
 
   if (!response.ok) {
-    const body = await response.text().catch(() => "");
+    const errBody = await response.text().catch(() => "");
+    traceLine({
+      event: "err",
+      seq,
+      kind,
+      error: `HTTP ${response.status} ${response.statusText}`,
+      detail: errBody.slice(0, 500),
+    });
     throw new Error(
-      `LLM 请求失败 ${response.status} ${response.statusText}\n${body.slice(0, 500)}`,
+      `LLM 请求失败 ${response.status} ${response.statusText}\n${errBody.slice(0, 500)}`,
     );
   }
 
@@ -112,9 +182,17 @@ export async function chat(
 
   const content = data.choices?.[0]?.message?.content;
   if (typeof content !== "string") {
+    traceLine({
+      event: "err",
+      seq,
+      kind,
+      error: "响应里没有内容",
+      detail: JSON.stringify(data).slice(0, 500),
+    });
     throw new Error(`响应里没有内容：${JSON.stringify(data).slice(0, 500)}`);
   }
 
+  traceLine({ event: "res", seq, kind, content });
   return content;
 }
 
@@ -137,25 +215,45 @@ export async function chatWithTools(
 ): Promise<ChatResult> {
   const url = `${config.baseUrl.replace(/\/+$/, "")}/chat/completions`;
 
+  const body = {
+    model: config.model,
+    messages,
+    temperature: options.temperature ?? 1.0,
+    ...thinkingParam(config.model),
+    ...(tools.length > 0 ? { tools, tool_choice: "auto" } : {}),
+  };
+  // 带 recall 工具的调用只会是主对话 —— 这是唯一带完整历史的请求
+  const seq = ++traceSeq;
+  traceLine({
+    event: "req",
+    seq,
+    kind: "chat-main",
+    url,
+    model: config.model,
+    messages,
+    tools: tools.length > 0 ? tools : undefined,
+  });
+
   const response = await fetch(url, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
       Authorization: `Bearer ${config.apiKey}`,
     },
-    body: JSON.stringify({
-      model: config.model,
-      messages,
-      temperature: options.temperature ?? 1.0,
-      ...thinkingParam(config.model),
-      ...(tools.length > 0 ? { tools, tool_choice: "auto" } : {}),
-    }),
+    body: JSON.stringify(body),
   });
 
   if (!response.ok) {
-    const body = await response.text().catch(() => "");
+    const errBody = await response.text().catch(() => "");
+    traceLine({
+      event: "err",
+      seq,
+      kind: "chat-main",
+      error: `HTTP ${response.status} ${response.statusText}`,
+      detail: errBody.slice(0, 500),
+    });
     throw new Error(
-      `LLM 请求失败 ${response.status} ${response.statusText}\n${body.slice(0, 500)}`,
+      `LLM 请求失败 ${response.status} ${response.statusText}\n${errBody.slice(0, 500)}`,
     );
   }
 
@@ -166,8 +264,10 @@ export async function chatWithTools(
   };
 
   const msg = data.choices?.[0]?.message;
-  return {
+  const result = {
     content: typeof msg?.content === "string" ? msg.content : "",
     toolCalls: Array.isArray(msg?.tool_calls) ? msg.tool_calls : [],
   };
+  traceLine({ event: "res", seq, kind: "chat-main", ...result });
+  return result;
 }

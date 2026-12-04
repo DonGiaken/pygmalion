@@ -47,7 +47,7 @@ import {
   type BehaviorSpec,
 } from "./behavior.ts";
 import { looksLikeQuestion } from "./expression.ts";
-import { chat, chatWithTools, type ChatMessage, type LlmConfig } from "./llm.ts";
+import { chat, chatWithTools, traceEvent, type ChatMessage, type LlmConfig } from "./llm.ts";
 import {
   addThought,
   consumeThought,
@@ -254,6 +254,8 @@ export class Session {
   lastTurnTargetChars = 0;
   /** 上一轮是否命中"不打标点"（调试用） */
   lastTurnBare = false;
+  /** 上一轮是否发生了余念溢出（用于防止积压余念连吐） */
+  private lastTurnSpilled = false;
   /** 余念统计：尝试 / 有效 / 被判无 */
   afterthoughtStats = { attempts: 0, valid: 0, discarded: 0 };
   /** 余念：没当场说出来的后续想法 */
@@ -835,13 +837,21 @@ export class Session {
     // ★ 余念：到点且掷中，就让她说自己的事，不必回应这句
     this.mind = tickMind(this.mind, now);
     // 测试钩子：强制把所有余念视为到期（会话持有内存中的 mind，改磁盘不生效）
-    const due = process.env["PYGMALION_SPILL_FORCE_DUE"]
+    const forceSpill = process.env["PYGMALION_SPILL_FORCE_DUE"];
+    const due = forceSpill
       ? this.mind.thoughts
       : dueThoughts(this.mind, now);
-        const spillP = process.env["PYGMALION_SPILL_FORCE_DUE"]
+    const spillP = forceSpill
       ? 1
       : Number(process.env["PYGMALION_SPILL_P"] ?? 0.6);
-    const spill = due.length > 0 && this.rng() < spillP ? (due[0] ?? null) : null;
+    // ★ 连续两轮不都溢出：一旦积压（比如几天没开），旧余念会一轮接一轮地
+    //   吞掉她的正常回应 —— 用户每句话都只换来一条旧念头，等于失忆。
+    //   （实测 9 条过期余念连吐，用户直接以为模型坏了。）
+    const spill =
+      due.length > 0 && this.rng() < spillP && !(this.lastTurnSpilled && !forceSpill)
+        ? (due[0] ?? null)
+        : null;
+    this.lastTurnSpilled = spill !== null;
     if (spill) {
       this.mind = consumeThought(this.mind, spill.id);
       saveMind(this.memoryDir, this.mind);
@@ -895,6 +905,7 @@ export class Session {
       // ★ 她说过的话必须进自己的上下文窗口 —— 否则下一轮她会
       //   "看不见"自己刚说的这句（用户实测：她答非所问，还不如普通大模型）。
       this.messages.push({ role: "assistant", content: spill.text });
+      traceEvent("spill", { text: spill.text });
       // ★ 就算这轮她只说自己的事，你刚才那句话也必须被抽取。
       //   早期返回漏掉这一步的后果是：你说的东西永远不会进记忆。
       this.scheduleExtraction(userText, spill.text);
@@ -904,6 +915,7 @@ export class Session {
     // ★ 采样结果是她这轮选择不回复：不调用模型，但消息已读、状态照常更新
     if (sample.messageCount === 0) {
       this.lastTurnSilent = true;
+      traceEvent("silent", {});
       this.affect = applyUserTurn(this.affect, 0, now, intimacyCeiling(this.persona.config.createdAt, now));
       this.save();
       this.memory.saveHistory();
@@ -980,7 +992,10 @@ export class Session {
         .filter(Boolean);
     }
     // 溢出但没独占整轮：把那件事加在最前面，再接她的回应
-    if (spill) result = [spill.text, ...result];
+    if (spill) {
+      traceEvent("spill-mixed", { text: spill.text });
+      result = [spill.text, ...result];
+    }
 
     const agentText = result.join("\n");
     // ★ 上下文里存她**实际发出去的内容**（含拼在前面的溢出句、去标点后的样子），
