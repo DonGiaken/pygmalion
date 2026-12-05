@@ -59,7 +59,8 @@ export interface LlmConfig {
  *
  * ★ 日志永远不含 Authorization（API key 不落盘）。
  */
-import { appendFileSync } from "node:fs";
+import { appendFileSync, mkdirSync } from "node:fs";
+import { dirname } from "node:path";
 
 const traceEnabled = ["1", "on", "true"].includes(
   (process.env["LLM_TRACE"] ?? "").toLowerCase(),
@@ -68,17 +69,26 @@ const traceEnabled = ["1", "on", "true"].includes(
 export const TRACE_LOG_PATH =
   process.env["LLM_TRACE_LOG"] ?? "/tmp/pygmalion-llm.log";
 let traceSeq = 0;
+let traceWarned = false;
 
 function traceLine(entry: Record<string, unknown>): void {
   if (!traceEnabled) return;
   try {
+    // ★ 目录不存在就建：否则 appendFileSync 抛错会被吞掉，
+    //   表现是"开了开关但一直没有日志文件"（服务器上实际踩过）。
+    mkdirSync(dirname(TRACE_LOG_PATH), { recursive: true });
     appendFileSync(
       TRACE_LOG_PATH,
       JSON.stringify({ t: new Date().toISOString(), ...entry }) + "\n",
       "utf8",
     );
-  } catch {
-    /* 抓包失败不能影响正常调用 */
+  } catch (error) {
+    if (!traceWarned) {
+      traceWarned = true;
+      console.warn(
+        `[llm-trace] 日志写入失败（${TRACE_LOG_PATH}）：${(error as Error).message}`,
+      );
+    }
   }
 }
 
