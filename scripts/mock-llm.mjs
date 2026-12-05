@@ -66,7 +66,11 @@ const server = createServer((req, res) => {
     }
 
     const messages = parsed.messages ?? [];
-    const system = messages.find((m) => m.role === "system")?.content ?? "";
+    // ★ 三段式：设定与资料是两个 system 消息，分类必须看**全部** system
+    const system = messages
+      .filter((m) => m.role === "system")
+      .map((m) => m.content ?? "")
+      .join("\n");
     const lastUser = [...messages].reverse().find((m) => m.role === "user")?.content ?? "";
 
     // 把完整的 system prompt 落盘，便于检查组装结果

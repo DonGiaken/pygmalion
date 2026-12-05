@@ -25,7 +25,8 @@ const ok = (n: string) => { pass++; console.log(`  ✓ ${n}`); };
 const bad = (n: string, d: string) => { fail++; console.log(`  ✗ ${n} — ${d}`); };
 
 // 直接调私有函数不现实，用「组装后看结果」的方式测。
-const { buildSystemPrompt } = await import("../src/prompt.ts");
+const { buildSystemPrompt, buildIdentityPrompt, buildContextPrompt } =
+  await import("../src/prompt.ts");
 
 function persona(): { config: PersonaConfig; personaText: string } {
   return {
@@ -57,7 +58,7 @@ function build(opts: {
   if (opts.facts && opts.facts.length > 0) {
     mem.addFacts(opts.facts.map((text) => ({ text })));
   }
-  const text = buildSystemPrompt({
+  const ctx = {
     persona: persona(),
     personaId: "__test_nonexistent__",
     baseline: "BASELINE-BLOCK",
@@ -68,8 +69,32 @@ function build(opts: {
     turnDirective: opts.directive,
     spill: opts.spill,
     proactive: opts.proactive,
-  });
+  };
+  const text = buildSystemPrompt(ctx);
   return { text, dir };
+}
+
+/** 三段式：分别组装设定块与资料块（docs/agent-architecture.md 的守卫） */
+function buildSplit(opts: {
+  facts?: string[];
+  query?: string;
+}): { identity: string; context: string; dir: string } {
+  const dir = mkdtempSync(join(tmpdir(), "pyg-prompt-"));
+  const mem = new MemoryStore(dir);
+  mem.load();
+  if (opts.facts && opts.facts.length > 0) {
+    mem.addFacts(opts.facts.map((text) => ({ text })));
+  }
+  const ctx = {
+    persona: persona(),
+    personaId: "__test_nonexistent__",
+    baseline: "BASELINE-BLOCK",
+    memory: mem,
+    affect: defaultAffect(0.075),
+    query: opts.query ?? "睡不着",
+    now: new Date("2026-11-24T15:00:00Z"),
+  };
+  return { identity: buildIdentityPrompt(ctx), context: buildContextPrompt(ctx), dir };
 }
 
 // ---------------------------------------------------------------- 基本块
@@ -183,6 +208,30 @@ console.log("\n── 人格边界（文档原则）──");
   // 文档要求：不声称生理状态，用行为体现
   if (text.includes("不要声称自己困了") || text.includes("不声称")) ok("有「不声称生理状态」的约束");
   else bad("有「不声称生理状态」的约束", "没找到");
+  rmSync(dir, { recursive: true, force: true });
+}
+
+console.log("\n── 三段式分离（agent-architecture 铁律）──");
+{
+  const { identity, context, dir } = buildSplit({ facts: ["最近经常失眠", "养了一只叫团子的猫"] });
+
+  // 设定块：有人格，但没有记忆和状态
+  if (identity.includes("她是谁") && identity.includes("话不多")) ok("设定块含人格正文");
+  else bad("设定块含人格正文", "没找到");
+  if (!identity.includes("你记得的关于他的事")) ok("设定块不含记忆");
+  else bad("设定块不含记忆", "记忆混进了设定块");
+  if (!identity.includes("## 当前状态")) ok("设定块不含状态");
+  else bad("设定块不含状态", "状态混进了设定块");
+
+  // 资料块：有记忆和状态，但没有人格正文
+  if (context.includes("你记得的关于他的事")) ok("资料块含记忆");
+  else bad("资料块含记忆", "没找到");
+  if (context.includes("## 当前状态")) ok("资料块含状态");
+  else bad("资料块含状态", "没找到");
+  if (!context.includes("她是谁") && !context.includes("话不多")) ok("资料块不含人格正文");
+  else bad("资料块不含人格正文", "人格混进了资料块");
+  if (context.includes("这不是对话")) ok("资料块标注了「不是对话」");
+  else bad("资料块标注了「不是对话」", "没找到标注");
   rmSync(dir, { recursive: true, force: true });
 }
 

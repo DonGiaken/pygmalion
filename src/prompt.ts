@@ -169,16 +169,14 @@ export interface PromptContext {
   recentTurns?: number;
 }
 
-export function buildSystemPrompt(context: PromptContext): string {
-  const { persona, personaId, baseline, memory, affect, query, now } = context;
-
-  let facts = memory.retrieve(query, 12, now);
-  // ★ 主动搭话时打散顺序：列表顺序就是权重，固定顺序会让她每次都挑同一条说
-  //   （实测 6 次里 4 次都在问同一个话题）
-  if (context.proactive && facts.length > 1) {
-    facts = [...facts].sort(() => Math.random() - 0.5);
-  }
-  const conflicts = memory.detectConflicts(facts);
+/**
+ * 设定块 —— 她是谁、怎么说话。
+ *
+ * ★ 铁律（docs/agent-architecture.md）：只放设定，不放记忆、不放本轮资料。
+ *   跨轮稳定，不参与任何运行时改写。
+ */
+export function buildIdentityPrompt(context: PromptContext): string {
+  const { persona, personaId, baseline } = context;
   const selfNarrative = loadSelfNarrative(personaId);
 
   const blocks: string[] = [
@@ -202,16 +200,35 @@ export function buildSystemPrompt(context: PromptContext): string {
     );
   }
 
-  blocks.push(
-    "",
-    "---",
+  return blocks.join("\n");
+}
+
+/**
+ * 本轮资料块 —— 记忆 / 状态 / 倾向 / 余念 / 见闻，全部是**本轮**的东西。
+ *
+ * ★ 铁律（docs/agent-architecture.md）：与设定块、对话流分开发送。
+ *   头一行固定标注「不是对话」，防止模型把资料当聊天内容接话。
+ */
+export function buildContextPrompt(context: PromptContext): string {
+  const { persona, memory, affect, query, now } = context;
+
+  let facts = memory.retrieve(query, 12, now);
+  // ★ 主动搭话时打散顺序：列表顺序就是权重，固定顺序会让她每次都挑同一条说
+  //   （实测 6 次里 4 次都在问同一个话题）
+  if (context.proactive && facts.length > 1) {
+    facts = [...facts].sort(() => Math.random() - 0.5);
+  }
+  const conflicts = memory.detectConflicts(facts);
+
+  const blocks: string[] = [
+    "# 本轮资料（这不是对话，是你这轮可以参考的东西）",
     "",
     buildMemoryBlock(facts, conflicts, now),
     "",
     "---",
     "",
     buildStateBlock(persona.config, affect, now),
-  );
+  ];
 
   if (context.turnDirective) {
     blocks.push("", "---", "", context.turnDirective);
@@ -291,4 +308,14 @@ export function buildSystemPrompt(context: PromptContext): string {
   }
 
   return blocks.join("\n");
+}
+
+/**
+ * 兼容用的合并串（设定 + 本轮资料）。
+ *
+ * ★ 线上路径一律用 buildIdentityPrompt / buildContextPrompt 分开传，
+ *   这个只给单元测试做兼容断言，不要再新增调用方。
+ */
+export function buildSystemPrompt(context: PromptContext): string {
+  return buildIdentityPrompt(context) + "\n\n---\n\n" + buildContextPrompt(context);
 }

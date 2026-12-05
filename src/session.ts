@@ -61,7 +61,8 @@ import {
 import { MemoryStore } from "./memory.ts";
 import { PROJECT_ROOT, personaDir, personaMemoryDir } from "./paths.ts";
 import {
-  buildSystemPrompt,
+  buildContextPrompt,
+  buildIdentityPrompt,
   loadExpressionBaseline,
   loadPersona,
   type LoadedPersona,
@@ -591,7 +592,7 @@ export class Session {
     if (this.busy) return [];
     this.busy = true;
     try {
-      const systemPrompt = buildSystemPrompt({
+      const promptContext = {
         persona: this.persona,
         personaId: this.personaId,
         baseline: this.baseline,
@@ -600,11 +601,11 @@ export class Session {
         query: "",
         now: new Date(),
         proactive: true,
-      });
-
-      // ★ 必须带上历史：否则她不知道昨天已经问过什么，会反复起同一个头
+      };
+      // ★ 三段式（docs/agent-architecture.md）：设定 / 本轮资料 / 纯对话
       const reply = await chat(this.llm, [
-        { role: "system", content: systemPrompt },
+        { role: "system", content: buildIdentityPrompt(promptContext) },
+        { role: "system", content: buildContextPrompt(promptContext) },
         ...this.messages,
         {
           role: "user",
@@ -739,20 +740,21 @@ export class Session {
    *   不做无限循环 —— 真人翻两次也就够了。
    */
   private async generateWithRecall(
-    systemPrompt: string,
+    identityBlock: string,
+    contextBlock: string,
     recallBeforeAt?: number,
   ): Promise<string> {
+    // ★ 三段式（docs/agent-architecture.md）：设定 / 本轮资料 / 纯对话
+    const head: ChatMessage[] = [
+      { role: "system", content: identityBlock },
+      { role: "system", content: contextBlock },
+    ];
+
     if (!this.chatlog || !this.chatlogConversationId) {
-      return chat(this.llm, [
-        { role: "system", content: systemPrompt },
-        ...this.messages,
-      ]);
+      return chat(this.llm, [...head, ...this.messages]);
     }
 
-    const convo: ChatMessage[] = [
-      { role: "system", content: systemPrompt },
-      ...this.messages,
-    ];
+    const convo: ChatMessage[] = [...head, ...this.messages];
 
     for (let round = 0; round < 2; round++) {
       const result = await chatWithTools(this.llm, convo, [RECALL_TOOL]);
@@ -861,10 +863,10 @@ export class Session {
     const pureSpill = spill !== null && this.rng() < 0.4;
 
     // ★ 语义检索：先把当前这句话的向量算好（云端模式是一次异步调用），
-    //   buildSystemPrompt 里的检索保持同步纯函数。
+    //   检索本身保持同步纯函数。
     await this.memory.prepareQuery(userText);
 
-    const systemPrompt = buildSystemPrompt({
+    const promptContext = {
       persona: this.persona,
       personaId: this.personaId,
       baseline: this.baseline,
@@ -879,7 +881,10 @@ export class Session {
       canRecall: this.chatlog !== null,
       recentTurns: HISTORY_REPLAY,
       spill: spill ? spill.text : undefined,
-    });
+    };
+    // ★ 三段式（docs/agent-architecture.md）：设定 / 本轮资料 / 纯对话，分开传
+    const identityBlock = buildIdentityPrompt(promptContext);
+    const contextBlock = buildContextPrompt(promptContext);
 
     this.messages.push({ role: "user", content: userText });
     // ★ 窗口恒定：只保留最近 12 轮。否则服务跑得越久上下文越长，
@@ -936,7 +941,7 @@ export class Session {
 
     let reply: string;
     try {
-      reply = await this.generateWithRecall(systemPrompt, options.recallBeforeAt);
+      reply = await this.generateWithRecall(identityBlock, contextBlock, options.recallBeforeAt);
     } catch (error) {
       this.messages.pop();
       throw error;
@@ -948,10 +953,11 @@ export class Session {
     if (!spill && sample.sentenceChars >= 40 && reply.trim().length < sample.sentenceChars * 0.6) {
       try {
         reply = await chat(this.llm, [
+          { role: "system", content: identityBlock },
           {
             role: "system",
             content:
-              systemPrompt +
+              contextBlock +
               `\n\n★ 你刚才那条只有 ${reply.trim().length} 字，太短了。` +
               `这一条请说到 ${sample.sentenceChars} 字左右，把话说透 —— 不是变啰嗦，是这次她真的有话要说。`,
           },

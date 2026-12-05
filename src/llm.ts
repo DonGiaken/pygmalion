@@ -91,7 +91,11 @@ export function traceEvent(event: string, data: unknown): void {
  * 按 system 内容识别这次调用是哪个任务。
  */
 function classifyTrace(messages: ChatMessage[]): string {
-  const system = messages.find((m) => m.role === "system")?.content ?? "";
+  // ★ 三段式：设定与资料是两个 system 消息，看全部
+  const system = messages
+    .filter((m) => m.role === "system")
+    .map((m) => m.content)
+    .join("\n");
   if (system.includes("记忆抽取器")) return "extract";
   if (system.includes("你在回忆刚才的对话")) return "afterthought";
   if (system.includes("自我描述")) return "narrative";
