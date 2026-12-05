@@ -25,4 +25,12 @@ if [ ! -f "$DIR/config.json" ]; then
   fi
 fi
 
+# ★ 启动时用挂载进来的 /app/.env（node --env-file 解析，不走 shell eval，
+#   密码里有特殊字符也不会炸）。
+#   这样改了 .env 只需要 `docker restart pygmalion` —— 不用 rebuild，也不用 recreate。
+#   （compose 的 env_file 只在**创建容器那一刻**注入，改 .env 不重启进程是读不到的。）
+if [ -f /app/.env ]; then
+  exec node --env-file=/app/.env --no-warnings --experimental-strip-types src/server.ts
+fi
+
 exec node --no-warnings --experimental-strip-types src/server.ts
