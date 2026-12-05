@@ -24,7 +24,7 @@ import { buildMiraProfile, generateAsMira, sampleNoPunct, sampleTargetChars } fr
 import type { StyledMessage } from "./style.ts";
 import { networkInterfaces } from "node:os";
 
-import { readLlmConfig } from "./llm.ts";
+import { readLlmConfig, traceEvent } from "./llm.ts";
 import { PROJECT_ROOT } from "./paths.ts";
 import {
   Session,
@@ -286,6 +286,7 @@ async function handleSend(req: IncomingMessage, res: ServerResponse): Promise<vo
         return;
       }
       await pushMessages(messages);
+      traceEvent("sent", { messages });
     } catch (error) {
       sending = false;
       reportProblem((error as Error).message);
