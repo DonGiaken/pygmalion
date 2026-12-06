@@ -25,7 +25,9 @@ import type { StyledMessage } from "./style.ts";
 import { networkInterfaces } from "node:os";
 
 import { readLlmConfig, traceEvent } from "./llm.ts";
-import { PROJECT_ROOT } from "./paths.ts";
+import { browseOnce, shouldBrowse } from "./life.ts";
+import { loadPersona } from "./prompt.ts";
+import { PROJECT_ROOT, personaMemoryDir } from "./paths.ts";
 import {
   Session,
   interMessageDelayMs,
@@ -825,6 +827,41 @@ server.listen(PORT, HOST, () => {
 setInterval(() => {
   enqueueTurn(maybeReachOut);
 }, 5 * 60_000);
+
+// ---------------------------------------------------------------- 生活时刻
+//
+// ★ 她在赛博空间里的"今天"：定时、预算内、只读地看一圈 B 站热门，
+//   形成印象 —— 她主动开口和聊天时就有自己的素材（docs/feature-social-browsing.md）。
+//   和回合走同一条串行队列，不会和回复并发踩踏。
+
+const browsePersonaConfig = loadPersona(PERSONA_ID).config;
+const browseMemoryDir = personaMemoryDir(PERSONA_ID);
+
+async function browseIfTime(): Promise<void> {
+  try {
+    const now = new Date();
+    const gate = shouldBrowse(browseMemoryDir, browsePersonaConfig, now);
+    if (!gate.should) return; // 不满足时刻条件，安静跳过
+    const result = await browseOnce(llm, browseMemoryDir, browsePersonaConfig, now);
+    if (result.kept > 0) {
+      console.log(
+        `[pygmalion] 她出去看了一圈（读到 ${result.fetched} 条，留下 ${result.kept} 条印象）`,
+      );
+    }
+  } catch (error) {
+    // 浏览失败不算什么：B 站风控、网络抖动都只影响"今天看到什么"，不影响她
+    traceEvent("browse-failed", { error: (error as Error).message });
+  }
+}
+
+setInterval(() => {
+  enqueueTurn(browseIfTime);
+}, 10 * 60_000);
+
+// 测试钩子：启动即浏览一次，冒烟测试不用等真实调度间隔
+if (process.env["PYGMALION_BROWSE_ON_BOOT"] === "1") {
+  enqueueTurn(browseIfTime);
+}
 
 let shuttingDown = false;
 for (const signal of ["SIGINT", "SIGTERM"] as const) {

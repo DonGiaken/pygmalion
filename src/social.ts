@@ -49,12 +49,17 @@ async function getJson(url: string, extraHeaders: Record<string, string> = {}): 
   }
 }
 
+/** B 站接口基地址（测试可指向 mock）；cookie 用你自己的账号（只读请求头，不提交 git） */
+const BILI_API_BASE = (process.env["BILI_API_BASE"] ?? "https://api.bilibili.com").replace(/\/+$/, "");
+const BILI_COOKIE = process.env["BILI_COOKIE"] ?? "";
+
 /** B 站热门 —— 国内直连可通，且有真实评论区 */
 export async function fetchBilibili(limit = 8): Promise<ExternalItem[]> {
-  const data = (await getJson(
-    `https://api.bilibili.com/x/web-interface/popular?ps=${limit}`,
-    { Referer: "https://www.bilibili.com/" },
-  )) as { code?: number; data?: { list?: Array<Record<string, unknown>> } };
+  const data = (await getJson(`${BILI_API_BASE}/x/web-interface/popular?ps=${limit}`, {
+    Referer: "https://www.bilibili.com/",
+    // ★ 带账号 cookie：裸请求会 -352 风控（实测带 buvid3 就通）。
+    ...(BILI_COOKIE ? { Cookie: BILI_COOKIE } : {}),
+  })) as { code?: number; data?: { list?: Array<Record<string, unknown>> } };
 
   if (data.code !== 0) throw new Error(`B 站接口返回 code=${String(data.code)}`);
 
@@ -205,8 +210,11 @@ export async function fetchBilibiliComments(
   limit = 6,
 ): Promise<ExternalComment[]> {
   const data = (await getJson(
-    `https://api.bilibili.com/x/v2/reply?type=1&oid=${encodeURIComponent(oid)}&ps=${limit}&sort=2`,
-    { Referer: "https://www.bilibili.com/" },
+    `${BILI_API_BASE}/x/v2/reply?type=1&oid=${encodeURIComponent(oid)}&ps=${limit}&sort=2`,
+    {
+      Referer: "https://www.bilibili.com/",
+      ...(BILI_COOKIE ? { Cookie: BILI_COOKIE } : {}),
+    },
   )) as { code?: number; data?: { replies?: Array<Record<string, unknown>> } };
 
   if (data.code !== 0) return [];

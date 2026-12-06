@@ -290,11 +290,8 @@
     "_note": "作用在 sentenceChars.median 上的倍数",
     "energyLt20": 0.55,
     "energyLt45": 0.8,
-    "userInputLong": 1.25,
     "userAsked": 1.15,
-    "withdrawalGt60": 0.5,
-    "userInputTiny": 0.35,
-    "_tinyNote": "你说的话很短（打招呼/嗯/在吗）时长度压到 35% —— 长度不该和你的话无关"
+    "withdrawalGt60": 0.5
   },
   "lexicon": [
     "行",
@@ -370,5 +367,17 @@
         "initiateTopic": 1.2
       }
     }
-  ]
+  ],
+  "sentenceChars": {
+    "_note": "对数正态 × 用户输入跟随 × 幂律长尾；无硬上限",
+    "median": 15,
+    "sigma": 0.55,
+    "min": 3,
+    "tailP": 0.25,
+    "tailScale": 3.2,
+    "userElasticity": 0.35,
+    "userRefChars": 15,
+    "userFactorMin": 0.4,
+    "userFactorMax": 4
+  }
 }

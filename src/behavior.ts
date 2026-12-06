@@ -42,9 +42,29 @@ export interface LengthSpec {
   median: number;
   sigma: number;
   min: number;
-  max: number;
+  /**
+   * @deprecated 不再封顶。
+   * 长度是一条概率分布，尾巴没有上限 —— 长回复靠的是低概率，不是一条硬线。
+   * 字段保留只为兼容旧配置，代码里不再使用。
+   */
+  max?: number;
+  /** 长尾概率 */
   tailP: number;
+  /** 长尾基础倍数 */
   tailScale: number;
+  /**
+   * 用户输入长度对回复长度的弹性。
+   *
+   * ★ 要的是"用户说得越多，她回得越长"是一个**连续概率**，
+   *   不是"超过 40 字就 ×1.25"这种阈值开关。
+   *   实际倍率 = (用户字数 / userRefChars) ^ userElasticity，再夹到下面区间。
+   *   0 = 完全无关；0.3~0.5 = 温和跟随；1 = 一比一。
+   */
+  userElasticity?: number;
+  /** 参考长度：用户说这么多字时，倍率为 1 */
+  userRefChars?: number;
+  userFactorMin?: number;
+  userFactorMax?: number;
 }
 
 export interface BehaviorSpec {
@@ -123,9 +143,12 @@ export function defaultBehavior(): BehaviorSpec {
         median: 15,
         sigma: 0.45,
         min: 3,
-        max: 120,
         tailP: 0.06,
         tailScale: 2.4,
+        userElasticity: 0.35,
+        userRefChars: 15,
+        userFactorMin: 0.4,
+        userFactorMax: 4,
       },
       barePunctuationRate: 0.1,
     },
@@ -326,9 +349,29 @@ export function sampleTurn(
     if (when.startsWith("_")) continue;
     if (signals.has(when)) median *= factor;
   }
+  // ★ 用户说得越多，她回得越长的概率越高。
+  //   连续函数，不是阈值：短一句自然短回，长一段才可能长回。
+  const userChars = ctx.userText.trim().length;
+  const refChars = Math.max(1, len.userRefChars ?? 15);
+  const elasticity = len.userElasticity ?? 0.35;
+  const rawFactor = Math.pow(Math.max(userChars, 1) / refChars, elasticity);
+  const userFactor = Math.min(
+    len.userFactorMax ?? 4,
+    Math.max(len.userFactorMin ?? 0.4, rawFactor),
+  );
+  median *= userFactor;
+
   let chars = Math.round(median * Math.exp(len.sigma * gaussian(rng)));
-  if (rng() < len.tailP) chars = Math.round(chars * len.tailScale);
-  chars = Math.min(len.max, Math.max(len.min, chars));
+
+  // ★ 幂律尾巴：没有上限，只是越长概率越低。
+  //   u 均匀 → u^-0.5 是 α=2 的帕累托，长尾衰减慢于指数，
+  //   所以"很长"不是被禁止的，而是低概率事件。
+  if (rng() < len.tailP) {
+    const u = Math.max(rng(), 1e-6);
+    chars = Math.round(chars * len.tailScale * Math.pow(u, -0.5));
+  }
+
+  chars = Math.max(len.min, chars);
 
   // 单句很长时，一条说完更自然
   if (chars >= 55) messageCount = 1;
