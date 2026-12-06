@@ -5,7 +5,7 @@
 > | 路 | 实现 | 依赖 | 当前状态 |
 > |---|---|---|---|
 > | **A. 现成插件** | `astrbot_plugin_bili_activity` v0.5.0 | Windows + 雷电模拟器 + PhoneMCP:8009 + BiliMCP:8011 | 插件已装进 AstrBot 并成功加载（5 个工具），**后端不在本机**（四个端点实测 000、无 adb） |
-> | **B. 直读 API** | `src/social.ts` + `src/impression.ts` | 无（B 站公开 API） | **已跑通**，见下方 §实测 |
+> | **B. 直读 API** | `src/social.ts` + `src/impression.ts` + `src/life.ts` | 无（B 站公开 API） | **已接入运行时**：生活时刻定时器（先 B 站热门，纯只读），见下方 §实测 |
 >
 > 说明：这里原本写着"规划中，暂不实现"——那是我写的，不是用户的决定。
 > 已更正。

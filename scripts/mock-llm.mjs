@@ -58,6 +58,28 @@ const server = createServer((req, res) => {
   let body = "";
   req.on("data", (chunk) => (body += chunk));
   req.on("end", () => {
+    // ── B 站 mock：冒烟测试把 BILI_API_BASE 指到这里，离线跑生活时刻 ──
+    if (!req.url.startsWith("/v1")) {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      if (req.url.includes("popular")) {
+        res.end(
+          JSON.stringify({
+            code: 0,
+            data: {
+              list: [
+                { title: "有人做了一期关于童年游戏的怀旧视频", stat: { view: 100, reply: 5 }, aid: 1 },
+                { title: "某条视频下两拨人吵起来了", stat: { view: 200, reply: 50 }, aid: 2 },
+                { title: "今天食堂的饭又翻车了", stat: { view: 300, reply: 10 }, aid: 3 },
+              ],
+            },
+          }),
+        );
+      } else {
+        res.end(JSON.stringify({ code: 0, data: {} }));
+      }
+      return;
+    }
+
     let parsed = {};
     try {
       parsed = JSON.parse(body || "{}");
@@ -97,6 +119,10 @@ const server = createServer((req, res) => {
       // 诊断：打印这次返回了几条事实、匹配到哪句
       const parsed = JSON.parse(content);
       console.log(`[mock]   extract → ${parsed.facts.length} 条  ← ${lastUser.slice(0, 40).replace(/\n/g, " ")}`);
+    } else if (system.includes("你在外面看了一圈")) {
+      // ★ 生活时刻：B 站浏览的印象压缩。返回固定印象，保持确定性。
+      kind = "browse";
+      content = '[{"what":"有人在认真怀念小时候的游戏","feel":0.3,"intensity":0.4}]';
     } else if (system.includes("自我描述")) {
       kind = "narrative";
       content = "最近话少了一些。\n他没再提那件事，我也没问。\n其实有点在意。\n就这样吧。";

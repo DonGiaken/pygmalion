@@ -66,6 +66,50 @@ console.log("\n── 配置守卫 ──");
   else process.env["TWIKIT_CT0"] = saved.c;
 }
 
+console.log("\n── 生活时刻：印象归一化与节律守卫 ──");
+{
+  const { coerceBrowseImpressions, shouldBrowse } = await import("../src/life.ts");
+
+  eq(
+    "LLM 输出归一化",
+    coerceBrowseImpressions([
+      { what: "有人在认真怀念小时候的游戏", feel: 0.3, intensity: 0.4 },
+      { what: "", feel: 0.5, intensity: 0.5 },
+      "垃圾行",
+      { what: "越界的情绪被夹住", feel: 9, intensity: -3 },
+    ]),
+    [
+      { what: "有人在认真怀念小时候的游戏", feel: 0.3, intensity: 0.4 },
+      { what: "越界的情绪被夹住", feel: 1, intensity: -1 },
+    ],
+  );
+  eq("非数组输出 → 空", coerceBrowseImpressions({ what: "x" }), []);
+
+  // 节律：夜型人格在半夜精力低 → 不浏览
+  const nightOwl = {
+    id: "t",
+    displayName: "t",
+    traits: { extraversion: 30, openness: 70, agreeableness: 40, conscientiousness: 50 },
+    chronotype: "night",
+    chronotypeDrift: 0,
+  } as never;
+  const { mkdtempSync, rmSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const dir = mkdtempSync(join(tmpdir(), "pyg-life-"));
+  if (!shouldBrowse(dir, nightOwl, new Date("2026-11-24T04:00:00")).should) {
+    ok("凌晨精力低时不浏览");
+  } else {
+    bad("凌晨精力低时不浏览", "说要浏览");
+  }
+  if (shouldBrowse(dir, nightOwl, new Date("2026-11-24T22:00:00")).should) {
+    ok("晚上（夜型清醒时）可以浏览");
+  } else {
+    bad("晚上（夜型清醒时）可以浏览", "说不浏览");
+  }
+  rmSync(dir, { recursive: true, force: true });
+}
+
 console.log(`\n════════════════════════════`);
 console.log(`  通过 ${pass} · 失败 ${fail}`);
 if (fail > 0) process.exitCode = 1;

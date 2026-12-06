@@ -393,20 +393,22 @@ MEM="$SPILL_DIR/memory" python3 - "$SPILL_TEXT" <<'EOF'
 import json, os, sys, datetime
 p = os.path.join(os.environ["MEM"], "mind.json")
 m = json.load(open(p)) if os.path.exists(p) else {"lastTick": "", "thoughts": []}
-# ★ mind.json 的时间字段是 ISO 字符串（mind.ts 里 addThought 用 toISOString）。
-#   种 epoch 数字会被 new Date(number) 当成毫秒 → 1970 年 → 立刻被当过期丢掉。
-now = datetime.datetime.now(datetime.timezone.utc)
-iso = lambda dt: dt.isoformat().replace("+00:00", "Z")
-m["thoughts"] = [{
-    "id": "smoke-spill",
-    "text": sys.argv[1],
-    "source": "测试",
-    "createdAt": iso(now - datetime.timedelta(hours=1)),
-    "dueAt": iso(now - datetime.timedelta(minutes=30)),
-}]
+# ★ mind.json 的时间字段是 ISO 字符串；且必须基于 PYGMALION_NOW 锚点 ——
+#   session 用的是锚点时钟，拿真实时间会永远"没到点"（docs/virgo-afterthought.md 的坑 1）。
+anchor = datetime.datetime.fromisoformat(os.environ["PYGMALION_NOW"])
+iso = lambda dt: dt.isoformat()
+def thought(i, text):
+    return {"id": f"smoke-spill-{i}", "text": text, "source": "测试",
+            "createdAt": iso(anchor - datetime.timedelta(hours=1)),
+            "dueAt": iso(anchor - datetime.timedelta(minutes=30))}
+m["thoughts"] = [
+    thought(1, sys.argv[1]),
+    thought(2, "第二条念头：他昨天说的那件事我还没放下"),
+]
 json.dump(m, open(p, "w"), ensure_ascii=False)
 EOF
-printf '在吗 我今天有点累\n/exit\n' | \
+# 两句、两条念头：她可能采样到沉默（10%），两条念头保证至少有一轮带资料块
+printf '在吗 我今天有点累\n再聊会吧\n/exit\n' | \
   PYGMALION_PERSONA="$SPILL_PERSONA" \
   LLM_BASE_URL=http://127.0.0.1:8899/v1 LLM_API_KEY=test LLM_MODEL=mock PYGMALION_DELAY=0 \
   node --experimental-strip-types src/index.ts > /dev/null 2>&1
@@ -421,7 +423,34 @@ fi
 rm -rf "$SPILL_DIR"
 
 echo
-echo "── 14. 测试隔离 ──"
+echo "── 14. 生活时刻：B 站浏览留下印象（回归守卫）──"
+# ★ 她在赛博空间的"今天"：定时只读 B 站热门 → LLM 压成印象 → 落盘。
+#   BILI_API_BASE 指到 mock（离线），PYGMALION_BROWSE_ON_BOOT=1 启动即浏览一次。
+BROWSE_PERSONA="_smoke_browse"
+BROWSE_DIR="$TEST_DATA_ROOT/personas/$BROWSE_PERSONA"
+rm -rf "$BROWSE_DIR"
+node --experimental-strip-types src/new-persona.ts "$BROWSE_PERSONA" --seed=5 --force > /dev/null 2>&1
+mkdir -p "$BROWSE_DIR/memory"
+PYGMALION_PERSONA="$BROWSE_PERSONA" \
+  LLM_BASE_URL=http://127.0.0.1:8899/v1 LLM_API_KEY=test LLM_MODEL=mock \
+  PYGMALION_PORT=$((WEB_PORT + 3)) PYGMALION_DELAY=0 \
+  PYGMALION_BROWSE_ON_BOOT=1 BILI_API_BASE=http://127.0.0.1:8899 \
+  node --experimental-strip-types src/server.ts > /tmp/pygmalion-smoke-browse.log 2>&1 &
+BROWSE_PID=$!
+for _ in $(seq 1 40); do
+  [ -s "$BROWSE_DIR/memory/impressions.jsonl" ] && break
+  sleep 0.5
+done
+check "浏览后留下印象" "$(grep -c . "$BROWSE_DIR/memory/impressions.jsonl" 2>/dev/null || echo 0)" "1"
+grep -q "怀念小时候的游戏" "$BROWSE_DIR/memory/impressions.jsonl" 2>/dev/null \
+  && ok "印象内容正确（有损摘要）" || bad "印象内容正确" "没找到 mock 印象"
+grep -q "你在外面看了一圈" "$DUMP"/*.txt 2>/dev/null \
+  && ok "浏览走了独立的 LLM 压缩调用" || bad "浏览走了独立的 LLM 压缩调用" "dump 里没有浏览 prompt"
+kill $BROWSE_PID 2>/dev/null; wait $BROWSE_PID 2>/dev/null
+rm -rf "$BROWSE_DIR"
+
+echo
+echo "── 15. 测试隔离 ──"
 REAL_DATA_AFTER="$(cd "$REAL_DATA" 2>/dev/null && find . -type f | sort | xargs shasum 2>/dev/null | shasum | cut -d' ' -f1)"
 # ★ 字节一致只在"你本机的服务没在跑"时才有意义 —— 服务自己会正常保存状态，
 #   拿它当污染证据会误伤（实测过）。
@@ -440,7 +469,7 @@ rm -rf "$SMOKE_DIR"
 
 
 echo
-echo "── 15. 镜子模式（mode: mira）──"
+echo "── 16. 镜子模式（mode: mira）──"
 # 回归守卫：web 端 Mira 是后加的，之前完全没有测试覆盖。
 # 注意：第 12 节已经把 $SMOKE_PERSONA 删了，这里必须重建。
 
@@ -500,7 +529,7 @@ EOF
 kill $MIRA_B 2>/dev/null; wait $MIRA_B 2>/dev/null
 rm -f "$TMP_CORPUS"
 
-echo "── 16. 类型安全 ──"
+echo "── 17. 类型安全 ──"
 if pnpm typecheck > /dev/null 2>&1; then ok "tsc 无错误"; else bad "tsc 报错"; fi
 
 echo
