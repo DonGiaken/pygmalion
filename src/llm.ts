@@ -108,6 +108,7 @@ function classifyTrace(messages: ChatMessage[]): string {
     .join("\n");
   if (system.includes("记忆抽取器")) return "extract";
   if (system.includes("你在回忆刚才的对话")) return "afterthought";
+  if (system.includes("你在外面看了一圈")) return "browse";
   if (system.includes("自我描述")) return "narrative";
   return "chat";
 }
