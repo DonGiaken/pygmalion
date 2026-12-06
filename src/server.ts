@@ -841,15 +841,20 @@ async function browseIfTime(): Promise<void> {
   try {
     const now = new Date();
     const gate = shouldBrowse(browseMemoryDir, browsePersonaConfig, now);
-    if (!gate.should) return; // 不满足时刻条件，安静跳过
+    if (!gate.should) return; // 没到时刻：每 10 分钟检查一次，不值得刷屏
     const result = await browseOnce(llm, browseMemoryDir, browsePersonaConfig, now);
     if (result.kept > 0) {
       console.log(
-        `[pygmalion] 她出去看了一圈（读到 ${result.fetched} 条，留下 ${result.kept} 条印象）`,
+        `[pygmalion] 她出去看了一圈：读到 ${result.fetched} 条，留下 ${result.kept} 条印象`,
       );
+    } else if (result.fetched > 0) {
+      console.log(`[pygmalion] 她出去看了一圈：读到 ${result.fetched} 条，没有打动她的`);
+    } else if (result.skippedReason) {
+      console.log(`[pygmalion] 浏览跳过：${result.skippedReason}`);
     }
   } catch (error) {
     // 浏览失败不算什么：B 站风控、网络抖动都只影响"今天看到什么"，不影响她
+    console.warn(`[pygmalion] 浏览失败（今天少看一点）：${(error as Error).message}`);
     traceEvent("browse-failed", { error: (error as Error).message });
   }
 }
