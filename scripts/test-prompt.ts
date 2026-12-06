@@ -48,7 +48,7 @@ function persona(): { config: PersonaConfig; personaText: string } {
 function build(opts: {
   facts?: string[];
   query?: string;
-  spill?: string;
+  thoughts?: string[];
   directive?: string;
   proactive?: boolean;
 }): { text: string; dir: string } {
@@ -67,7 +67,7 @@ function build(opts: {
     query: opts.query ?? "睡不着",
     now: new Date("2026-11-24T15:00:00Z"),
     turnDirective: opts.directive,
-    spill: opts.spill,
+    thoughts: opts.thoughts,
     proactive: opts.proactive,
   };
   const text = buildSystemPrompt(ctx);
@@ -160,16 +160,16 @@ console.log("\n── 记忆为空时说清楚 ──");
 console.log("\n── 条件块：给了才出现 ──");
 {
   const base = build({});
-  if (!base.text.includes("这轮你自己有件事想说")) ok("没有余念时不出现余念块");
+  if (!base.text.includes("你之前留在心里的事")) ok("没有余念时不出现余念块");
   else bad("没有余念时不出现余念块", "出现了");
   rmSync(base.dir, { recursive: true, force: true });
 
-  const withSpill = build({ spill: "你把「撑不住」说得很轻松" });
-  if (withSpill.text.includes("这轮你自己有件事想说")) ok("有余念时出现余念块");
+  const withThoughts = build({ thoughts: ["你把「撑不住」说得很轻松"] });
+  if (withThoughts.text.includes("你之前留在心里的事")) ok("有余念时出现余念块");
   else bad("有余念时出现余念块", "没出现");
-  if (withSpill.text.includes("你把「撑不住」说得很轻松")) ok("余念原文在块里");
+  if (withThoughts.text.includes("你把「撑不住」说得很轻松")) ok("余念原文在块里");
   else bad("余念原文在块里", "没找到");
-  rmSync(withSpill.dir, { recursive: true, force: true });
+  rmSync(withThoughts.dir, { recursive: true, force: true });
 
   // 注意：turnDirective 是原样插入的 —— 标题（"## 这一轮"）由
   // renderDirective 自己带。测试里传裸字符串，所以断言内容而不是标题。

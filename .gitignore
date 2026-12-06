@@ -13,3 +13,7 @@ mira/corpus.jsonl
 chatlogs/
 
 data/
+
+# 编辑器临时文件
+*.swp
+.*.swp

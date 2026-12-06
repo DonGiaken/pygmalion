@@ -138,12 +138,16 @@ async function readBody(req: IncomingMessage): Promise<string> {
   return Buffer.concat(chunks).toString("utf8");
 }
 
-/** 她主动开口（只在第一个客户端连上时检查一次） */
-let proactiveChecked = false;
+/**
+ * 她主动开口。
+ *
+ * ★ 2026-12：从"进程内只查一次"改为**每 5 分钟查一次**（用户实测主动频率太低）。
+ *   防刷屏：成功开口一次后冷却 3 小时；她开口后你没回应，退缩机制照常记账。
+ */
+let reachOutCooldownUntil = 0;
 
 async function maybeReachOut(): Promise<void> {
-  if (proactiveChecked) return;
-  proactiveChecked = true;
+  if (Date.now() < reachOutCooldownUntil) return;
 
   const decision = session.shouldReachOut();
   if (!decision.should) {
@@ -154,6 +158,7 @@ async function maybeReachOut(): Promise<void> {
   try {
     const messages = await session.reachOut();
     if (messages.length === 0) return;
+    reachOutCooldownUntil = Date.now() + 3 * 3_600_000;
     console.log(`[pygmalion] 她先开口了（${decision.reason}）`);
     await pushMessages(messages, true);
   } catch (error) {

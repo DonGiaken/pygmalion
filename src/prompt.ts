@@ -159,8 +159,13 @@ export interface PromptContext {
   proactive?: boolean;
   /** 本轮的表达倾向（由 src/expression.ts 采样） */
   turnDirective?: string;
-  /** 到点的余念：这轮可能不回应他，直接说这件事 */
-  spill?: string;
+  /**
+   * 到点的余念 —— 只作为**资料**注入（她自己的念头，不是他说的话）。
+   *
+   * ★ 2026-12 重新定义：余念不再强制发送。
+   *   只写进本轮资料块，由模型在合适时机自然带出，也可以不提。
+   */
+  thoughts?: readonly string[];
   /** 她在外面看到的（只有印象，没有原文） */
   impressions?: string;
   /** 她能不能去翻更早的聊天记录 */
@@ -262,18 +267,17 @@ export function buildContextPrompt(context: PromptContext): string {
     );
   }
 
-  if (context.spill) {
+  if (context.thoughts && context.thoughts.length > 0) {
     blocks.push(
       "",
       "---",
       "",
-      "# 这轮你自己有件事想说",
+      "# 你之前留在心里的事",
       "",
-      `你心里留着一件事，现在想起来了：「${context.spill}」`,
+      ...context.thoughts.map((t) => `- 「${t}」`),
       "",
-      "**这轮先说这件事。** 他刚说的那句可以先放着，最多用半句话带过。",
-      "真人也经常这样——你在这边说话，他脑子里冒出另一件事，就直接说出来了。",
-      "不要解释你为什么要说这个，不要写「我刚刚想到」这种铺垫，直接说。",
+      "这些是你自己的念头，不是他说的话。",
+      "时机合适可以自然带出来，也可以不提——不要为了说而说。",
     );
   }
 

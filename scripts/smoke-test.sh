@@ -378,11 +378,10 @@ check "模型返回空时仍然抽取" "$B" "1"
 rm -rf "$LOSS_DIR"
 
 echo
-echo "── 13. 她自己的话必须进下一轮上下文（回归守卫）──"
-# ★ 真实发生过的 bug：余念溢出/主动搭话说的话只进 history 和聊天库，
-#   不进模型的对话窗口 —— 下一轮她"看不见"自己刚说的，答非所问。
-#   这里造一条到点的余念，强制溢出，再检查第二轮 LLM 请求的 messages
-#   里有没有她这句（mock 会把每次请求的完整 messages 落盘）。
+echo "── 13. 到点的余念进资料块，不再强制发送（回归守卫）──"
+# ★ 2026-12 重新定义：余念 = 资料，不是强制发言。
+#   到点的念头写进本轮资料块（"你之前留在心里的事"），由模型自然决定提不提，
+#   绝不整轮劫持用户消息（旧机制实测答非所问："报名考驾照" → 回一条旧念头）。
 SPILL_PERSONA="_smoke_spill"
 SPILL_DIR="$TEST_DATA_ROOT/personas/$SPILL_PERSONA"
 rm -rf "$SPILL_DIR"
@@ -407,31 +406,18 @@ m["thoughts"] = [{
 }]
 json.dump(m, open(p, "w"), ensure_ascii=False)
 EOF
-printf '在吗\n为什么突然提起这个\n/exit\n' | \
-  PYGMALION_PERSONA="$SPILL_PERSONA" PYGMALION_SPILL_FORCE_DUE=1 \
+printf '在吗 我今天有点累\n/exit\n' | \
+  PYGMALION_PERSONA="$SPILL_PERSONA" \
   LLM_BASE_URL=http://127.0.0.1:8899/v1 LLM_API_KEY=test LLM_MODEL=mock PYGMALION_DELAY=0 \
   node --experimental-strip-types src/index.ts > /dev/null 2>&1
-# 在第二轮（"为什么突然提起这个"）的请求里，她的上一条消息必须在场
-SEEN="$(python3 - "$DUMP" "$SPILL_TEXT" <<'EOF'
-import json, sys, glob
-dump, spill = sys.argv[1], sys.argv[2]
-for path in sorted(glob.glob(dump + "/*.messages.json")):
-    try:
-        data = json.load(open(path))
-    except Exception:
-        continue
-    msgs = data.get("messages", [])
-    users = [m.get("content", "") for m in msgs if m.get("role") == "user"]
-    if "为什么突然提起这个" not in users:
-        continue
-    assistants = [m.get("content", "") for m in msgs if m.get("role") == "assistant"]
-    print("1" if any(spill in a for a in assistants) else "0")
-    break
-else:
-    print("0")
-EOF
-)"
-check "溢出后她自己说的话在下一轮上下文里" "$SEEN" "1"
+# 断言：念头进了本轮资料块（system），而不是被她"发出来"当回复
+FOUND="$(grep -l '你之前留在心里的事' "$DUMP"/*.txt 2>/dev/null || true)"
+if [ -n "$FOUND" ]; then ok "到点的余念出现在本轮资料块"; else bad "到点的余念出现在本轮资料块" "dump 里没有资料块标记"; fi
+if [ -n "$FOUND" ] && grep -q "$SPILL_TEXT" $FOUND 2>/dev/null; then
+  ok "念头原文在资料块里"
+else
+  bad "念头原文在资料块里" "找不到原文"
+fi
 rm -rf "$SPILL_DIR"
 
 echo

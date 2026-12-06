@@ -1,13 +1,16 @@
 /**
- * 余念通道的实测。
+ * 余念通道的实测 —— 2026-12 重新定义后的版本。
  *
- * 见 docs/mira-spec.md 之前的设计：对话后以一定概率留下一个"后来还在想的事"，
- * 过一阵才提出来 —— 这是让她的输出不再是你那句话的函数的唯一通道。
+ * ★ 旧机制（到点强制发送）已被推翻：实测它整轮劫持用户消息，
+ *   "我报名考驾照" → 回一条几天前的旧念头，答非所问。
  *
- * 从没验证过。这里量三件事：
+ * 新机制：余念只作为**资料**写进下一轮的资料块
+ *   （"你之前留在心里的事"），由模型自然决定提不提，绝不强制发送。
+ *
+ * 这里量三件事：
  *   1. 生成率：多少轮真的留下了余念
- *   2. 溢出率：到点之后有没有真的说出口
- *   3. 内容是否指向具体的东西（而不是"我一直在想你说的"这种空话）
+ *   2. 提出率：到点的念头有多少真的进了下一轮的资料块
+ *   3. 内容质量：是否指向具体的东西、引文是否属实
  *
  * 用法：
  *   node --env-file=.env --experimental-strip-types scripts/virgo-afterthought.ts [--turns=6]
@@ -16,10 +19,7 @@
 import { join } from "node:path";
 import { cpSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 
-import { readLlmConfig } from "../src/llm.ts";
 import type { Mind } from "../src/mind.ts";
-import { personaDir } from "../src/paths.ts";
-import { Session } from "../src/session.ts";
 
 const TURNS = [
   "我今天面试没过，第二轮被刷了，前面聊得都还行",
@@ -37,7 +37,6 @@ function forceDue(): void {
   try {
     const mind = JSON.parse(readFileSync(path, "utf8")) as Mind;
     // ★ 必须和 Session 用同一个时间锚点。
-    //   直接拿真实时间会让 dueAt 永远晚于 session 的 now，溢出永远不触发。
     const anchor = process.env["PYGMALION_NOW"];
     const base = anchor ? Date.parse(anchor) : Date.now();
     const now = new Date(base - 1000).toISOString();
@@ -62,44 +61,48 @@ async function main(): Promise<void> {
 
   rmSync(DIR, { recursive: true, force: true });
   mkdirSync(DIR, { recursive: true });
+
+  // ★ LLM_TRACE 必须在 import llm.ts 之前设置（模块顶层读取开关）。
+  process.env["LLM_TRACE"] = "1";
+  process.env["LLM_TRACE_LOG"] = `${DIR}/llm.log`;
+  process.env["PYGMALION_NOW"] ??= "2026-11-24T15:00:00";
+
+  const { readLlmConfig } = await import("../src/llm.ts");
+  const { personaDir } = await import("../src/paths.ts");
+  const { Session } = await import("../src/session.ts");
+
   for (const f of ["config.json", "persona.md", "behavior.json"]) {
     cpSync(join(personaDir("virgo"), f), `${DIR}/${f}`);
   }
 
-  process.env["PYGMALION_SPILL_P"] = "1";
-  process.env["PYGMALION_SPILL_FORCE_DUE"] = "1";
-  process.env["PYGMALION_NOW"] ??= "2026-11-24T15:00:00";
-
   const session = new Session("_atest", readLlmConfig());
   let created = 0;
-  let spilled = 0;
+  let offered = 0;
+  let dueRounds = 0;
   const thoughts: string[] = [];
   const sources: string[] = [];
-  const spilledSet = new Set<string>();
 
   for (let i = 0; i < n; i++) {
     const prompt = TURNS[i % TURNS.length] ?? "";
 
-    // ★ 余念是异步生成的，必须等它写盘后再读。
-    //   第一版没等，读到的条数远少于真实值（8 条有效只读到 2 条），
-    //   于是误判成"生成率只有一半"。
+    const dueBefore = readThoughts().filter((t) => {
+      const due = Date.parse(t.dueAt);
+      return Number.isFinite(due) && due <= Date.now();
+    });
+    if (dueBefore.length > 0) dueRounds++;
+
     const before = readThoughts().length;
-    const pendingBefore = readThoughts();
     const out = await session.respond(prompt);
     await new Promise((r) => setTimeout(r, 5000));
     const after = readThoughts();
 
-    // ★ 溢出检测必须在轮内做：强制到期时，余念在当轮就会被消费掉，
-    //   等到最后再查必然是空的（第一版就是这么误判成 0 的）。
-    const text = out.join(" / ");
-    const used = pendingBefore.filter((t) => text.includes(t.text.slice(0, 10)));
-    if (used.length > 0) {
-      for (const u of used) {
-        if (spilledSet.has(u.text)) continue;
-        spilledSet.add(u.text);
-        spilled++;
-      }
-      console.log(`  ⟳ 溢出：${used.map((u) => u.text).join("；")}`);
+    // 本轮被提供的念头 = 开始时到期、结束时已不在（被消费进资料块）
+    const consumed = dueBefore.filter(
+      (t) => !after.some((a) => a.id === t.id),
+    );
+    if (consumed.length > 0) {
+      offered++;
+      console.log(`  ⟳ 提出（进资料块）：${consumed.map((u) => u.text).join("；")}`);
     }
 
     const fresh = after.slice(before);
@@ -127,7 +130,10 @@ async function main(): Promise<void> {
     `  余念尝试 ${st.attempts} 次 → 有效 ${st.valid} 条，被丢弃 ${st.discarded} 条（[无]/超长）`,
   );
   console.log(`  留下余念：${created}/${n} 轮 = ${((created / n) * 100).toFixed(0)}%`);
-  console.log(`  溢出次数：${spilled} 次（强制到期模式下，每条余念下一轮必被取出）`);
+  console.log(
+    `  提出率：${offered}/${dueRounds} 个有到期余念的轮次 = ${dueRounds > 0 ? ((offered / dueRounds) * 100).toFixed(0) : 0}%` +
+      `（到点念头进入本轮资料块，由模型决定说不说）`,
+  );
 
   if (thoughts.length > 0) {
     console.log(`\n余念内容：`);

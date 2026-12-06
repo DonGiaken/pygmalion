@@ -272,8 +272,9 @@ export function shouldReachOut(
 
   const idleHours = hoursSince(affect.lastUserAt, now);
 
-  // 越亲密，能忍受的沉默越短
-  const base = options.minIdleHours ?? 20;
+  // 越亲密，能忍受的沉默越短。
+  // ★ 基准从 20h 调到 8h（用户实测主动频率太低）；可用 PYGMALION_REACH_HOURS 覆盖。
+  const base = options.minIdleHours ?? Number(process.env["PYGMALION_REACH_HOURS"] ?? 8);
 
   // ★ 外向性参与调节：内向的人更慢才会想起主动找人。
   //   否则随机出一个极度内向的她，就永远不会先开口 —— 那个功能就废了。

@@ -237,7 +237,6 @@ export class Session {
   private rng: () => number;
   /** 送给模型的对话上下文（内存态，与 memory.history 分开） */
   private messages: ChatMessage[];
-  private pendingExtraction: Promise<void> | null = null;
   private proactiveSent = false;
   private userEngaged = false;
   private userTurns = 0;
@@ -255,8 +254,6 @@ export class Session {
   lastTurnTargetChars = 0;
   /** 上一轮是否命中"不打标点"（调试用） */
   lastTurnBare = false;
-  /** 上一轮是否发生了余念溢出（用于防止积压余念连吐） */
-  private lastTurnSpilled = false;
   /** 余念统计：尝试 / 有效 / 被判无 */
   afterthoughtStats = { attempts: 0, valid: 0, discarded: 0 };
   /** 余念：没当场说出来的后续想法 */
@@ -520,56 +517,14 @@ export class Session {
   }
 
   /**
-   * 抽取记忆 —— 异步，不阻塞回复。
+   * 排空在途任务（兼容旧调用方）。
    *
-   * ★ 必须**串成链**，不能每轮覆盖句柄。
-   *   原来是 this.pendingExtraction = new Promise(...)：连说三轮只保留最后一个，
-   *   flush() 只等最后一个，退出时前两轮的抽取被丢掉。
-   *   实测冒烟测试偶发「抽取到 3 条事实，实际 1 条」——
-   *   偶发的原因是前两轮有时刚好跑完了。
-   *
-   *   这是真 bug，不是测试问题：聊完立刻关掉，她记住的事会丢。
-   */
-  private scheduleExtraction(userText: string, agentText: string): void {
-    const previous = this.pendingExtraction ?? Promise.resolve();
-    this.pendingExtraction = previous
-      .then(async () => {
-        const result = await this.extractor.extract(userText, agentText);
-        let stateChanged = result.moodDelta !== 0;
-        if (result.facts.length > 0) {
-          this.memory.addFacts(result.facts);
-          // ★ 记忆 → 状态：学到的内容也改变她的状态
-          //   （重要事实加深亲密度；关键词累积成她在意的话题）。
-          this.affect = applyFactStatus(this.affect, result.facts, this.clock());
-          stateChanged = true;
-        }
-        if (result.moodDelta !== 0) {
-          this.affect = applyMoodDelta(this.affect, result.moodDelta);
-        }
-        if (stateChanged) this.save();
-      })
-      .catch(() => {
-        /* 抽取失败不该打断聊天 */
-      });
-  }
-
-  /**
-   * 排空所有在途抽取。
-   *
-   * ★ 必须是循环，不能只 await 一次。
-   *   await 期间可能有新的抽取被排进来（例如 narration 或其他路径），
-   *   原来那句 `this.pendingExtraction = null` 会把它抹掉 ——
-   *   表现为偶发「抽取到 3 条事实，实际 2 条」。
-   *
-   *   只有当 await 结束后句柄**没变**，才说明真的排空了。
+   * ★ 2026-12 两阶段流水线改造后，记忆抽取在回复**之前**同步完成，
+   *   不再有后台抽取链；余念生成是即发即弃，不需要等。
+   *   保留这个方法是为了 shutdown / 旧调用方不破。
    */
   async flush(): Promise<void> {
-    for (;;) {
-      const current = this.pendingExtraction;
-      if (!current) return;
-      await current;
-      if (this.pendingExtraction === current) this.pendingExtraction = null;
-    }
+    /* 无在途任务 */
   }
 
   private save(): void {
@@ -592,6 +547,21 @@ export class Session {
     if (this.busy) return [];
     this.busy = true;
     try {
+      // ★ 余念 → 资料：主动搭话时同样把到点的念头交给她（用户要求），
+      //   由她决定要不要说。每条只提供一次。
+      const reachNow = new Date();
+      this.mind = tickMind(this.mind, reachNow);
+      const dueNow = dueThoughts(this.mind, reachNow).slice(0, 3);
+      const offeredThoughts: string[] = [];
+      for (const t of dueNow) {
+        offeredThoughts.push(t.text);
+        this.mind = consumeThought(this.mind, t.id);
+      }
+      if (offeredThoughts.length > 0) {
+        saveMind(this.memoryDir, this.mind);
+        traceEvent("thoughts-offered", { texts: offeredThoughts, proactive: true });
+      }
+
       const promptContext = {
         persona: this.persona,
         personaId: this.personaId,
@@ -599,8 +569,9 @@ export class Session {
         memory: this.memory,
         affect: this.affect,
         query: "",
-        now: new Date(),
+        now: reachNow,
         proactive: true,
+        thoughts: offeredThoughts,
       };
       // ★ 三段式（docs/agent-architecture.md）：设定 / 本轮资料 / 纯对话
       const reply = await chat(this.llm, [
@@ -810,6 +781,24 @@ export class Session {
     // 时间流逝造成的回落，每轮都算一次
     this.affect = applyDecay(this.affect, now);
 
+    // ★ ① 两阶段流水线第一步：先更新记忆与状态（独立 LLM 调用）。
+    //   回复必须基于"刚记住的事"——你刚说考驾照，她回的时候就知道。
+    //   （docs/agent-architecture.md §4）
+    //   失败兜底：抓异常、用上一轮的记忆与状态继续回复，绝不阻塞聊天。
+    try {
+      const extraction = await this.extractor.extract(userText, "");
+      if (extraction.facts.length > 0) {
+        this.memory.addFacts(extraction.facts);
+        this.affect = applyFactStatus(this.affect, extraction.facts, now);
+      }
+      if (extraction.moodDelta !== 0) {
+        this.affect = applyMoodDelta(this.affect, extraction.moodDelta);
+      }
+      this.save();
+    } catch {
+      traceEvent("extract-failed", {});
+    }
+
     const config = this.persona.config;
     const energy = energyAt(now, config.chronotype, config.chronotypeDrift);
 
@@ -836,31 +825,19 @@ export class Session {
     this.lastTurnTargetChars = sample.sentenceChars;
     this.lastTurnBare = sample.barePunctuation;
 
-    // ★ 余念：到点且掷中，就让她说自己的事，不必回应这句
+    // ★ 余念 → 资料（2026-12 重新定义）：到点的念头不再强制发送，
+    //   写进本轮资料块，由模型自然决定提不提。每条只提供一次，错过就不再提。
     this.mind = tickMind(this.mind, now);
-    // 测试钩子：强制把所有余念视为到期（会话持有内存中的 mind，改磁盘不生效）
-    const forceSpill = process.env["PYGMALION_SPILL_FORCE_DUE"];
-    const due = forceSpill
-      ? this.mind.thoughts
-      : dueThoughts(this.mind, now);
-    const spillP = forceSpill
-      ? 1
-      : Number(process.env["PYGMALION_SPILL_P"] ?? 0.6);
-    // ★ 连续两轮不都溢出：一旦积压（比如几天没开），旧余念会一轮接一轮地
-    //   吞掉她的正常回应 —— 用户每句话都只换来一条旧念头，等于失忆。
-    //   （实测 9 条过期余念连吐，用户直接以为模型坏了。）
-    const spill =
-      due.length > 0 && this.rng() < spillP && !(this.lastTurnSpilled && !forceSpill)
-        ? (due[0] ?? null)
-        : null;
-    this.lastTurnSpilled = spill !== null;
-    if (spill) {
-      this.mind = consumeThought(this.mind, spill.id);
-      saveMind(this.memoryDir, this.mind);
+    const dueNow = dueThoughts(this.mind, now).slice(0, 3);
+    const offeredThoughts: string[] = [];
+    for (const t of dueNow) {
+      offeredThoughts.push(t.text);
+      this.mind = consumeThought(this.mind, t.id);
     }
-    // ★ 溢出内容由代码强制发出，不跟"回应他"抢同一个生成调用 ——
-    //   实测提示词怎么改，模型都优先回答问题。
-    const pureSpill = spill !== null && this.rng() < 0.4;
+    if (offeredThoughts.length > 0) {
+      saveMind(this.memoryDir, this.mind);
+      traceEvent("thoughts-offered", { texts: offeredThoughts });
+    }
 
     // ★ 语义检索：先把当前这句话的向量算好（云端模式是一次异步调用），
     //   检索本身保持同步纯函数。
@@ -874,13 +851,11 @@ export class Session {
       affect: this.affect,
       query: userText,
       now,
-      // ★ 溢出轮不注入常规倾向：那份"本轮不必"里会写着"不必说自己的事"，
-      //   和溢出指令直接打架，模型会听前者。
-      turnDirective: spill ? undefined : renderDirective(sample, this.behavior),
+      turnDirective: renderDirective(sample, this.behavior),
       impressions: describeImpressions(loadImpressions(this.memoryDir), now),
       canRecall: this.chatlog !== null,
       recentTurns: HISTORY_REPLAY,
-      spill: spill ? spill.text : undefined,
+      thoughts: offeredThoughts,
     };
     // ★ 三段式（docs/agent-architecture.md）：设定 / 本轮资料 / 纯对话，分开传
     const identityBlock = buildIdentityPrompt(promptContext);
@@ -897,38 +872,14 @@ export class Session {
       this.logToChatLog(userText, true, options.messageId ?? null);
     }
 
-    // ★ 纯溢出：这轮只说她自己的事，不回应
-    if (pureSpill && spill) {
-      this.affect = applyUserTurn(this.affect, 0, now, intimacyCeiling(this.persona.config.createdAt, now));
-      this.save();
-      this.memory.appendTurn({
-        role: "agent",
-        content: spill.text,
-        at: now.toISOString(),
-      });
-      this.memory.saveHistory();
-      // ★ 她说过的话必须进自己的上下文窗口 —— 否则下一轮她会
-      //   "看不见"自己刚说的这句（用户实测：她答非所问，还不如普通大模型）。
-      this.messages.push({ role: "assistant", content: spill.text });
-      traceEvent("spill", { text: spill.text });
-      // ★ 就算这轮她只说自己的事，你刚才那句话也必须被抽取。
-      //   早期返回漏掉这一步的后果是：你说的东西永远不会进记忆。
-      this.scheduleExtraction(userText, spill.text);
-      return [spill.text];
-    }
-
-    // ★ 采样结果是她这轮选择不回复：不调用模型，但消息已读、状态照常更新
+    // ★ 采样结果是她这轮选择不回复：不调用模型，但消息已读、状态照常更新。
+    //   记忆与状态在第①步已经更新过了，这里不需要再补抽取。
     if (sample.messageCount === 0) {
       this.lastTurnSilent = true;
       traceEvent("silent", {});
       this.affect = applyUserTurn(this.affect, 0, now, intimacyCeiling(this.persona.config.createdAt, now));
       this.save();
       this.memory.saveHistory();
-      // ★ 沉默不等于没听见。
-      //   原来这里直接 return，scheduleExtraction 永远不执行 ——
-      //   她每次选择不回复，你那句话就被永久丢掉。
-      //   实测：冒烟测试「抽取到 3 条事实，实际 2 条」就是这么来的。
-      this.scheduleExtraction(userText, "");
       return [];
     }
 
@@ -950,7 +901,7 @@ export class Session {
     // ★ 长度欠交时重试一次。
     //   实测：目标是 67 字时会写成 8 字，模型把"话少"的设定当成硬约束。
     //   提示词里写长度没用，必须在生成后检查并补救。只重试一次，避免拖长延迟。
-    if (!spill && sample.sentenceChars >= 40 && reply.trim().length < sample.sentenceChars * 0.6) {
+    if (sample.sentenceChars >= 40 && reply.trim().length < sample.sentenceChars * 0.6) {
       try {
         reply = await chat(this.llm, [
           { role: "system", content: identityBlock },
@@ -972,9 +923,7 @@ export class Session {
 
     const raw = splitMessages(reply);
     if (raw.length === 0) {
-      // ★ 模型偶尔会返回空。这时候同样不能丢抽取 ——
-      //   和沉默路径是同一个坑：提前返回必须先把该做的事做完。
-      this.scheduleExtraction(userText, "");
+      // ★ 模型偶尔会返回空。记忆与状态在第①步已经更新过，直接返回。
       return [];
     }
     // ★ 兑现采样出的条数：模型只写一行时按句子切开
@@ -997,12 +946,6 @@ export class Session {
         )
         .filter(Boolean);
     }
-    // 溢出但没独占整轮：把那件事加在最前面，再接她的回应
-    if (spill) {
-      traceEvent("spill-mixed", { text: spill.text });
-      result = [spill.text, ...result];
-    }
-
     const agentText = result.join("\n");
     // ★ 上下文里存她**实际发出去的内容**（含拼在前面的溢出句、去标点后的样子），
     //   不能是生成前的原文 —— 否则她看到的自己和人看到的不一样。
@@ -1016,8 +959,7 @@ export class Session {
     this.affect = applyAgentTurn(this.affect, new Date());
     this.save();
 
-    // 抽取放到后台，与用户打字的时间重叠
-    this.scheduleExtraction(userText, agentText);
+    // 余念生成放到后台（只产出"资料"，绝不强制发送）
     this.scheduleAfterthought(userText, agentText);
 
     // 网页版不会"退出"结束会话，所以定期重算自我描述
