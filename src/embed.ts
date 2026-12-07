@@ -23,6 +23,12 @@ export interface Embedder {
   /** 该 embedder 产出的向量空间的唯一标识，会随每条记忆一起存盘 */
   readonly model: string;
   embed(texts: string[]): Promise<Float32Array[]>;
+  /**
+   * 图像批（base64 或 data URL）。云端多模态模型（如 Qwen3-VL-Embedding）
+   * 把图映射进与文本**同一个语义空间**；本地兜底看不懂图 → 返回 null 占位
+   * （记忆行向量置空，检索走概念文字，不瘫痪）。
+   */
+  embedImages(images: string[]): Promise<(Float32Array | null)[]>;
 }
 
 // ---------------------------------------------------------------- 向量工具
@@ -101,6 +107,9 @@ export function fallbackEmbedder(): Embedder {
     async embed(texts: string[]): Promise<Float32Array[]> {
       return texts.map((text) => bigramVector(text));
     },
+    async embedImages(images: string[]): Promise<(Float32Array | null)[]> {
+      return images.map(() => null);
+    },
   };
 }
 
@@ -124,44 +133,62 @@ export function readEmbedConfig(): EmbedConfig | null {
 export const EMBED_BATCH_LIMIT = 64;
 
 function cloudEmbedder(cfg: EmbedConfig): Embedder {
+  const url = `${cfg.baseUrl.replace(/\/+$/, "")}/embeddings`;
+  const headers = {
+    "Content-Type": "application/json",
+    Authorization: `Bearer ${cfg.apiKey}`,
+  };
+
+  /** 发请求并把响应解析成已归一化的向量列表（条数必须与输入一致） */
+  async function requestVectors(input: unknown, timeoutMs: number): Promise<Float32Array[]> {
+    const response = await fetch(url, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ model: cfg.model, input }),
+      // 检索路径等不起无限挂起：超时就降级
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+
+    if (!response.ok) {
+      const body = await response.text().catch(() => "");
+      throw new Error(
+        `Embedding 请求失败 ${response.status} ${response.statusText}\n${body.slice(0, 500)}`,
+      );
+    }
+
+    const data = (await response.json()) as {
+      data?: Array<{ embedding?: number[] }>;
+    };
+    const list = data.data ?? [];
+    const expected = Array.isArray(input) ? input.length : 1;
+    if (list.length !== expected) {
+      throw new Error(
+        `Embedding 返回条数不符：期望 ${expected}，实际 ${list.length}`,
+      );
+    }
+
+    return list.map((item) => {
+      if (!Array.isArray(item.embedding) || item.embedding.length === 0) {
+        throw new Error(`Embedding 响应里没有向量：${JSON.stringify(data).slice(0, 300)}`);
+      }
+      return normalize(Float32Array.from(item.embedding));
+    });
+  }
+
   return {
     model: cfg.model,
     async embed(texts: string[]): Promise<Float32Array[]> {
-      const url = `${cfg.baseUrl.replace(/\/+$/, "")}/embeddings`;
-      const response = await fetch(url, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${cfg.apiKey}`,
-        },
-        body: JSON.stringify({ model: cfg.model, input: texts }),
-        // 检索路径等不起无限挂起：超时就降级
-        signal: AbortSignal.timeout(15_000),
-      });
-
-      if (!response.ok) {
-        const body = await response.text().catch(() => "");
-        throw new Error(
-          `Embedding 请求失败 ${response.status} ${response.statusText}\n${body.slice(0, 500)}`,
-        );
-      }
-
-      const data = (await response.json()) as {
-        data?: Array<{ embedding?: number[] }>;
-      };
-      const list = data.data ?? [];
-      if (list.length !== texts.length) {
-        throw new Error(
-          `Embedding 返回条数不符：期望 ${texts.length}，实际 ${list.length}`,
-        );
-      }
-
-      return list.map((item) => {
-        if (!Array.isArray(item.embedding) || item.embedding.length === 0) {
-          throw new Error(`Embedding 响应里没有向量：${JSON.stringify(data).slice(0, 300)}`);
-        }
-        return normalize(Float32Array.from(item.embedding));
-      });
+      return requestVectors(texts, 15_000);
+    },
+    async embedImages(images: string[]): Promise<(Float32Array | null)[]> {
+      // 契约：硅基流动 VL Embedding 的 input 支持 {"image": base64或URL} 与文本混合。
+      // 图片较大（base64 上传 + 视觉 token 化），超时放宽到 30s。
+      // 失败时上层按 null 处理（向量置空、检索走概念文字），不在这里吞。
+      const vecs = await requestVectors(
+        images.map((img) => ({ image: img })),
+        30_000,
+      );
+      return vecs;
     },
   };
 }

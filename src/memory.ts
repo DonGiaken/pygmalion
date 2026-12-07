@@ -97,6 +97,13 @@ export function daysSince(iso: string, now: Date): number {
   return Math.max(0, (now.getTime() - then) / 86_400_000);
 }
 
+let warned = false;
+function warnOnce(message: string): void {
+  if (warned) return;
+  warned = true;
+  console.warn(message);
+}
+
 // ---------------------------------------------------------------- 相似度阈值
 
 /**
@@ -135,6 +142,10 @@ interface Row {
   updatedAt: number;
   lastAccessedAt: number | null;
   accessCount: number;
+  /** 图像记忆主行的结构化印象（palette/mood/composition/尺寸），JSON 文本 */
+  meta: string | null;
+  /** 图像概念行 → 主行 id（image-detail → image） */
+  groupId: string | null;
 }
 
 const DDL = `
@@ -153,6 +164,8 @@ CREATE TABLE IF NOT EXISTS memories (
   source TEXT NOT NULL DEFAULT 'user',
   revision INTEGER NOT NULL DEFAULT 1,
   superseded_by TEXT,
+  meta TEXT,
+  group_id TEXT,
   archived_at REAL,
   created_at REAL NOT NULL,
   updated_at REAL NOT NULL,
@@ -160,6 +173,7 @@ CREATE TABLE IF NOT EXISTS memories (
   access_count INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS memories_live ON memories(kind, archived_at);
+CREATE INDEX IF NOT EXISTS memories_group ON memories(group_id);
 `;
 
 export interface NewFactInput {
@@ -230,6 +244,18 @@ export class MemoryStore {
     db.exec("PRAGMA journal_mode=WAL");
     db.exec("PRAGMA busy_timeout=5000");
     db.exec(DDL);
+    // 旧库升级：memories 表新增 meta / group_id 两列（图像记忆）。
+    // 新库的 CREATE TABLE 已含这两列，ALTER 报 duplicate column —— 幂等吞掉。
+    for (const stmt of [
+      "ALTER TABLE memories ADD COLUMN meta TEXT",
+      "ALTER TABLE memories ADD COLUMN group_id TEXT",
+    ]) {
+      try {
+        db.exec(stmt);
+      } catch {
+        /* 列已存在 */
+      }
+    }
     this.db = db;
     return db;
   }
@@ -284,7 +310,8 @@ export class MemoryStore {
     const stmt = db.prepare(
       "SELECT id, kind, text, embedding, embedding_model, strength, importance, " +
         "confidence, valence, intensity, keywords, source, revision, superseded_by, " +
-        "archived_at, created_at, updated_at, last_accessed_at, access_count FROM memories",
+        "meta, group_id, archived_at, created_at, updated_at, last_accessed_at, " +
+        "access_count FROM memories",
     );
     const rows: Row[] = [];
     for (const r of stmt.all() as Array<Record<string, unknown>>) {
@@ -305,6 +332,8 @@ export class MemoryStore {
         source: String(r.source),
         revision: Number(r.revision),
         supersededBy: r.superseded_by === null ? null : String(r.superseded_by),
+        meta: r.meta === null ? null : String(r.meta),
+        groupId: r.group_id === null ? null : String(r.group_id),
         archivedAt: r.archived_at === null ? null : Number(r.archived_at),
         createdAt: Number(r.created_at),
         updatedAt: Number(r.updated_at),
@@ -350,6 +379,8 @@ export class MemoryStore {
       source?: string;
       revision?: number;
       supersededBy?: string | null;
+      meta?: string | null;
+      groupId?: string | null;
       createdAt: number;
       updatedAt: number;
     },
@@ -372,6 +403,8 @@ export class MemoryStore {
       source: input.source ?? "user",
       revision: input.revision ?? 1,
       supersededBy: input.supersededBy ?? null,
+      meta: input.meta ?? null,
+      groupId: input.groupId ?? null,
       archivedAt: null,
       createdAt: input.createdAt || now,
       updatedAt: input.updatedAt || now,
@@ -381,8 +414,9 @@ export class MemoryStore {
     db.prepare(
       "INSERT INTO memories (id, kind, text, embedding, embedding_model, strength, " +
         "importance, confidence, valence, intensity, keywords, source, revision, " +
-        "superseded_by, archived_at, created_at, updated_at, last_accessed_at, access_count) " +
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, NULL, 0)",
+        "superseded_by, meta, group_id, archived_at, created_at, updated_at, " +
+        "last_accessed_at, access_count) " +
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, NULL, 0)",
     ).run(
       row.id,
       row.kind,
@@ -398,6 +432,8 @@ export class MemoryStore {
       row.source,
       row.revision,
       row.supersededBy,
+      row.meta,
+      row.groupId,
       row.createdAt,
       row.updatedAt,
     );
@@ -495,6 +531,100 @@ export class MemoryStore {
     }
 
     return { added, merged };
+  }
+
+  // ------------------------------------------------------------ 图像记忆写入
+
+  /**
+   * 写入一条图像记忆：主行（kind='image'，图向量）+ 概念行（kind='image-detail'）。
+   *
+   * 与文字事实的差异（见 docs/feature-image-memory.md）：
+   *   - 主行 embedding 是**图向量**，在编码时算好、这里一次落库；
+   *     原图已弃，事后补算不可能——失败就只能概念文字兜底，不会进补算队列。
+   *   - 概念行是文字，逐行独立 importance（细节先忘），group_id 挂到主行；
+   *     回想时只聚合"还活着"的概念 → 生成图自动失真。
+   *
+   * @returns 主行 id
+   */
+  addImageMemory(input: {
+    caption: string;
+    concepts?: Array<{ text: string; importance?: number }>;
+    vImage?: Float32Array | null;
+    meta?: Record<string, unknown>;
+    confidence?: number;
+    importance?: number;
+  }): string {
+    const db = this.open();
+    const now = Date.now() / 1000;
+    const main = this.insertRow(db, {
+      kind: "image",
+      text: input.caption,
+      confidence: input.confidence ?? 0.7,
+      importance: input.importance ?? 0.6,
+      meta: input.meta ? JSON.stringify(input.meta) : null,
+      createdAt: now,
+      updatedAt: now,
+    });
+    if (input.vImage) {
+      this.setVector(db, main, input.vImage);
+    }
+    // ★ 注意：图向量失败**不**进 queueEmbed —— 原图已弃，补算无从谈起。
+    //   检索时主行会走概念文字 Jaccard 兜底。
+
+    for (const concept of input.concepts ?? []) {
+      const text = concept.text.trim();
+      if (!text) continue;
+      const detail = this.insertRow(db, {
+        kind: "image-detail",
+        text,
+        importance: concept.importance ?? 0.3,
+        confidence: input.confidence ?? 0.7,
+        groupId: main.id,
+        createdAt: now,
+        updatedAt: now,
+      });
+      const vec = this.syncEmbed(detail.text);
+      if (vec) {
+        this.setVector(db, detail, vec);
+      } else {
+        this.queueEmbed([detail]);
+      }
+    }
+    return main.id;
+  }
+
+  /**
+   * 回想一张图：主行 + 还活着的细节概念。
+   * 已归档的概念 = 她已经忘了的细节，不返回（回想时生成图会变简单）。
+   */
+  recallImage(id: string): { main: Fact | null; details: string[]; meta: Record<string, unknown> | null } {
+    const main = this.rows.find(
+      (row) => row.id === id && row.kind === "image" && !row.archivedAt,
+    );
+    const details = this.rows
+      .filter(
+        (row) =>
+          row.kind === "image-detail" &&
+          row.groupId === id &&
+          !row.archivedAt &&
+          !row.supersededBy,
+      )
+      .map((row) => row.text);
+    let meta: Record<string, unknown> | null = null;
+    if (main?.meta) {
+      try {
+        meta = JSON.parse(main.meta) as Record<string, unknown>;
+      } catch {
+        meta = null;
+      }
+    }
+    return { main: main ? this.rowToFact(main) : null, details, meta };
+  }
+
+  /** 图像主行的图向量（同空间比较 / 还原度计算用）；没有就是编码时失败 */
+  imageVector(id: string): Float32Array | null {
+    const row = this.rows.find((r) => r.id === id && r.kind === "image");
+    return row?.embedding ?? null;
   }
 
   /**
@@ -604,7 +734,8 @@ export class MemoryStore {
 
     const scored: Array<{ row: Row; score: number }> = [];
     for (const row of this.rows) {
-      if (row.kind !== "fact" || row.supersededBy || row.archivedAt) continue;
+      // 文字事实与图像主行都参与召回；图像概念行（image-detail）随主行聚合，不单独出池
+      if ((row.kind !== "fact" && row.kind !== "image") || row.supersededBy || row.archivedAt) continue;
       const sim = queryVec && row.embedding && row.embeddingModel === this.embedder.model
         ? Math.max(0, cosine(queryVec, row.embedding))
         : jaccard(tokenize(queryText), tokenize(row.text));
@@ -682,7 +813,10 @@ export class MemoryStore {
     const stamp = now.getTime() / 1000;
     const mark = db.prepare("UPDATE memories SET archived_at = ? WHERE id = ?");
     for (const row of this.rows) {
-      if (row.kind !== "fact" || row.archivedAt) continue;
+      if (
+        (row.kind !== "fact" && row.kind !== "image" && row.kind !== "image-detail") ||
+        row.archivedAt
+      ) continue;
       const age = daysSince(toIso(row.updatedAt), now);
       // 重要的事实几乎不会忘；不重要的 60 天后归档
       const lifespanDays = 20 + row.importance * 400 + row.confidence * 60;
@@ -719,15 +853,20 @@ export class MemoryStore {
 
   private async embedIds(ids: string[]): Promise<void> {
     const db = this.open();
+    // ★ 只补算**文字**可重算的行（fact / image-detail）。
+    //   kind='image' 的主行不行：图向量在编码时用原图算好，原图已弃，
+    //   事后没有像素可补 —— 缺失就永远缺失，检索走概念文字兜底。
     const pending = this.rows.filter(
       (row) =>
         ids.includes(row.id) &&
-        row.kind === "fact" &&
+        (row.kind === "fact" || row.kind === "image-detail") &&
         (!row.embedding || row.embeddingModel !== this.embedder.model) &&
         !row.archivedAt,
     );
     if (pending.length === 0) return;
 
+    const total = pending.length;
+    let done = 0;
     for (let i = 0; i < pending.length; i += EMBED_BATCH_LIMIT) {
       const batch = pending.slice(i, i + EMBED_BATCH_LIMIT);
       try {
@@ -736,8 +875,13 @@ export class MemoryStore {
           const vec = vecs[k];
           if (vec) this.setVector(db, batch[k]!, vec);
         }
+        done += batch.length;
       } catch {
-        // 本批失败：保留 NULL，下次再补。一行失败不拖垮其余批次。
+        // 本批失败：保留旧向量/NULL，下次再补。一行失败不拖垮其余批次。
+      }
+      // 迁移期间要能看见进度（docs/feature-image-memory.md §6.4）
+      if (total > EMBED_BATCH_LIMIT && (i / EMBED_BATCH_LIMIT) % 10 === 0) {
+        console.log(`[memory] 向量补算 ${done}/${total}（${Math.round((done / total) * 100)}%）`);
       }
     }
   }
@@ -745,22 +889,37 @@ export class MemoryStore {
   /** 补齐所有缺向量 / 模型不符的行（启动时与写后都会走这里） */
   private reindexMissing(): void {
     const db = this.open();
+    const textKinds = ["fact", "image-detail"];
     if (isSyncEmbedder(this.embedder)) {
       for (const row of this.rows) {
-        if (row.kind !== "fact" || row.archivedAt) continue;
+        if (!textKinds.includes(row.kind) || row.archivedAt) continue;
         if (!row.embedding || row.embeddingModel !== this.embedder.model) {
           this.setVector(db, row, bigramVector(row.text));
         }
       }
+      this.warnMissingImageVectors();
       return;
     }
     const missing = this.rows.filter(
       (row) =>
-        row.kind === "fact" &&
+        textKinds.includes(row.kind) &&
         !row.archivedAt &&
         (!row.embedding || row.embeddingModel !== this.embedder.model),
     );
     this.queueEmbed(missing);
+    this.warnMissingImageVectors();
+  }
+
+  /** 图像主行缺图向量：编码时失败且原图已弃，补不了 —— 一次性说明，避免无声 */
+  private warnMissingImageVectors(): void {
+    const missing = this.rows.filter(
+      (row) => row.kind === "image" && !row.embedding && !row.archivedAt,
+    ).length;
+    if (missing === 0) return;
+    warnOnce(
+      `[memory] ${missing} 条图像记忆没有图向量（编码时失败，原图已弃，无法补算）。\n` +
+        "  这些记忆的检索将走概念文字兜底（语义质量降级）。",
+    );
   }
 
   /** 等所有在途的向量补算落地（会话退出前调用，别让新记忆丢向量） */

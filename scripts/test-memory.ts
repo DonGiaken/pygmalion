@@ -40,6 +40,10 @@ function stubCloudEmbedder(model: string): Embedder {
     async embed(texts: string[]): Promise<Float32Array[]> {
       return texts.map((text) => bigramVector(text));
     },
+    async embedImages(images: string[]): Promise<(Float32Array | null)[]> {
+      // 测试用 stub 不真正看图：返回 null = 云端图向量缺失的降级路径
+      return images.map(() => null);
+    },
   };
 }
 
