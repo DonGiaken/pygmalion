@@ -1131,7 +1131,11 @@ const browseMemoryDir = personaMemoryDir(PERSONA_ID);
 
 async function browseIfTime(): Promise<void> {
   try {
-    const now = new Date();
+    // ★ 与 Session 共用 PYGMALION_NOW 锚点（session.clock 同款）：
+    //   冒烟测试把时间固定到 15:00，夜里跑测试时若用真实时钟，
+    //   "她这个点基本是睡着的"会让浏览静默跳过，§14 稳定挂掉。
+    const pinned = process.env["PYGMALION_NOW"];
+    const now = pinned ? new Date(pinned) : new Date();
     const gate = shouldBrowse(browseMemoryDir, browsePersonaConfig, now);
     if (!gate.should) return; // 没到时刻：每 10 分钟检查一次，不值得刷屏
     const result = await browseOnce(llm, browseMemoryDir, browsePersonaConfig, now);
