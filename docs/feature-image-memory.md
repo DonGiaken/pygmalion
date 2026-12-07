@@ -132,7 +132,7 @@
 `embedIds()` 目前是静默的。迁移期间需要：
 
 - 每 10 批打一行进度日志：`[memory] 重嵌入 320/1200（26%）`；
-- `scripts/check-memory.ts` 加两个断言：无 NULL 向量残留、`embedding_model` 非目标模型的未归档行数；
+- 新增 `scripts/check-vector.ts`（`pnpm vectorcheck`）：未归档行的模型分布、文字行 NULL 向量（=失败）、多空间并存（=未完成）；image 主行缺图向量只提示不算失败（不可补）；
 - 迁移完成判据：`SELECT COUNT(*) FROM memories WHERE archived_at IS NULL AND embedding_model != 'Qwen/Qwen3-VL-Embedding-8B'` → 0。
 
 ### 6.5 操作清单（迁移当天）

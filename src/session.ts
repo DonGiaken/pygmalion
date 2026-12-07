@@ -771,6 +771,13 @@ export class Session {
       logUserMessage?: boolean;
       /** 这一条用户消息入聊天库的时间戳；recall 只翻比它更早的记录 */
       recallBeforeAt?: number;
+      /**
+       * 记忆抽取的输入（发图轮用）：图片的 caption 已作为图像记忆落库
+       * （kind='image'），不该再被抽成文字事实；这里只抽用户自己附带说的话。
+       * 空字符串 = 本轮没有要抽的文字（纯图），跳过抽取。
+       * 不传 = 沿用 userText（普通文字轮）。
+       */
+      extractInput?: string;
     } = {},
   ): Promise<string[]> {
     this.lastTurnSilent = false;
@@ -785,18 +792,21 @@ export class Session {
     //   回复必须基于"刚记住的事"——你刚说考驾照，她回的时候就知道。
     //   （docs/agent-architecture.md §4）
     //   失败兜底：抓异常、用上一轮的记忆与状态继续回复，绝不阻塞聊天。
-    try {
-      const extraction = await this.extractor.extract(userText, "");
-      if (extraction.facts.length > 0) {
-        this.memory.addFacts(extraction.facts);
-        this.affect = applyFactStatus(this.affect, extraction.facts, now);
+    const extractSource = options.extractInput === undefined ? userText : options.extractInput;
+    if (extractSource.trim().length > 0) {
+      try {
+        const extraction = await this.extractor.extract(extractSource, "");
+        if (extraction.facts.length > 0) {
+          this.memory.addFacts(extraction.facts);
+          this.affect = applyFactStatus(this.affect, extraction.facts, now);
+        }
+        if (extraction.moodDelta !== 0) {
+          this.affect = applyMoodDelta(this.affect, extraction.moodDelta);
+        }
+        this.save();
+      } catch {
+        traceEvent("extract-failed", {});
       }
-      if (extraction.moodDelta !== 0) {
-        this.affect = applyMoodDelta(this.affect, extraction.moodDelta);
-      }
-      this.save();
-    } catch {
-      traceEvent("extract-failed", {});
     }
 
     const config = this.persona.config;

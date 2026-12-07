@@ -12,6 +12,7 @@
     "mira": "node --experimental-strip-types scripts/mira.ts",
     "chatlog": "node --no-warnings --experimental-strip-types scripts/chatlog.ts",
     "memorycheck": "node --no-warnings --experimental-strip-types scripts/check-memory.ts",
+    "vectorcheck": "node --no-warnings --experimental-strip-types scripts/check-vector.ts",
     "vectors": "node --no-warnings --experimental-strip-types scripts/mem-vectors.ts"
   },
   "devDependencies": {

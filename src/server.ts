@@ -26,6 +26,7 @@ import type { StyledMessage } from "./style.ts";
 import { networkInterfaces } from "node:os";
 
 import { chatVision, readLlmConfig, traceEvent } from "./llm.ts";
+import { describeImage, readVisionConfig } from "./vision.ts";
 import { browseOnce, shouldBrowse } from "./life.ts";
 import { loadPersona } from "./prompt.ts";
 import { PROJECT_ROOT, dataRoot, personaMemoryDir } from "./paths.ts";
@@ -343,17 +344,62 @@ async function handleSend(req: IncomingMessage, res: ServerResponse): Promise<vo
     json(res, 202, { ok: true });
 
     enqueueTurn(async () => {
-      let described: string | null = null;
+      // ★ ① 编码（docs/feature-image-memory.md §2）：图 → 向量 + 概念清单。
+      //   向量与概念一起进图像记忆（原图不参与记忆存储）；
+      //   这轮结束图片 base64 即弃（文件本体作为聊天附件留在 uploads/，UI 显示用）。
+      const vImage = await session.memory.embedImageForMemory(img.dataUrl);
+
+      let concepts: Awaited<ReturnType<typeof describeImage>> = null;
+      // VISION_* 未配置时回退主模型（deepseek-flash 原生支持图像输入）
+      const visionCfg = readVisionConfig() ?? llm;
       try {
-        described = await chatVision(llm, img.dataUrl);
+        concepts = await describeImage(visionCfg, b64, img.mime);
       } catch (error) {
         reportProblem(`图片识别失败：${(error as Error).message}`);
       }
-      // ★ 识别失败也照常走一轮：她会如实说她没看清，而不是悄悄跳过。
-      //   带文字说明的图片（caption）也一起给她看。
-      const vision = described && described.trim() ? described.trim().slice(0, 400) : null;
-      const herView = vision
-        ? `${text ? text + "\n" : ""}（他发来一张图片，你看到的是：${vision}）`
+      // 结构化提取失败 → 旧路径的纯文本转述兜底（只有 caption，没有概念拆行）
+      if (!concepts) {
+        try {
+          const described = await chatVision(llm, img.dataUrl);
+          if (described?.trim()) {
+            concepts = {
+              objects: [],
+              palette: [],
+              mood: "",
+              composition: "",
+              caption: `他给我看过一张照片，${described.trim().slice(0, 200)}`,
+            };
+          }
+        } catch (error) {
+          reportProblem(`图片识别失败：${(error as Error).message}`);
+        }
+      }
+
+      if (concepts) {
+        // 要素 + 色彩各拆成一条概念行（细节先忘 → 回想时生成图自动失真）
+        const conceptRows = [...concepts.objects, ...concepts.palette].map(
+          (text) => ({ text }),
+        );
+        session.memory.addImageMemory({
+          caption: concepts.caption || "他给我看过一张照片",
+          concepts: conceptRows,
+          vImage,
+          meta: {
+            mood: concepts.mood,
+            composition: concepts.composition,
+            palette: concepts.palette,
+            bytes: b64.length,
+            mime: img.mime,
+          },
+        });
+      }
+
+      // ② 她这轮的"看到"：caption 去掉主语前缀更自然
+      const viewCaption = concepts?.caption
+        ? concepts.caption.replace(/^他给我看过一张照片[，,]\s*/, "")
+        : null;
+      const herView = viewCaption
+        ? `${text ? text + "\n" : ""}（他发来一张图片，你看到的是：${viewCaption}）`
         : `${text ? text + "\n" : ""}（他发来一张图片，但你没能看清里面是什么）`;
       lastUserText = herView;
       try {
@@ -361,6 +407,8 @@ async function handleSend(req: IncomingMessage, res: ServerResponse): Promise<vo
           messageId: clientId,
           logUserMessage: false, // 图片消息已经记过了，别再记一遍
           recallBeforeAt: logged?.createdAt,
+          // caption 已作为图像记忆落库，这里只抽用户自己附带说的话（纯图则不抽）
+          extractInput: text,
         });
         if (messages.length === 0) {
           sending = false;

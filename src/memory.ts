@@ -628,6 +628,35 @@ export class MemoryStore {
   }
 
   /**
+   * 图 → 记忆向量（编码路径，只在收到图的那一轮调用）。
+   *
+   * ★ 原图只在请求内存留，编码后即弃：所以这里失败几乎等于永久缺失，
+   *   请求内重试一次；4xx（当前 EMBED_MODEL 不是多模态模型）不重试，
+   *   直接放弃并一次性说明 —— 换 Qwen3-VL-Embedding 后下次发图自动恢复。
+   */
+  async embedImageForMemory(dataUrl: string): Promise<Float32Array | null> {
+    if (isSyncEmbedder(this.embedder)) return null; // 本地兜底看不懂图
+    let lastError = "";
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const [vec] = await this.embedder.embedImages([dataUrl]);
+        return vec ?? null;
+      } catch (error) {
+        lastError = (error as Error).message;
+        const status = /失败 (\d{3})/.exec(lastError)?.[1];
+        if (status && status.startsWith("4")) break; // 模型不支持图输入，重试无意义
+      }
+    }
+    if (lastError.includes("失败 4")) {
+      warnOnce(
+        `[memory] 图向量编码失败：当前 EMBED_MODEL 可能不支持图像输入（需要多模态模型，` +
+          `如 Qwen/Qwen3-VL-Embedding-8B）。\n  图像记忆仍会落库，检索走概念文字兜底。`,
+      );
+    }
+    return null;
+  }
+
+  /**
    * 文本 vs 已有记忆的相似度：
    * 两端都有同模型向量 → 余弦；否则 → Jaccard（降级）。
    */

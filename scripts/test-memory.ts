@@ -246,6 +246,41 @@ console.log("\n── 云端模式：写后异步补算 + 失败降级 ──");
   rmSync(dir, { recursive: true, force: true });
 }
 
+// ---------------------------------------------------------------- 图像记忆
+
+console.log("\n── 图像记忆：主行 + 概念行、回想聚合、参与检索 ──");
+{
+  const { store, dir } = fresh();
+  const id = store.addImageMemory({
+    caption: "他给我看过一张照片，橘猫蹲在窗台上",
+    concepts: [{ text: "橘猫" }, { text: "窗台" }, { text: "夕阳" }],
+    meta: { mood: "安静" },
+  });
+
+  const recall = store.recallImage(id);
+  eq("主行能回想", recall.main?.text.includes("橘猫"), true);
+  eq("概念全在（没被归档前）", recall.details.length, 3);
+  eq("meta 可读回", recall.meta?.["mood"], "安静");
+
+  // 图像主行参与检索（与文字事实同池）
+  store.addFacts([{ text: "他最近在练吉他" }]);
+  const imgHit = store.retrieve("你发我的那张猫的照片", 3, new Date("2026-11-24T15:00:00Z"));
+  eq("图记忆可被语义检索", imgHit.some((f) => f.id === id), true);
+  // 概念行不单独出池
+  eq("概念行不单独进检索结果", imgHit.some((f) => f.text === "夕阳"), false);
+
+  // 遗忘覆盖新 kind：细节行 importance 低 → 先归档；主行后归档。
+  // 细节寿命 ≈182 天、主行 ≈302 天（行创建于真实当前时间，按相对天数挑日期）
+  store.applyForgetting(new Date(Date.now() + 200 * 86_400_000));
+  const recall2 = store.recallImage(id);
+  eq("细节先忘（回想剩 0/3 条概念）", recall2.details.length, 0);
+  eq("主行还在（核心后忘）", recall2.main !== null, true);
+  // 再往后：主行也归档 = 她彻底忘了这张图
+  store.applyForgetting(new Date(Date.now() + 330 * 86_400_000));
+  eq("主行最终也归档", store.recallImage(id).main, null);
+  rmSync(dir, { recursive: true, force: true });
+}
+
 console.log(`\n════════════════════════════`);
 console.log(`  通过 ${pass} · 失败 ${fail}`);
 if (fail > 0) process.exitCode = 1;
