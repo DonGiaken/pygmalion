@@ -291,6 +291,59 @@ texts=[m.get('text','') for m in d.get('messages',[])]
 sys.exit(0 if '排队测试第一条' in texts and '排队测试第二条' in texts else 1)
 EOF
 
+# ★ 图片消息：文件落盘 + 视觉转述（mock 返回固定描述"一只猫"）。
+#   deepseek-flash 原生视觉；这里验证整条链路（202 → 图片入记录 → 文件可访问 → 转述进她上下文）。
+PNG_B64="iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+CODE="$(curl -s -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:$WEB_PORT/api/send" \
+  -H 'Content-Type: application/json' \
+  -d "{\"text\":\"\",\"clientId\":\"img-1\",\"image\":{\"dataUrl\":\"data:image/png;base64,$PNG_B64\",\"name\":\"cat.png\"}}")"
+check "发图片立即返回 202" "$CODE" "202"
+
+CODE="$(curl -s -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:$WEB_PORT/api/send" \
+  -H 'Content-Type: application/json' \
+  -d '{"text":"","clientId":"img-bad","image":{"dataUrl":"data:text/plain;base64,aGk="}}')"
+check "非图片 dataURL 被拒绝" "$CODE" "400"
+
+for _ in $(seq 1 100); do
+  curl -s "http://127.0.0.1:$WEB_PORT/api/since?after=0" -o "$SINCE_FILE" 2>/dev/null
+  python3 -c "
+import json,sys
+d=json.load(open('$SINCE_FILE'))
+sys.exit(0 if any(m.get('type')=='image' for m in d.get('messages',[])) else 1)" 2>/dev/null && break
+  sleep 0.25
+done
+python3 - <<'EOF' && ok "轮询能拿到图片消息" || bad "轮询没拿到图片消息"
+import json,sys
+d=json.load(open('/tmp/pygmalion-smoke-since.json'))
+sys.exit(0 if any(m.get('type')=='image' for m in d.get('messages',[])) else 1)
+EOF
+
+# 图片文件落盘且能访问
+IMG="$(python3 -c "
+import json
+d=json.load(open('/tmp/pygmalion-smoke-since.json'))
+for m in d['messages']:
+    if m.get('type')=='image': print(m['text']); break
+")"
+if [ -n "$IMG" ]; then
+  CODE="$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$WEB_PORT/$IMG")"
+  check "图片文件可访问" "$CODE" "200"
+else
+  bad "图片文件可访问" "没拿到图片路径"
+fi
+
+# 视觉转述调用发生了，且转述文字进了她的上下文（她可能选择沉默，不强求回复）
+for _ in $(seq 1 100); do
+  grep -q "vision" /tmp/pygmalion-smoke-mock.log 2>/dev/null && break
+  sleep 0.25
+done
+grep -q "vision" /tmp/pygmalion-smoke-mock.log && ok "图片转述调用发生了" || bad "图片转述调用没发生"
+for _ in $(seq 1 100); do
+  grep -rq "他发来一张图片" "$DUMP" 2>/dev/null && break
+  sleep 0.25
+done
+grep -rq "他发来一张图片" "$DUMP" 2>/dev/null && ok "转述文字进了她的上下文" || bad "转述文字没进她的上下文"
+
 # 状态接口正常
 curl -s "http://127.0.0.1:$WEB_PORT/api/state" | grep -q '"state"' && ok "状态接口正常" || bad "状态接口异常"
 

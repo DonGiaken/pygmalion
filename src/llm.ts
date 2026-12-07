@@ -286,3 +286,80 @@ export async function chatWithTools(
   traceLine({ event: "res", seq, kind: "chat-main", ...result });
   return result;
 }
+
+/**
+ * 图片转述 —— 把一张图片变成她"看得到"的文字。
+ *
+ * ★ deepseek-flash 原生支持图像输入（OpenAI 兼容的 content 块数组格式），
+ *   见 https://api-docs.deepseek.com/zh-cn/guides/vision/。
+ *   用同一份 LLM 配置，不需要额外的视觉服务。
+ *
+ * ★ 为什么要转述而不是把图直接塞进她的上下文：
+ *   她的记忆、窗口、抽取、recall 全是文本管线；转述成一句话
+ *   （"他发来一张图片，你看到的是：…"）后这些机制原样工作，
+ *   而且只花一次低细节（detail=low，512×512）的调用。
+ */
+export async function chatVision(config: LlmConfig, dataUrl: string): Promise<string> {
+  const url = `${config.baseUrl.replace(/\/+$/, "")}/chat/completions`;
+
+  const body = {
+    model: config.model,
+    messages: [
+      {
+        role: "system",
+        content:
+          "图片转述：把这张图片里有什么、写了什么字、什么气氛，用两三句话讲清楚，" +
+          "像真人刚看了一眼那样自然。不要评价，不要建议，不要问问题。",
+      },
+      {
+        role: "user",
+        content: [{ type: "image_url", image_url: { url: dataUrl, detail: "low" } }],
+      },
+    ],
+    temperature: 0.7,
+    ...thinkingParam(config.model),
+  };
+  const seq = ++traceSeq;
+  traceLine({
+    event: "req",
+    seq,
+    kind: "vision",
+    url,
+    model: config.model,
+    messages: [{ role: "system", content: "（图片转述，image_url 省略）" }],
+  });
+
+  const response = await fetch(url, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${config.apiKey}`,
+    },
+    body: JSON.stringify(body),
+  });
+
+  if (!response.ok) {
+    const errBody = await response.text().catch(() => "");
+    traceLine({
+      event: "err",
+      seq,
+      kind: "vision",
+      error: `HTTP ${response.status} ${response.statusText}`,
+      detail: errBody.slice(0, 500),
+    });
+    throw new Error(
+      `图片识别失败 ${response.status} ${response.statusText}\n${errBody.slice(0, 500)}`,
+    );
+  }
+
+  const data = (await response.json()) as {
+    choices?: Array<{ message?: { content?: string } }>;
+  };
+  const content = data.choices?.[0]?.message?.content;
+  if (typeof content !== "string" || !content.trim()) {
+    traceLine({ event: "err", seq, kind: "vision", error: "响应里没有内容" });
+    throw new Error("图片识别没有返回内容");
+  }
+  traceLine({ event: "res", seq, kind: "vision", content });
+  return content;
+}

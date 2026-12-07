@@ -123,6 +123,10 @@ const server = createServer((req, res) => {
       // ★ 生活时刻：B 站浏览的印象压缩。返回固定印象，保持确定性。
       kind = "browse";
       content = '[{"what":"有人在认真怀念小时候的游戏","feel":0.3,"intensity":0.4}]';
+    } else if (system.includes("图片转述")) {
+      // ★ 图片转述：返回固定描述，保持确定性（不消耗 chat 队列）
+      kind = "vision";
+      content = "一张测试图片：上面有一只猫，背景是阳台。";
     } else if (system.includes("自我描述")) {
       kind = "narrative";
       content = "最近话少了一些。\n他没再提那件事，我也没问。\n其实有点在意。\n就这样吧。";

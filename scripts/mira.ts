@@ -141,7 +141,7 @@ const COMMANDS: Record<string, Command> = {
   },
   pagetest: {
     script: "test-page.mjs",
-    summary: "页面脚本运行测试（14 项）：白屏 / 立刻显示 / 按 id 去重 / 任何时候都能发送 / seq 游标 / 两间房",
+    summary: "页面脚本运行测试（24 项）：白屏 / 立刻显示 / 按 id 去重 / 任何时候都能发送 / seq 游标 / 两间房 / 发图片",
     note: "用 DOM 桩子真跑一遍页面脚本；不需要浏览器和服务器",
   },
   recalltest: {

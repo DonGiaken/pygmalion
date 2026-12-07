@@ -73,10 +73,13 @@ function boot(search = "") {
     input: new El("input"),
     send: new El("button"),
     typing: new El("div"),
+    pic: new El("button"),
+    picInput: new El("input"),
   };
   for (const [k, v] of Object.entries(inputs)) els.set(k, v);
 
   const bubbles = [];
+  const created = [];
   const doc = {
     getElementById: (id) => {
       if (!els.has(id)) els.set(id, new El("div"));
@@ -84,6 +87,7 @@ function boot(search = "") {
     },
     createElement: (t) => {
       const el = new El(t);
+      created.push(el);
       const origAppend = el.appendChild.bind(el);
       el.appendChild = (c) => {
         if (c instanceof El && c._cls === "bubble") bubbles.push(c._text);
@@ -98,8 +102,16 @@ function boot(search = "") {
   };
 
   // 服务器返回什么，由测试控制
-  const state = { history: [], since: { messages: [], typing: false, problem: null }, urls: [] };
+  const state = { history: [], since: { messages: [], typing: false, problem: null }, urls: [], created };
   const posts = [];
+
+  // 选图用的 FileReader 桩子：readAsDataURL 立刻回填结果并触发 onload
+  globalThis.FileReader = class {
+    readAsDataURL(file) {
+      this.result = "data:image/png;base64,AAA";
+      if (this.onload) this.onload();
+    }
+  };
 
   const fetchStub = async (url, opts = {}) => {
     // 前端现在用相对路径（api/...），去斜杠后统一匹配
@@ -341,6 +353,51 @@ console.log("\n── 她的房间默认取主会话 ──");
   const sinceUrl = b.state.urls.find((u) => u.startsWith("api/since"));
   if (sinceUrl && sinceUrl.includes("conv=main")) ok("轮询取主会话（conv=main）");
   else bad("轮询取主会话", JSON.stringify(sinceUrl));
+}
+
+console.log("\n── 图片：选图立刻显示并上传 ──");
+{
+  const b = boot();
+  new Function(b.js)();
+  await new Promise((r) => setTimeout(r, 50));
+
+  const fileInput = b.inputs.picInput;
+  if (!fileInput.handlers["change"]) bad("页面有图片选择框", "没找到");
+  else {
+    fileInput.files = [{ size: 100, name: "cat.png" }];
+    for (const fn of fileInput.handlers["change"] || []) await fn();
+    await new Promise((r) => setTimeout(r, 30));
+
+    const imgPost = b.posts.find((p) => p.image && p.image.dataUrl);
+    if (imgPost && String(imgPost.image.dataUrl).startsWith("data:image")) ok("选图后立即发送带 image 的请求");
+    else bad("选图后立即发送带 image 的请求", JSON.stringify(b.posts));
+    if (imgPost && imgPost.mode === "virgo") ok("图片请求也带房间信息");
+    else bad("图片请求也带房间信息", JSON.stringify(imgPost));
+
+    const imgs = b.state.created.filter((el) => el.tag === "img");
+    if (imgs.length >= 1) ok("图片立刻显示在气泡里");
+    else bad("图片立刻显示在气泡里", "没有 img 元素");
+
+    // 超过 12MB 的图拒绝上传
+    const before = b.posts.length;
+    fileInput.files = [{ size: 20 * 1024 * 1024, name: "big.png" }];
+    for (const fn of fileInput.handlers["change"] || []) await fn();
+    await new Promise((r) => setTimeout(r, 20));
+    if (b.posts.length === before) ok("超过 12MB 的图不发送");
+    else bad("超过 12MB 的图不发送", JSON.stringify(b.posts.slice(before)));
+
+    // 轮询/历史拉回来的图片消息按 uploads 路径渲染
+    b.state.since = {
+      messages: [{ id: "im1", at: 6000, seq: 20, self: false, text: "uploads/abc.png", type: "image" }],
+      typing: false,
+      problem: null,
+    };
+    for (const { fn } of globalThis.__intervals) await fn();
+    await new Promise((r) => setTimeout(r, 20));
+    const polled = b.state.created.find((el) => el.tag === "img" && el.src === "uploads/abc.png");
+    if (polled) ok("轮询到的图片消息按 uploads 路径渲染");
+    else bad("轮询到的图片消息按 uploads 路径渲染", "没找到");
+  }
 }
 
 console.log(`\n════════════════════════════`);

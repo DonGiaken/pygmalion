@@ -167,6 +167,28 @@
     display: grid;
     place-items: center;
   }
+  #pic {
+    flex: 0 0 auto;
+    width: 38px; height: 38px;
+    border-radius: 50%;
+    border: 1px solid var(--line);
+    background: var(--bg-soft);
+    color: var(--text);
+    font-size: 16px;
+    cursor: pointer;
+    display: grid;
+    place-items: center;
+  }
+  #pic:active { background: #2b2b30; }
+
+  /* ── 图片消息 ── */
+  .img-bubble {
+    max-width: 68%;
+    max-height: 45vh;
+    border-radius: 14px;
+    display: block;
+    animation: pop .18s ease-out;
+  }
 
   /* ── 状态面板 ── */
   #panel {
@@ -221,6 +243,8 @@
 <div id="typing"><i></i><i></i><i></i></div>
 
 <footer>
+  <button id="pic" title="发图片" aria-label="发图片">🖼</button>
+  <input type="file" id="picInput" accept="image/png,image/jpeg,image/gif,image/webp" hidden>
   <textarea id="input" rows="1" placeholder="说点什么" enterkeyhint="send"></textarea>
   <button id="send" aria-label="发送">↑</button>
 </footer>
@@ -270,6 +294,65 @@
     el.textContent = text;
     log.appendChild(el);
     scroll();
+  }
+
+  /**
+   * 图片气泡。
+   *
+   * ★ 两种来源：本地刚选的图（dataURL 直接显示）；
+   *   历史/别的设备发来的图（src 是服务端的 "uploads/<name>" 路径）。
+   */
+  function addImageBubble(src, role) {
+    const row = document.createElement("div");
+    row.className = "row " + role;
+    const img = document.createElement("img");
+    img.className = "img-bubble";
+    img.src = src;
+    img.alt = "";
+    row.appendChild(img);
+    log.appendChild(row);
+    scroll();
+    return row;
+  }
+
+  // ── 图片输入 ──
+  const picBtn = document.getElementById("pic");
+  const picInput = document.getElementById("picInput");
+  picBtn.addEventListener("click", () => picInput.click());
+  picInput.addEventListener("change", () => {
+    const file = picInput.files && picInput.files[0];
+    picInput.value = "";   // 同一张图再选一次也能触发 change
+    if (!file) return;
+    if (file.size > 12 * 1024 * 1024) {
+      addSys("图片太大了（最多 12MB）", true);
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = () => void sendImage(String(reader.result), file.name);
+    reader.readAsDataURL(file);
+  });
+
+  async function sendImage(dataUrl, name) {
+    // ★ 和发文字同一套：本地立刻显示，带 id，轮询按 id 去重
+    const clientId = newId();
+    const myRow = addImageBubble(dataUrl, "user");
+    seen.add(clientId);
+    try {
+      const res = await fetch("api/send", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text: "", mode, clientId, image: { dataUrl, name } }),
+      });
+      void poll();
+      if (!res.ok && res.status !== 202) {
+        const body = await res.json().catch(() => ({}));
+        addSys(body.error || ("图片发送失败 " + res.status), true);
+      }
+    } catch (e) {
+      seen.delete(clientId);
+      myRow.remove();
+      addSys("图片发送失败：" + e.message, true);
+    }
   }
 
   // ── 输入 ──
@@ -485,7 +568,8 @@ async function poll() {
       if (seen.has(m.id)) continue;   // ← 渲染过就不再画
       seen.add(m.id);
 
-      addBubble(m.text, m.self ? "agent" : "user");
+      if (m.type === "image") addImageBubble(m.text, m.self ? "agent" : "user");
+      else addBubble(m.text, m.self ? "agent" : "user");
       // 照见（镜子式提醒）只在她的房间出现
       if (m.self && mode === "virgo") {
         turnCount++;
@@ -538,6 +622,7 @@ setInterval(poll, 1000);
       nameEl.textContent = "镜子";
       meta.innerHTML = "";
       document.getElementById("toggle").style.display = "none";
+      picBtn.style.display = "none";   // 镜子还看不了图片
       addSys("这里是镜子：她用你的方式说话。");
     }
 
@@ -567,6 +652,17 @@ setInterval(poll, 1000);
       // 一次性渲染（历史在最前，所以 prepend 到 log 顶部）
       const frag = document.createDocumentFragment();
       for (const m of msgs) {
+        if (m.type === "image") {
+          const row = document.createElement("div");
+          row.className = "row " + (m.self ? "agent" : "user");
+          const img = document.createElement("img");
+          img.className = "img-bubble";
+          img.src = m.text;   // "uploads/<name>"
+          img.alt = "";
+          row.appendChild(img);
+          frag.appendChild(row);
+          continue;
+        }
         const row = document.createElement("div");
         row.className = "row " + (m.self ? "agent" : "user");
         const b = document.createElement("div");

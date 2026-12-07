@@ -11,9 +11,10 @@
  *   - 她的多条消息按真人节奏逐条推送（复用 src/session.ts 的延迟函数）
  */
 
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { join } from "node:path";
+import { randomUUID } from "node:crypto";
 
 import { ChatLog } from "./chatlog/index.ts";
 import { chatlogPath } from "./paths.ts";
@@ -24,10 +25,10 @@ import { buildMiraProfile, generateAsMira, sampleNoPunct, sampleTargetChars } fr
 import type { StyledMessage } from "./style.ts";
 import { networkInterfaces } from "node:os";
 
-import { readLlmConfig, traceEvent } from "./llm.ts";
+import { chatVision, readLlmConfig, traceEvent } from "./llm.ts";
 import { browseOnce, shouldBrowse } from "./life.ts";
 import { loadPersona } from "./prompt.ts";
-import { PROJECT_ROOT, personaMemoryDir } from "./paths.ts";
+import { PROJECT_ROOT, dataRoot, personaMemoryDir } from "./paths.ts";
 import {
   Session,
   interMessageDelayMs,
@@ -40,6 +41,42 @@ const HOST = process.env["PYGMALION_HOST"] ?? "127.0.0.1";
 const SIMULATE_DELAY = (process.env["PYGMALION_DELAY"] ?? "1") !== "0";
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+// ---------------------------------------------------------------- 图片
+//
+// ★ 用户能发图片：文件落盘到数据根的 uploads/，聊天库记 type=image、
+//   内容是可访问路径；她"看"图靠 deepseek-flash 原生视觉转述成文字
+//   （见 src/llm.ts 的 chatVision）。转述文本走她的正常管线。
+
+const UPLOADS_DIR = join(dataRoot(), "uploads");
+
+/** 单张图片上限：12 MiB（base64 之后也在接口的 48 MiB 请求体限制内） */
+const MAX_IMAGE_BYTES = 12 * 1024 * 1024;
+
+const IMAGE_EXT: Record<string, string> = {
+  "image/jpeg": "jpg",
+  "image/png": "png",
+  "image/gif": "gif",
+  "image/webp": "webp",
+};
+
+/** 校验并解析前端传来的图片 dataURL；非法返回 null */
+function parseImage(
+  raw: { dataUrl?: unknown; name?: unknown } | null | undefined,
+): { dataUrl: string; mime: string; name: string } | null {
+  if (!raw || typeof raw !== "object") return null;
+  const dataUrl = typeof raw.dataUrl === "string" ? raw.dataUrl : "";
+  const match = /^data:(image\/[a-z0-9.+-]+);base64,/.exec(dataUrl);
+  if (!match || !IMAGE_EXT[match[1]!]) return null;
+  const b64 = dataUrl.slice(match[0].length);
+  const bytes = Math.floor((b64.length * 3) / 4);
+  if (bytes > MAX_IMAGE_BYTES) return null;
+  const name =
+    typeof raw.name === "string" && raw.name.trim()
+      ? raw.name.trim().slice(0, 64)
+      : "image";
+  return { dataUrl, mime: match[1]!, name };
+}
 
 // ---------------------------------------------------------------- 出站状态
 //
@@ -209,24 +246,44 @@ async function handleSend(req: IncomingMessage, res: ServerResponse): Promise<vo
    *   前端生成 id 之后，认自己那句就是一次 Set 查找。
    */
   let clientId: string | null = null;
+  let image: { dataUrl: string; mime: string; name: string } | null = null;
+  let imageInvalid = false;
   try {
-    const body = JSON.parse(raw) as { text?: unknown; mode?: unknown; clientId?: unknown };
+    const body = JSON.parse(raw) as {
+      text?: unknown;
+      mode?: unknown;
+      clientId?: unknown;
+      image?: unknown;
+    };
     text = String(body.text ?? "").trim();
     mode = String(body.mode ?? "virgo");
     const cid = typeof body.clientId === "string" ? body.clientId.trim() : "";
     clientId = cid.length > 0 && cid.length <= 64 ? cid : null;
+    if (body.image !== undefined && body.image !== null) {
+      const parsed = parseImage(body.image as { dataUrl?: unknown; name?: unknown });
+      if (parsed) image = parsed;
+      else imageInvalid = true;
+    }
   } catch {
     json(res, 400, { error: "请求体不是合法 JSON" });
     return;
   }
 
-  if (!text) {
+  if (imageInvalid) {
+    json(res, 400, { error: "图片无效或超过 12MB（支持 JPEG / PNG / GIF / WebP）" });
+    return;
+  }
+  if (!text && !image) {
     json(res, 400, { error: "空消息" });
     return;
   }
 
   // ── 镜子模式：用你自己的说话方式回应你 ──
   if (mode === "mira") {
+    if (image) {
+      json(res, 400, { error: "镜子还看不了图片" });
+      return;
+    }
     const mira = loadMira();
     if (!mira.ready) {
       json(res, 200, { ok: false, reason: mira.reason });
@@ -259,6 +316,62 @@ async function handleSend(req: IncomingMessage, res: ServerResponse): Promise<vo
           });
         }
       } catch (error) {
+        reportProblem((error as Error).message);
+      }
+    });
+    return;
+  }
+
+  // ── 图片消息：落盘 + 视觉转述，她"看"的是转述文字 ──
+  if (image) {
+    const img = image;
+    mkdirSync(UPLOADS_DIR, { recursive: true });
+    const b64 = img.dataUrl.slice(img.dataUrl.indexOf(";base64,") + 8);
+    const fileName = `${randomUUID()}.${IMAGE_EXT[img.mime]}`;
+    writeFileSync(join(UPLOADS_DIR, fileName), Buffer.from(b64, "base64"));
+
+    // 聊天库记 type=image，内容是可访问路径 —— 文字描述只进她的上下文
+    const logged = chatlog.appendMessage({
+      ...(clientId ? { id: clientId } : {}),
+      conversationId: CHATLOG_CONV,
+      senderId: chUser.id,
+      content: `uploads/${fileName}`,
+      type: "image",
+    });
+
+    lastUserTypingAt = 0;
+    json(res, 202, { ok: true });
+
+    enqueueTurn(async () => {
+      let described: string | null = null;
+      try {
+        described = await chatVision(llm, img.dataUrl);
+      } catch (error) {
+        reportProblem(`图片识别失败：${(error as Error).message}`);
+      }
+      // ★ 识别失败也照常走一轮：她会如实说她没看清，而不是悄悄跳过。
+      //   带文字说明的图片（caption）也一起给她看。
+      const vision = described && described.trim() ? described.trim().slice(0, 400) : null;
+      const herView = vision
+        ? `${text ? text + "\n" : ""}（他发来一张图片，你看到的是：${vision}）`
+        : `${text ? text + "\n" : ""}（他发来一张图片，但你没能看清里面是什么）`;
+      lastUserText = herView;
+      try {
+        const messages = await session.respond(herView, {
+          messageId: clientId,
+          logUserMessage: false, // 图片消息已经记过了，别再记一遍
+          recallBeforeAt: logged?.createdAt,
+        });
+        if (messages.length === 0) {
+          sending = false;
+          if (session.lastTurnSilent) return;
+          reportProblem("她这次没有输出");
+          return;
+        }
+        await pushMessages(messages);
+        traceEvent("sent", { messages });
+      } catch (error) {
+        sending = false;
         reportProblem((error as Error).message);
       }
     });
@@ -682,6 +795,37 @@ const server = createServer((req, res) => {
     return;
   }
 
+  // 图片文件：聊天库里的 image 消息内容形如 "uploads/<name>"
+  if (req.method === "GET" && url.pathname.startsWith("/uploads/")) {
+    const name = url.pathname.slice("/uploads/".length);
+    // 只允许纯文件名，杜绝路径穿越
+    if (!name || name.includes("/") || name.includes("..") || name.includes("\\")) {
+      res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
+      res.end("404");
+      return;
+    }
+    const file = join(UPLOADS_DIR, name);
+    if (!existsSync(file)) {
+      res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
+      res.end("404");
+      return;
+    }
+    const ext = name.split(".").pop()?.toLowerCase() ?? "";
+    const mime =
+      ext === "png" ? "image/png"
+      : ext === "gif" ? "image/gif"
+      : ext === "webp" ? "image/webp"
+      : "image/jpeg";
+    const buf = readFileSync(file);
+    res.writeHead(200, {
+      "Content-Type": mime,
+      "Content-Length": buf.length,
+      "Cache-Control": "public, max-age=31536000, immutable",
+    });
+    res.end(buf);
+    return;
+  }
+
   if (req.method === "GET" && url.pathname === "/api/history") {
     // ★ 界面显示**全部**历史；但她只看到窗口内的那些（HISTORY_REPLAY）。
     //   这是两件事，不要混。
@@ -706,6 +850,7 @@ const server = createServer((req, res) => {
         seq: m.seq,
         self: m.senderId === chVirgo.id,
         text: m.content,
+        type: m.type,
       })),
     });
     return;
@@ -733,6 +878,7 @@ const server = createServer((req, res) => {
         seq: m.seq,
         self: m.senderId === chVirgo.id,
         text: m.content,
+        type: m.type,
       })),
       typing: sending || session.isBusy || queuedTurns > 0,
       // 失败要让界面看见，否则"发了没回"变成无声的黑洞
