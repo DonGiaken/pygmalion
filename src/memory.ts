@@ -119,6 +119,10 @@ const SIM_MERGE = 0.92;
 const SIM_CONFLICT = 0.65;
 const JAC_MERGE = 0.85;
 const JAC_CONFLICT = 0.5;
+/** 联觉链接（降级路径 Jaccard）：比改口阈值松 —— 沾点边就"眼前闪过" */
+const LINK_JAC = 0.3;
+/** 每条记忆最多带几条联觉联想（避免资料块膨胀） */
+const LINK_LIMIT = 3;
 
 // ---------------------------------------------------------------- 存储行
 
@@ -176,6 +180,25 @@ CREATE INDEX IF NOT EXISTS memories_live ON memories(kind, archived_at);
 CREATE INDEX IF NOT EXISTS memories_group ON memories(group_id);
 `;
 
+/**
+ * 联觉链接表：文字事实 ↔ 图像记忆的关联（docs/feature-image-memory.md §10）。
+ * a_id 恒为 fact、b_id 恒为 image（一对一条，kind 固定 'fact-image'）。
+ */
+const LINKS_DDL = `
+CREATE TABLE IF NOT EXISTS memory_links (
+  a_id TEXT NOT NULL,
+  b_id TEXT NOT NULL,
+  strength REAL NOT NULL DEFAULT 0,
+  kind TEXT NOT NULL DEFAULT 'fact-image',
+  created_at REAL NOT NULL,
+  last_accessed_at REAL,
+  access_count INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (a_id, b_id)
+);
+CREATE INDEX IF NOT EXISTS memory_links_a ON memory_links(a_id);
+CREATE INDEX IF NOT EXISTS memory_links_b ON memory_links(b_id);
+`;
+
 export interface NewFactInput {
   text: string;
   confidence?: number;
@@ -226,6 +249,8 @@ export class MemoryStore {
   private embedChain: Promise<void> = Promise.resolve();
   private lastQueryText = "";
   private lastQueryVec: Float32Array | null = null;
+  /** 联觉链接（fact ↔ image），内存镜像，写时同步 */
+  private linkRows: Array<{ aId: string; bId: string; strength: number }> = [];
 
   constructor(dir: string, embedder?: Embedder) {
     this.dir = dir;
@@ -244,6 +269,7 @@ export class MemoryStore {
     db.exec("PRAGMA journal_mode=WAL");
     db.exec("PRAGMA busy_timeout=5000");
     db.exec(DDL);
+    db.exec(LINKS_DDL);
     // 旧库升级：memories 表新增 meta / group_id 两列（图像记忆）。
     // 新库的 CREATE TABLE 已含这两列，ALTER 报 duplicate column —— 幂等吞掉。
     for (const stmt of [
@@ -269,6 +295,7 @@ export class MemoryStore {
     const db = this.open();
     this.migrateLegacyFacts(db);
     this.rows = this.readRows(db);
+    this.linkRows = this.readLinks(db);
     // 缺向量 / 模型不符的行（上次云端失败、换过 EMBED_MODEL）在这里补齐
     this.reindexMissing();
   }
@@ -471,6 +498,7 @@ export class MemoryStore {
     let added = 0;
     let merged = 0;
     const now = Date.now() / 1000;
+    const addedIds: string[] = [];
 
     for (const input of inputs) {
       const text = input.text.trim();
@@ -527,8 +555,12 @@ export class MemoryStore {
       } else {
         this.queueEmbed([row]);
       }
+      addedIds.push(row.id);
       added++;
     }
+
+    // 联觉：新事实自动关联最相关的图像记忆
+    for (const id of addedIds) this.linkFactToImages(id);
 
     return { added, merged };
   }
@@ -590,6 +622,8 @@ export class MemoryStore {
         this.queueEmbed([detail]);
       }
     }
+    // 联觉：新图自动关联最相关的文字事实
+    this.linkImageToFacts(main.id);
     return main.id;
   }
 
@@ -643,6 +677,133 @@ export class MemoryStore {
       }
     }
     return null;
+  }
+
+  // ------------------------------------------------------------ 联觉链接
+
+  /**
+   * 文字事实 ↔ 图像记忆的关联（docs/feature-image-memory.md §10）。
+   *
+   * 人类回忆是跨感官的：说到"团子"会闪过它蹲在窗台的照片，
+   * 想起那张照片又会带出"他住在上海"。链接在写入时自动建立：
+   *   - 新图落库 → 找最相关的 3 条事实
+   *   - 新事实落库 → 找最相关的 3 张图
+   * 相似度同空间用余弦（阈值 SIM_CONFLICT），向量缺失回退 Jaccard（阈值 LINK_JAC）。
+   */
+
+  private readLinks(db: DatabaseSync): Array<{ aId: string; bId: string; strength: number }> {
+    const rows = db
+      .prepare("SELECT a_id, b_id, strength FROM memory_links")
+      .all() as Array<{ a_id: string; b_id: string; strength: number }>;
+    return rows.map((r) => ({ aId: String(r.a_id), bId: String(r.b_id), strength: Number(r.strength) }));
+  }
+
+  private insertLink(db: DatabaseSync, factId: string, imageId: string, strength: number): void {
+    db.prepare(
+      "INSERT INTO memory_links (a_id, b_id, strength, kind, created_at) " +
+        "VALUES (?, ?, ?, 'fact-image', ?) " +
+        "ON CONFLICT(a_id, b_id) DO UPDATE SET strength = MAX(strength, excluded.strength)",
+    ).run(factId, imageId, strength, Date.now() / 1000);
+    const existing = this.linkRows.find((l) => l.aId === factId && l.bId === imageId);
+    if (existing) existing.strength = Math.max(existing.strength, strength);
+    else this.linkRows.push({ aId: factId, bId: imageId, strength });
+  }
+
+  /** 图行 ↔ 事实行的相似度：同空间余弦，否则 Jaccard（与检索同一降级链） */
+  private crossSim(image: Row, fact: Row): number {
+    if (image.embedding && fact.embedding && image.embeddingModel === fact.embeddingModel) {
+      return Math.max(0, cosine(image.embedding, fact.embedding));
+    }
+    return jaccard(tokenize(image.text), tokenize(fact.text));
+  }
+
+  private linkMin(image: Row, fact: Row): number {
+    const sameSpace = image.embedding && fact.embedding && image.embeddingModel === fact.embeddingModel;
+    return sameSpace ? SIM_CONFLICT : LINK_JAC;
+  }
+
+  /** 一张图 → 最相关的事实（最多 LINK_LIMIT 条）。返回建立的链接数 */
+  linkImageToFacts(imageId: string): number {
+    const db = this.open();
+    const image = this.rows.find((r) => r.id === imageId && r.kind === "image" && !r.archivedAt);
+    if (!image) return 0;
+    const sims: Array<{ fact: Row; sim: number }> = [];
+    for (const fact of this.rows) {
+      if (fact.kind !== "fact" || fact.supersededBy || fact.archivedAt) continue;
+      const sim = this.crossSim(image, fact);
+      if (sim >= this.linkMin(image, fact)) sims.push({ fact, sim });
+    }
+    sims.sort((a, b) => b.sim - a.sim);
+    let n = 0;
+    for (const { fact, sim } of sims.slice(0, LINK_LIMIT)) {
+      this.insertLink(db, fact.id, imageId, sim);
+      n++;
+    }
+    return n;
+  }
+
+  /** 一条事实 → 最相关的图（最多 LINK_LIMIT 张）。返回建立的链接数 */
+  linkFactToImages(factId: string): number {
+    const db = this.open();
+    const fact = this.rows.find((r) => r.id === factId && r.kind === "fact" && !r.archivedAt);
+    if (!fact) return 0;
+    const sims: Array<{ image: Row; sim: number }> = [];
+    for (const image of this.rows) {
+      if (image.kind !== "image" || image.archivedAt) continue;
+      const sim = this.crossSim(image, fact);
+      if (sim >= this.linkMin(image, fact)) sims.push({ image, sim });
+    }
+    sims.sort((a, b) => b.sim - a.sim);
+    let n = 0;
+    for (const { image, sim } of sims.slice(0, LINK_LIMIT)) {
+      this.insertLink(db, fact.id, image.id, sim);
+      n++;
+    }
+    return n;
+  }
+
+  /**
+   * 查一批记忆的联觉联想。返回 Map：记忆 id → 关联的另一边。
+   * 已归档/已删除的关联不返回（她忘了的东西不会"闪过"）。
+   * ★ 查询即强化：联想的 access_count 记账，与回想同口径。
+   */
+  associationsOf(
+    ids: readonly string[],
+  ): Map<string, Array<{ id: string; text: string; kind: string; strength: number }>> {
+    const out = new Map<string, Array<{ id: string; text: string; kind: string; strength: number }>>();
+    if (ids.length === 0) return out;
+    const idSet = new Set(ids);
+    const byId = new Map(this.rows.map((r) => [r.id, r]));
+    const db = this.open();
+    const stamp = Date.now() / 1000;
+    const bump = db.prepare(
+      "UPDATE memory_links SET last_accessed_at = ?, access_count = access_count + 1 " +
+        "WHERE a_id = ? AND b_id = ?",
+    );
+    for (const link of this.linkRows) {
+      let me: string | null = null;
+      let other: string | null = null;
+      if (idSet.has(link.aId)) {
+        me = link.aId;
+        other = link.bId;
+      } else if (idSet.has(link.bId)) {
+        me = link.bId;
+        other = link.aId;
+      }
+      if (!me || !other) continue;
+      const row = byId.get(other);
+      if (!row || row.archivedAt || row.supersededBy) continue;
+      const list = out.get(me) ?? [];
+      list.push({ id: other, text: row.text, kind: row.kind, strength: link.strength });
+      out.set(me, list);
+      bump.run(link.aId, link.bId);
+    }
+    return out;
+  }
+
+  /** 联觉链接总数（诊断/测试用） */
+  get linkCount(): number {
+    return this.linkRows.length;
   }
 
   /** 图像主行的图向量（同空间比较 / 还原度计算用）；没有就是编码时失败 */

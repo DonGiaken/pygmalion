@@ -281,6 +281,48 @@ console.log("\n── 图像记忆：主行 + 概念行、回想聚合、参与�
   rmSync(dir, { recursive: true, force: true });
 }
 
+// ---------------------------------------------------------------- 联觉链接
+
+console.log("\n── 联觉：文字事实 ↔ 图像记忆自动关联 ──");
+{
+  const { store, dir } = fresh();
+  // 图先来（此时还没有相关事实 → 0 条链接）
+  const imgId = store.addImageMemory({
+    caption: "他给我看过一张照片，一只猫蹲在阳台",
+    concepts: [{ text: "猫" }, { text: "阳台" }],
+  });
+  eq("没有事实时不产生链接", store.linkCount, 0);
+
+  // 相关事实落库 → 自动链接（降级路径 Jaccard ≥ LINK_JAC）
+  store.addFacts([{ text: "一只猫蹲在阳台" }, { text: "他喜欢上海外滩的夜景" }]);
+  eq("相关事实自动链接到图", store.linkCount, 1);
+
+  const assoc = store.associationsOf([imgId]).get(imgId) ?? [];
+  eq("图侧能查到联想的事实", assoc.length, 1);
+  eq("联想的正是那条相关事实", assoc[0]?.text, "一只猫蹲在阳台");
+  eq("不相关的事实不链接", assoc.some((a) => a.text.includes("外滩")), false);
+
+  // 反向：新图落库自动链到已有事实
+  const img2 = store.addImageMemory({
+    caption: "他给我看过一张照片，上海外滩的夜景",
+    concepts: [{ text: "外滩" }],
+  });
+  const assoc2 = store.associationsOf([img2]).get(img2) ?? [];
+  eq("新图自动链到已有事实", assoc2.length, 1);
+  eq("链到的是外滩那条", assoc2[0]?.text, "他喜欢上海外滩的夜景");
+
+  // 事实侧反向查询：拿到图的那一边
+  const factId = store.facts.find((f) => f.text === "一只猫蹲在阳台")?.id ?? "";
+  const factAssoc = store.associationsOf([factId]).get(factId) ?? [];
+  eq("事实侧能查到联想的图", factAssoc.length, 1);
+  eq("联想的图是阳台那张", factAssoc[0]?.kind, "image");
+
+  // 归档后的图不再"闪过"（她忘了的，不联想）
+  store.applyForgetting(new Date(Date.now() + 330 * 86_400_000));
+  eq("归档后联想消失", (store.associationsOf([factId]).get(factId) ?? []).length, 0);
+  rmSync(dir, { recursive: true, force: true });
+}
+
 console.log(`\n════════════════════════════`);
 console.log(`  通过 ${pass} · 失败 ${fail}`);
 if (fail > 0) process.exitCode = 1;

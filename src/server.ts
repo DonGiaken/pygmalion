@@ -959,10 +959,16 @@ const server = createServer((req, res) => {
         }
       }
 
+      // 联觉：她想起这张图时，顺带想起的相关事实
+      const links = (session.memory.associationsOf([imageId]).get(imageId) ?? [])
+        .filter((l) => l.kind === "fact")
+        .map((l) => ({ text: l.text, strength: Number(l.strength.toFixed(3)) }));
+
       json(res, 200, {
         caption: main.text,
         details,
         meta,
+        links,
         recallCount: main.accessCount,
         prompt,
         fidelity: fidelity === null ? null : Number(fidelity.toFixed(3)),

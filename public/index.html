@@ -366,7 +366,10 @@
       const forgot = d.details && d.details.length
         ? ""
         : "（细节已经想不起来了）";
-      note.textContent = `她的记忆：${d.caption}${forgot}${fidelity}`;
+      const linksText = d.links && d.links.length
+        ? `\n顺带想起：${d.links.map((l) => l.text).join("；")}`
+        : "";
+      note.textContent = `她的记忆：${d.caption}${forgot}${fidelity}${linksText}`;
       box.appendChild(note);
       row.appendChild(box);
       scroll();

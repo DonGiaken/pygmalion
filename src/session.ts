@@ -957,6 +957,25 @@ export class Session {
         .filter(Boolean);
     }
     const agentText = result.join("\n");
+    // ★ 保存要贪婪（docs/feature-image-memory.md §10）：人类几乎存下一切，难的是回想。
+    //   回复后异步补记"共同时刻"——她话里的共同经历也值得存（importance 压到低档，
+    //   自然衰减）。失败静默，绝不阻塞回复；她没说话（沉默/空回复）就不抽。
+    if (agentText.trim()) {
+      void this.extractor
+        .extract(userText, agentText)
+        .then((shared) => {
+          if (shared.facts.length === 0) return;
+          this.memory.addFacts(
+            shared.facts.map((f) => ({
+              ...f,
+              importance: Math.min(0.35, f.importance ?? 0.4),
+            })),
+          );
+          this.save();
+          traceEvent("shared-saved", { n: shared.facts.length });
+        })
+        .catch(() => traceEvent("shared-extract-failed", {}));
+    }
     // ★ 上下文里存她**实际发出去的内容**（含拼在前面的溢出句、去标点后的样子），
     //   不能是生成前的原文 —— 否则她看到的自己和人看到的不一样。
     this.messages[this.messages.length - 1] = { role: "assistant", content: agentText };
