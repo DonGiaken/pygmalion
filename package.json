@@ -11,7 +11,8 @@
     "web": "node --env-file=.env --experimental-strip-types src/server.ts",
     "mira": "node --experimental-strip-types scripts/mira.ts",
     "chatlog": "node --no-warnings --experimental-strip-types scripts/chatlog.ts",
-    "memorycheck": "node --no-warnings --experimental-strip-types scripts/check-memory.ts"
+    "memorycheck": "node --no-warnings --experimental-strip-types scripts/check-memory.ts",
+    "vectors": "node --no-warnings --experimental-strip-types scripts/mem-vectors.ts"
   },
   "devDependencies": {
     "@types/node": "^22.10.2",
