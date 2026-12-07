@@ -53,6 +53,10 @@
   ↓ 原图丢弃；chatlog 记 type='image'（meta：尺寸/字节/编码耗时；无文件路径——没有文件）
 ```
 
+**原图与聊天附件的关系（实现时对齐）**：发图文件仍作为**聊天附件**存 `data/uploads/`
+（聊天记录 UI 要显示原图，这是聊天软件层的事）；**记忆层零像素**——
+图像记忆只有向量 + 概念清单。两者互不相干，删掉 uploads/ 不影响她的记忆。
+
 **失败矩阵（这一层永不阻塞聊天）：**
 
 | 故障 | 行为 |
@@ -101,6 +105,7 @@
 - **记忆与生成模型完全解耦**：任何文生图模型都吃概念 prompt；换模型只换画风。
 - **还原度闭环**：编码当天重构是基线（预期 0.75+），衰减后概念残缺、还原度下滑——进 `pnpm mira` 测量体系，肥鱼.jpeg 当基准。
 - 生成失败/超时 → 只文字回想，不阻塞；同一条记忆同日缓存生成结果，跨日重绘（"每次回想都略有不同"是特性）。
+- **接口**：`POST /api/recall-image {messageId}`——按聊天消息 id 反查记忆行（meta.chatMessageId）；UI 上点你发的图即回想，气泡下方渲染重绘图 + caption + 还原度；回想即强化（accessCount 记账，与 retrieve 同口径）。
 
 ## 6. 旧数据迁移（★ 本次重点）
 
@@ -140,8 +145,8 @@
 1. `tar czf data-$(date +%F).tgz data`（docs/deploy.md 已有备份流程）；
 2. 改 `.env`：`EMBED_MODEL=Qwen/Qwen3-VL-Embedding-8B`；
 3. 重启，盯进度日志到 100%；
-4. 跑 `scripts/check-memory.ts` 确认零残留；
-5. 跑阈值标定脚本（§8），把新阈值写回代码并跑 `pnpm mira`。
+4. 跑 `pnpm vectorcheck` 确认零残留、单空间；
+5. 跑阈值标定脚本 `pnpm calibrate`（§8），把新阈值写回代码并跑 `pnpm mira`。
 
 **回滚**：`EMBED_MODEL` 改回 bge-m3，重启即触发反向重嵌入——机制完全对称，无需恢复数据库。
 
@@ -156,21 +161,22 @@
 | 重构 | 文生图失败 | 只文字回想 |
 | 全链路 | 无任何云 key | 图像记忆退化为"概念文字 + 本地二元组"，功能不瘫 |
 
-## 8. 回归守卫
+## 8. 回归守卫（已落地项）
 
-- **mock 视觉 embedder**：扩展 scripts/mock-llm.mjs，`{"image":…}` 输入 → 返回确定性向量（同一图恒同向量，测试可复现）。
-- **mira 增节**（全部无 key）：
-  - 发图 → 断言 `kind='image'` 主行 + 概念行落库、caption 带"他"不带"她"；
-  - 还原度：mock 生成图 re-embed → cos 在预期区间；
-  - 降级：无视觉配置 → 占位句 + 不阻塞；
-  - **迁移**：造 100 行 bge-m3 假库 → 换模型启动 → 断言全量重嵌入、过渡期 Jaccard 可用、中途 kill 后续跑补完。
-- **阈值标定**：新增 `scripts/calibrate-thresholds.ts` —— 采样库内记忆对，输出余弦分布（同事实对 / 近义对 / 无关对），供 SIM_MERGE/SIM_CONFLICT 定值。
+- **mock 视觉**：scripts/mock-llm.mjs 增加 `vision-concepts` 分支（按 system 里"他刚刚在聊天里发给你一张图"识别）→ 返回确定性概念 JSON，不消耗 chat 回复队列。
+- **冒烟增节**（scripts/smoke-test.sh，全部无 key）：
+  - 发图 → 断言 memories 表 `kind='image'` 主行（caption 含"一只猫"）+ `image-detail` 概念行落库；
+  - 回想接口：按 messageId 返回 caption 与存活概念（无 GEN_*/EMBED_* 时只有文字、无图）；
+  - 回想不存在的图 → 404。
+- **单元**：scripts/test-memory.ts 图像记忆块——主行+概念行、回想聚合、参与检索、概念行不出池、细节先忘/核心后忘（42 项）。
+- **阈值标定**：`pnpm calibrate`（scripts/calibrate-thresholds.ts）——按向量空间分组采样，输出余弦分位数与最相似 10 对，供 SIM_MERGE/SIM_CONFLICT 定值。
+- **迁移健康**：`pnpm vectorcheck`（scripts/check-vector.ts）——NULL 向量残留、多空间并存、图向量缺失提示。
 - 三段式断言（test-prompt）不变：概念回想进"本轮资料块"，不污染设定块与对话流。
 
 ## 9. 待定与下一步
 
-1. 视觉 LLM 具体型号（硅基流动 qwen-vl / glm-4v 系，`VISION_*` 配置）；
-2. `GEN_*` 文生图通道：复用 DSH image2 已配的那家，还是硅基流动图生成；
-3. 概念拆行 vs 主行单行 JSON（本稿按拆行写，MVP 可先单行）；
-4. 新空间阈值实际值（标定后回填 §4）；
+1. 视觉 LLM 具体型号（`VISION_*` 配置；缺省回退 deepseek-flash 原生视觉）；
+2. `GEN_*` 文生图通道：复用 DSH image2 已配的那家，还是硅基流动图生成（接口已就位，填配置即生效）；
+3. 新空间阈值实际值（`pnpm calibrate` 标定后回填 §4）；
+4. 图像记忆之间的串台/merge（图-图余弦已可用，第二期）；
 5. 音频记忆：`kind='audio'`，下个话题。

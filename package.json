@@ -13,7 +13,8 @@
     "chatlog": "node --no-warnings --experimental-strip-types scripts/chatlog.ts",
     "memorycheck": "node --no-warnings --experimental-strip-types scripts/check-memory.ts",
     "vectorcheck": "node --no-warnings --experimental-strip-types scripts/check-vector.ts",
-    "vectors": "node --no-warnings --experimental-strip-types scripts/mem-vectors.ts"
+    "vectors": "node --no-warnings --experimental-strip-types scripts/mem-vectors.ts",
+    "calibrate": "node --no-warnings --experimental-strip-types scripts/calibrate-thresholds.ts"
   },
   "devDependencies": {
     "@types/node": "^22.10.2",

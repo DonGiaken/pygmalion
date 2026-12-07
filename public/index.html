@@ -189,6 +189,21 @@
     display: block;
     animation: pop .18s ease-out;
   }
+  /* 你发的图可以点：让她回想（重绘 + 还原度） */
+  .row.user .img-bubble { cursor: pointer; }
+  .recall {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    margin-top: 6px;
+  }
+  .recall .img-bubble { animation: pop .18s ease-out; }
+  .recall-note {
+    font-size: 12px;
+    color: var(--dim);
+    line-height: 1.5;
+    max-width: 68%;
+  }
 
   /* ── 状态面板 ── */
   #panel {
@@ -301,18 +316,63 @@
    *
    * ★ 两种来源：本地刚选的图（dataURL 直接显示）；
    *   历史/别的设备发来的图（src 是服务端的 "uploads/<name>" 路径）。
+   * ★ 你发的图可以点：让她回想（服务端从抽象记忆重绘 + 还原度打分）。
    */
-  function addImageBubble(src, role) {
+  function addImageBubble(src, role, messageId) {
     const row = document.createElement("div");
     row.className = "row " + role;
     const img = document.createElement("img");
     img.className = "img-bubble";
     img.src = src;
     img.alt = "";
+    img.title = role === "user" ? "点一下：让她回忆这张图" : "";
     row.appendChild(img);
+    if (role === "user" && messageId) {
+      img.addEventListener("click", () => void recallImage(messageId, row, img));
+    }
     log.appendChild(row);
     scroll();
     return row;
+  }
+
+  /** 让她回想一张图：命中 → 重绘 + 还原度；没有 → 如实提示 */
+  async function recallImage(messageId, row, img) {
+    if (img.dataset.recalling) return;
+    img.dataset.recalling = "1";
+    try {
+      const r = await fetch("api/recall-image", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ messageId }),
+      });
+      if (!r.ok) {
+        const d = await r.json().catch(() => ({}));
+        addSys(d.error || "她没能回想起来", true);
+        return;
+      }
+      const d = await r.json();
+      const box = document.createElement("div");
+      box.className = "recall";
+      if (d.image) {
+        const gen = document.createElement("img");
+        gen.className = "img-bubble";
+        gen.src = d.image;   // "gen/<name>"
+        gen.alt = "她的记忆";
+        box.appendChild(gen);
+      }
+      const note = document.createElement("div");
+      note.className = "recall-note";
+      const fidelity = d.fidelity === null ? "" : ` · 还原度 ${d.fidelity}`;
+      const forgot = d.details && d.details.length
+        ? ""
+        : "（细节已经想不起来了）";
+      note.textContent = `她的记忆：${d.caption}${forgot}${fidelity}`;
+      box.appendChild(note);
+      row.appendChild(box);
+      scroll();
+    } finally {
+      delete img.dataset.recalling;
+    }
   }
 
   // ── 图片输入 ──
@@ -568,7 +628,7 @@ async function poll() {
       if (seen.has(m.id)) continue;   // ← 渲染过就不再画
       seen.add(m.id);
 
-      if (m.type === "image") addImageBubble(m.text, m.self ? "agent" : "user");
+      if (m.type === "image") addImageBubble(m.text, m.self ? "agent" : "user", m.id);
       else addBubble(m.text, m.self ? "agent" : "user");
       // 照见（镜子式提醒）只在她的房间出现
       if (m.self && mode === "virgo") {
@@ -659,6 +719,10 @@ setInterval(poll, 1000);
           img.className = "img-bubble";
           img.src = m.text;   // "uploads/<name>"
           img.alt = "";
+          if (!m.self && m.id) {
+            img.title = "点一下：让她回忆这张图";
+            img.addEventListener("click", () => void recallImage(m.id, row, img));
+          }
           row.appendChild(img);
           frag.appendChild(row);
           continue;

@@ -601,6 +601,16 @@ export class MemoryStore {
     const main = this.rows.find(
       (row) => row.id === id && row.kind === "image" && !row.archivedAt,
     );
+    if (main) {
+      // 回想即强化：与 retrieve 的访问记账同一口径（越想越牢）
+      const db = this.open();
+      const stamp = Date.now() / 1000;
+      db.prepare(
+        "UPDATE memories SET last_accessed_at = ?, access_count = access_count + 1 WHERE id = ?",
+      ).run(stamp, id);
+      main.lastAccessedAt = stamp;
+      main.accessCount += 1;
+    }
     const details = this.rows
       .filter(
         (row) =>
@@ -619,6 +629,20 @@ export class MemoryStore {
       }
     }
     return { main: main ? this.rowToFact(main) : null, details, meta };
+  }
+
+  /** 按聊天消息 id 反查图像记忆行（meta.chatMessageId 在编码时挂上） */
+  findImageByMessageId(messageId: string): string | null {
+    for (const row of this.rows) {
+      if (row.kind !== "image" || !row.meta) continue;
+      try {
+        const meta = JSON.parse(row.meta) as Record<string, unknown>;
+        if (meta["chatMessageId"] === messageId) return row.id;
+      } catch {
+        /* 坏 meta 跳过 */
+      }
+    }
+    return null;
   }
 
   /** 图像主行的图向量（同空间比较 / 还原度计算用）；没有就是编码时失败 */

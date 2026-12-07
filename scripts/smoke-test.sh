@@ -338,11 +338,53 @@ for _ in $(seq 1 100); do
   sleep 0.25
 done
 grep -q "vision" /tmp/pygmalion-smoke-mock.log && ok "图片转述调用发生了" || bad "图片转述调用没发生"
+# ★ 概念提取请求一定发生（vision-concepts 的 system 特征串进 dump）。
+#   不再用 chat dump 断言"转述进上下文"：她可能选择沉默（10%），
+#   沉默时没有 chat 请求、dump 里自然没有 herView —— 那不该算失败。
 for _ in $(seq 1 100); do
-  grep -rq "他发来一张图片" "$DUMP" 2>/dev/null && break
+  grep -rq "他刚刚在聊天里发给你一张图" "$DUMP" 2>/dev/null && break
   sleep 0.25
 done
-grep -rq "他发来一张图片" "$DUMP" 2>/dev/null && ok "转述文字进了她的上下文" || bad "转述文字没进她的上下文"
+grep -rq "他刚刚在聊天里发给你一张图" "$DUMP" 2>/dev/null \
+  && ok "图像概念提取调用发生了" || bad "图像概念提取调用没发生"
+
+# ★ 图像记忆（docs/feature-image-memory.md）：发图后 memories 表应有
+#   kind='image' 主行（caption 带主语）+ kind='image-detail' 概念行；原图不进记忆。
+SMOKE_MEM_DB="$TEST_DATA_ROOT/personas/${SMOKE_PERSONA}/memory/memories.sqlite3"
+for _ in $(seq 1 100); do
+  python3 - "$SMOKE_MEM_DB" <<'PYEOF' 2>/dev/null && break
+import sqlite3,sys
+db=sqlite3.connect(sys.argv[1])
+rows=db.execute("SELECT kind,text FROM memories").fetchall()
+images=[r for r in rows if r[0]=="image"]
+details=[r for r in rows if r[0]=="image-detail"]
+sys.exit(0 if images and details and "一只猫" in images[0][1] and any("猫" in d[1] for d in details) else 1)
+PYEOF
+  sleep 0.25
+done
+python3 - "$SMOKE_MEM_DB" <<'PYEOF' && ok "图像记忆落库（主行+概念行）" || bad "图像记忆没落库"
+import sqlite3,sys
+db=sqlite3.connect(sys.argv[1])
+rows=db.execute("SELECT kind,text FROM memories").fetchall()
+images=[r for r in rows if r[0]=="image"]
+details=[r for r in rows if r[0]=="image-detail"]
+sys.exit(0 if images and details and "一只猫" in images[0][1] and any("猫" in d[1] for d in details) else 1)
+PYEOF
+
+# ★ 回想接口：按消息 id 找回图像记忆。冒烟环境没有 GEN_*/EMBED_*，
+#   只文字回想（无图、无还原度），caption 与存活概念必须回来。
+RECALL="$(curl -s -X POST "http://127.0.0.1:$WEB_PORT/api/recall-image" \
+  -H 'Content-Type: application/json' -d '{"messageId":"img-1"}')"
+echo "$RECALL" | python3 -c "
+import json,sys
+d=json.load(sys.stdin)
+sys.exit(0 if isinstance(d.get('caption'),str) and '猫' in d['caption']
+  and isinstance(d.get('details'),list) and len(d['details'])>0 and d.get('image') is None else 1)" \
+  && ok "回想接口返回文字记忆" || bad "回想接口异常：$RECALL"
+
+CODE="$(curl -s -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:$WEB_PORT/api/recall-image" \
+  -H 'Content-Type: application/json' -d '{"messageId":"img-nope"}')"
+check "回想不存在的图得到 404" "$CODE" "404"
 
 # 状态接口正常
 curl -s "http://127.0.0.1:$WEB_PORT/api/state" | grep -q '"state"' && ok "状态接口正常" || bad "状态接口异常"

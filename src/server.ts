@@ -27,6 +27,8 @@ import { networkInterfaces } from "node:os";
 
 import { chatVision, readLlmConfig, traceEvent } from "./llm.ts";
 import { describeImage, readVisionConfig } from "./vision.ts";
+import { buildRecallPrompt, generateImage, readGenConfig } from "./gen.ts";
+import { cosine } from "./embed.ts";
 import { browseOnce, shouldBrowse } from "./life.ts";
 import { loadPersona } from "./prompt.ts";
 import { PROJECT_ROOT, dataRoot, personaMemoryDir } from "./paths.ts";
@@ -50,6 +52,9 @@ const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve,
 //   （见 src/llm.ts 的 chatVision）。转述文本走她的正常管线。
 
 const UPLOADS_DIR = join(dataRoot(), "uploads");
+
+/** 回想时重绘的图（她的记忆，不是原图）也存数据根，跟 data/ 一起备份 */
+const GEN_DIR = join(dataRoot(), "gen");
 
 /** 单张图片上限：12 MiB（base64 之后也在接口的 48 MiB 请求体限制内） */
 const MAX_IMAGE_BYTES = 12 * 1024 * 1024;
@@ -390,6 +395,8 @@ async function handleSend(req: IncomingMessage, res: ServerResponse): Promise<vo
             palette: concepts.palette,
             bytes: b64.length,
             mime: img.mime,
+            // 反查锚：聊天消息 id → 记忆行（回想接口按这个找）
+            chatMessageId: logged?.id ?? clientId ?? null,
           },
         });
       }
@@ -871,6 +878,97 @@ const server = createServer((req, res) => {
       "Cache-Control": "public, max-age=31536000, immutable",
     });
     res.end(buf);
+    return;
+  }
+
+  // 她重绘的记忆图：回想接口产出 gen/<name>
+  if (req.method === "GET" && url.pathname.startsWith("/gen/")) {
+    const name = url.pathname.slice("/gen/".length);
+    if (!name || name.includes("/") || name.includes("..") || name.includes("\\")) {
+      res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
+      res.end("404");
+      return;
+    }
+    const file = join(GEN_DIR, name);
+    if (!existsSync(file)) {
+      res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
+      res.end("404");
+      return;
+    }
+    const buf = readFileSync(file);
+    res.writeHead(200, {
+      "Content-Type": "image/png",
+      "Content-Length": buf.length,
+      "Cache-Control": "public, max-age=31536000, immutable",
+    });
+    res.end(buf);
+    return;
+  }
+
+  // ★ 回想一张图（docs/feature-image-memory.md §5）：
+  //   按聊天消息 id 找到图像记忆 → 聚合存活概念 → 文生图重绘 → 还原度打分。
+  //   没配 GEN_* 时只有文字回想；生成失败同理。
+  if (req.method === "POST" && url.pathname === "/api/recall-image") {
+    void (async () => {
+      let messageId = "";
+      try {
+        const body = JSON.parse(await readBody(req)) as { messageId?: unknown };
+        messageId = typeof body.messageId === "string" ? body.messageId.trim() : "";
+      } catch {
+        json(res, 400, { error: "请求体不是合法 JSON" });
+        return;
+      }
+      if (!messageId) {
+        json(res, 400, { error: "缺 messageId" });
+        return;
+      }
+      const imageId = session.memory.findImageByMessageId(messageId);
+      if (!imageId) {
+        json(res, 404, { error: "这张图没有对应的记忆（可能是在图像记忆上线之前发的）" });
+        return;
+      }
+      const { main, details, meta } = session.memory.recallImage(imageId);
+      if (!main) {
+        json(res, 404, { error: "她记不起这张图了（太久没提，记忆已经归档）" });
+        return;
+      }
+
+      const prompt = buildRecallPrompt(main.text, details, meta);
+      let genPath: string | null = null;
+      let fidelity: number | null = null;
+      const gen = readGenConfig();
+      if (gen) {
+        const out = await generateImage(gen, prompt);
+        if (out?.b64) {
+          mkdirSync(GEN_DIR, { recursive: true });
+          const fileName = `${randomUUID()}.png`;
+          writeFileSync(join(GEN_DIR, fileName), Buffer.from(out.b64, "base64"));
+          genPath = `gen/${fileName}`;
+          // 还原度 = 生成图再 embed 一次，与记忆向量比余弦（同一空间才有意义）
+          const vImage = session.memory.imageVector(imageId);
+          if (vImage) {
+            try {
+              const vGen = await session.memory.embedImageForMemory(
+                `data:image/png;base64,${out.b64}`,
+              );
+              if (vGen) fidelity = Math.max(0, cosine(vImage, vGen));
+            } catch {
+              fidelity = null;
+            }
+          }
+        }
+      }
+
+      json(res, 200, {
+        caption: main.text,
+        details,
+        meta,
+        recallCount: main.accessCount,
+        prompt,
+        fidelity: fidelity === null ? null : Number(fidelity.toFixed(3)),
+        image: genPath,
+      });
+    })();
     return;
   }
 
