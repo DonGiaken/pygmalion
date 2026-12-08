@@ -26,7 +26,8 @@ import type { StyledMessage } from "./style.ts";
 import { networkInterfaces } from "node:os";
 
 import { chatVision, readLlmConfig, traceEvent } from "./llm.ts";
-import { describeImage, readVisionConfig } from "./vision.ts";
+import { describeImage, imageMime, readVisionConfig } from "./vision.ts";
+import { encodeImageElements } from "./elements.ts";
 import { buildRecallPrompt, generateImage, readGenConfig } from "./gen.ts";
 import { cosine } from "./embed.ts";
 import { browseOnce, shouldBrowse } from "./life.ts";
@@ -385,7 +386,7 @@ async function handleSend(req: IncomingMessage, res: ServerResponse): Promise<vo
         const conceptRows = [...concepts.objects, ...concepts.palette].map(
           (text) => ({ text }),
         );
-        session.memory.addImageMemory({
+        const imageMemoryId = session.memory.addImageMemory({
           caption: concepts.caption || "他给我看过一张照片",
           concepts: conceptRows,
           vImage,
@@ -399,6 +400,26 @@ async function handleSend(req: IncomingMessage, res: ServerResponse): Promise<vo
             chatMessageId: logged?.id ?? clientId ?? null,
           },
         });
+
+        // ③ 要素级特征（docs §11）：检测 → 裁剪 → 批量 embed → 落库。
+        //    失败静默降级（要素层是增强，不是必需）。
+        const encoded = await encodeImageElements(
+          visionCfg,
+          b64,
+          img.mime,
+          (images) => session.memory.embedImages(images),
+        );
+        if (encoded.length > 0) {
+          session.memory.addImageElements(
+            imageMemoryId,
+            encoded.map((el) => ({
+              label: el.label,
+              box: el.box,
+              weight: el.weight,
+              vec: el.vec,
+            })),
+          );
+        }
       }
 
       // ② 她这轮的"看到"：caption 去掉主语前缀更自然
@@ -927,7 +948,7 @@ const server = createServer((req, res) => {
         json(res, 404, { error: "这张图没有对应的记忆（可能是在图像记忆上线之前发的）" });
         return;
       }
-      const { main, details, meta } = session.memory.recallImage(imageId);
+      const { main, details, meta, elements } = session.memory.recallImage(imageId);
       if (!main) {
         json(res, 404, { error: "她记不起这张图了（太久没提，记忆已经归档）" });
         return;
@@ -969,11 +990,87 @@ const server = createServer((req, res) => {
         details,
         meta,
         links,
+        elements,
         recallCount: main.accessCount,
         prompt,
         fidelity: fidelity === null ? null : Number(fidelity.toFixed(3)),
         image: genPath,
       });
+    })();
+    return;
+  }
+
+  // ★ 图查要素（docs/feature-image-memory.md §11.3）：
+  //   给一张图（image dataUrl，或已有图片消息的 messageId）→ 检测要素 →
+  //   与库里全部要素行比余弦 → 返回"哪张照片、哪个要素、相似度"。
+  if (req.method === "POST" && url.pathname === "/api/find-similar") {
+    void (async () => {
+      let b64 = "";
+      let mime = "image/jpeg";
+      try {
+        const body = JSON.parse(await readBody(req)) as {
+          messageId?: unknown;
+          image?: unknown;
+        };
+        if (typeof body.messageId === "string" && body.messageId.trim()) {
+          const msg = chatlog.getMessage(body.messageId.trim());
+          if (!msg || msg.type !== "image") {
+            json(res, 404, { error: "没有这条图片消息" });
+            return;
+          }
+          const file = join(dataRoot(), msg.content); // content = "uploads/<name>"
+          if (!existsSync(file)) {
+            json(res, 404, { error: "图片文件不在了" });
+            return;
+          }
+          b64 = readFileSync(file).toString("base64");
+          const ext = msg.content.split(".").pop() ?? "";
+          mime = imageMime(ext) ?? "image/jpeg";
+        } else if (body.image && typeof body.image === "object") {
+          const parsed = parseImage(body.image as { dataUrl?: unknown; name?: unknown });
+          if (!parsed) {
+            json(res, 400, { error: "图片无效或超过 12MB" });
+            return;
+          }
+          b64 = parsed.dataUrl.slice(parsed.dataUrl.indexOf(";base64,") + 8);
+          mime = parsed.mime;
+        } else {
+          json(res, 400, { error: "缺 messageId 或 image" });
+          return;
+        }
+      } catch {
+        json(res, 400, { error: "请求体不是合法 JSON" });
+        return;
+      }
+
+      const visionCfg = readVisionConfig() ?? llm;
+      const queried = await encodeImageElements(
+        visionCfg,
+        b64,
+        mime,
+        (images) => session.memory.embedImages(images),
+      );
+      if (queried.length === 0) {
+        json(res, 200, { matches: [], queriedElements: 0 });
+        return;
+      }
+
+      const seen = new Set<string>();
+      const matches: Array<{ imageId: string; caption: string; label: string; sim: number }> = [];
+      for (const el of queried) {
+        for (const m of session.memory.searchElements(el.vec, 5)) {
+          if (seen.has(m.imageId)) continue;
+          seen.add(m.imageId);
+          matches.push({
+            imageId: m.imageId,
+            caption: m.caption,
+            label: m.label,
+            sim: Number(m.sim.toFixed(3)),
+          });
+        }
+      }
+      matches.sort((a, b) => b.sim - a.sim);
+      json(res, 200, { matches: matches.slice(0, 5), queriedElements: queried.length });
     })();
     return;
   }

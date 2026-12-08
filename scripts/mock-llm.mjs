@@ -137,6 +137,10 @@ const server = createServer((req, res) => {
         composition: "猫在画面中央",
         caption: "他给我看过一张照片，一只猫蹲在阳台上",
       });
+    } else if (system.includes("拆出画面里的主要要素")) {
+      // ★ 要素检测（§11）：固定返回一个占满整图的框，冒烟图是 1×1 PNG，裁剪即整图
+      kind = "vision-elements";
+      content = JSON.stringify([{ label: "猫", box: [0, 0, 1000, 1000], weight: 0.8 }]);
     } else if (system.includes("自我描述")) {
       kind = "narrative";
       content = "最近话少了一些。\n他没再提那件事，我也没问。\n其实有点在意。\n就这样吧。";

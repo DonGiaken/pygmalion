@@ -208,6 +208,15 @@ export interface NewFactInput {
   intensity?: number | null;
 }
 
+/** 图查要素的一次命中（docs/feature-image-memory.md §11.3） */
+export interface ElementMatch {
+  elementId: string;
+  imageId: string;
+  caption: string;
+  label: string;
+  sim: number;
+}
+
 function readJsonl<T>(path: string): T[] {
   if (!existsSync(path)) return [];
   const raw = readFileSync(path, "utf8");
@@ -633,7 +642,12 @@ export class MemoryStore {
    * 回想一张图：主行 + 还活着的细节概念。
    * 已归档的概念 = 她已经忘了的细节，不返回（回想时生成图会变简单）。
    */
-  recallImage(id: string): { main: Fact | null; details: string[]; meta: Record<string, unknown> | null } {
+  recallImage(id: string): {
+    main: Fact | null;
+    details: string[];
+    meta: Record<string, unknown> | null;
+    elements: Array<{ label: string; box: number[] | null; weight: number | null }>;
+  } {
     const main = this.rows.find(
       (row) => row.id === id && row.kind === "image" && !row.archivedAt,
     );
@@ -656,6 +670,29 @@ export class MemoryStore {
           !row.supersededBy,
       )
       .map((row) => row.text);
+    // 要素级：还活着的要素（label + 包围框 + 显著度），回想时可见
+    const elements = this.rows
+      .filter(
+        (row) =>
+          row.kind === "image-element" &&
+          row.groupId === id &&
+          !row.archivedAt &&
+          !row.supersededBy,
+      )
+      .map((row) => {
+        let box: number[] | null = null;
+        let weight: number | null = null;
+        if (row.meta) {
+          try {
+            const m = JSON.parse(row.meta) as Record<string, unknown>;
+            if (Array.isArray(m["box"])) box = m["box"].map(Number);
+            if (typeof m["weight"] === "number") weight = m["weight"];
+          } catch {
+            /* 坏 meta 忽略 */
+          }
+        }
+        return { label: row.text, box, weight };
+      });
     let meta: Record<string, unknown> | null = null;
     if (main?.meta) {
       try {
@@ -664,7 +701,7 @@ export class MemoryStore {
         meta = null;
       }
     }
-    return { main: main ? this.rowToFact(main) : null, details, meta };
+    return { main: main ? this.rowToFact(main) : null, details, meta, elements };
   }
 
   /** 按聊天消息 id 反查图像记忆行（meta.chatMessageId 在编码时挂上） */
@@ -822,7 +859,6 @@ export class MemoryStore {
    *   直接放弃并一次性说明 —— 换 Qwen3-VL-Embedding 后下次发图自动恢复。
    */
   async embedImageForMemory(dataUrl: string): Promise<Float32Array | null> {
-    if (isSyncEmbedder(this.embedder)) return null; // 本地兜底看不懂图
     let lastError = "";
     for (let attempt = 0; attempt < 2; attempt++) {
       try {
@@ -841,6 +877,84 @@ export class MemoryStore {
       );
     }
     return null;
+  }
+
+  /** 要素编码路径用：直接批量 embed 裁片（与 embedImageForMemory 同款语义） */
+  embedImages(images: string[]): Promise<(Float32Array | null)[]> {
+    return this.embedder.embedImages(images);
+  }
+
+  // ------------------------------------------------------------ 要素级特征
+
+  /**
+   * 写入要素行（docs/feature-image-memory.md §11）：
+   * kind='image-element'，text=label，embedding=裁片向量，group 挂主行。
+   * ★ 只有拿到裁片向量的要素才落库——裁片即弃，缺了不可补。
+   * @returns 实际落库的要素行数
+   */
+  addImageElements(
+    imageId: string,
+    elements: readonly {
+      label: string;
+      box: [number, number, number, number];
+      weight: number;
+      vec: Float32Array;
+    }[],
+  ): number {
+    const db = this.open();
+    const now = Date.now() / 1000;
+    let n = 0;
+    for (const el of elements) {
+      const label = el.label.trim().slice(0, 40);
+      if (!label || !el.vec) continue;
+      const row = this.insertRow(db, {
+        kind: "image-element",
+        text: label,
+        importance: Math.max(0.15, Math.min(0.8, el.weight)),
+        confidence: 0.7,
+        groupId: imageId,
+        meta: JSON.stringify({ box: el.box, weight: el.weight }),
+        createdAt: now,
+        updatedAt: now,
+      });
+      this.setVector(db, row, el.vec);
+      n++;
+    }
+    return n;
+  }
+
+  /**
+   * 图查要素（docs/feature-image-memory.md §11.3）：
+   * 查询裁片向量 vs 库内全部存活的要素行（同空间余弦）。
+   * 同一张图只报最像的一个要素，按相似度排序。
+   */
+  searchElements(queryVec: Float32Array, limit = 5, minSim = SIM_CONFLICT): ElementMatch[] {
+    const matches: ElementMatch[] = [];
+    for (const row of this.rows) {
+      if (row.kind !== "image-element" || row.archivedAt || row.supersededBy) continue;
+      if (!row.embedding || row.embeddingModel !== this.embedder.model) continue;
+      const sim = Math.max(0, cosine(queryVec, row.embedding));
+      if (sim < minSim) continue;
+      const main = this.rows.find((r) => r.id === row.groupId && r.kind === "image");
+      if (!main || main.archivedAt) continue;
+      matches.push({
+        elementId: row.id,
+        imageId: main.id,
+        caption: main.text,
+        label: row.text,
+        sim,
+      });
+    }
+    matches.sort((a, b) => b.sim - a.sim);
+    const seen = new Set<string>();
+    const out: ElementMatch[] = [];
+    for (const m of matches) {
+      if (seen.has(m.imageId)) continue;
+      seen.add(m.imageId);
+      out.push(m);
+      if (out.length >= limit) break;
+    }
+    return out;
   }
 
   /**
@@ -1030,7 +1144,8 @@ export class MemoryStore {
     const mark = db.prepare("UPDATE memories SET archived_at = ? WHERE id = ?");
     for (const row of this.rows) {
       if (
-        (row.kind !== "fact" && row.kind !== "image" && row.kind !== "image-detail") ||
+        (row.kind !== "fact" && row.kind !== "image" &&
+          row.kind !== "image-detail" && row.kind !== "image-element") ||
         row.archivedAt
       ) continue;
       const age = daysSince(toIso(row.updatedAt), now);

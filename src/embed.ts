@@ -108,7 +108,13 @@ export function fallbackEmbedder(): Embedder {
       return texts.map((text) => bigramVector(text));
     },
     async embedImages(images: string[]): Promise<(Float32Array | null)[]> {
-      return images.map(() => null);
+      // 测试专用（冒烟设 PYGMALION_TEST_IMAGE_EMBED=1）：给确定性伪向量，
+      // 让"检测→裁剪→要素 embedding→图查要素"整条链路无 key 也能验证。
+      // 生产兜底模式看不懂图 → null（要素层不产生，检索走文字概念）。
+      const testVec = process.env["PYGMALION_TEST_IMAGE_EMBED"] === "1";
+      return images.map((img) =>
+        testVec ? bigramVector("img:" + img.slice(0, 128)) : null,
+      );
     },
   };
 }

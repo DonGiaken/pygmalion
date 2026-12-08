@@ -200,7 +200,7 @@
 - **回复后异步补记"共同时刻"**：她的话里的共同经历也抽（`他们聊到……`，importance 压到 ≤0.35），失败静默、不阻塞回复；她沉默或空回复时不抽。
 - 回想端的难度不变，由检索打分（0.45 语义 + 0.30 时间衰减 + 0.25 重要性×置信度）与 `applyForgetting` 承担——存得多、想起难，符合人类。
 
-## 11. 要素级特征（2026-12-09 用户确定方向，待实现）
+## 11. 要素级特征（2026-12-09 用户确定方向，已实现）
 
 > 除了整图 embedding，要把图片的**主要要素分割出来分别 embedding**。
 > 用户拍板：① 裁片不留（向量即弃）；② 检测用 Qwen3-VL（VISION 通道要包围框）；
@@ -258,18 +258,21 @@
 | 编码 | 要素 embed 失败 | 该要素行**不落库**（裁片已弃，不可补） |
 | 兜底 | 本地二元组 embedder | 看不懂图 → 不产生要素行 |
 
-### 11.5 实现要点（开工前注意）
+### 11.5 实现要点（已落地）
 
-- **新依赖 sharp**（docker 镜像加一层），`crop` 做成可注入函数——测试模式用假裁片，
-  不引入原生依赖也能跑冒烟。
-- 新增 `prompts/vision-elements.md`（检测 prompt）；mock-llm 加 `vision-elements`
-  分支返回固定框。
-- 冒烟增节：发图 → 断言 `kind='image-element'` 行落库（label/box 正确）、
-  `/api/find-similar` 能查到相同要素、无 VISION 时零要素行不阻塞。
+- **新依赖 sharp**（本地裁剪，Dockerfile 装 linuxmusl 预编译；compose 匿名卷
+  `/app/node_modules` 保住镜像依赖不被全目录挂载盖掉；依赖变更要
+  `docker compose up -d --build`）。`cropRegion` 用动态 import——sharp 加载失败
+  不拖垮服务，要素层静默降级。
+- `prompts/vision-elements.md` 检测 prompt；mock-llm 有 `vision-elements` 分支返回固定框。
+- 冒烟（`PYGMALION_TEST_IMAGE_EMBED=1` 确定性伪向量，无 key）：
+  发图 → 断言 `kind='image-element'` 行落库（label/box 正确）、
+  `/api/find-similar` 命中同要素（sim≥0.9）、无对应图消息 404。
+- 单元：test-memory 要素块（落库/查同要素/无关查不到/不进主池/回想带要素/归档后查不到）。
 
 ## 10. 待定与下一步
 
-1. **要素级特征（§11）实现**：检测 → sharp 裁剪 → 裁片批量 embed → `image-element` 行 + `/api/find-similar`；
+1. ~~要素级特征（§11）实现~~ ✅ 已完成（2026-12-09）；
 2. 视觉 LLM 具体型号（`VISION_*` 配置；缺省回退 deepseek-flash 原生视觉）；
 3. `GEN_*` 文生图通道：复用 DSH image2 已配的那家，还是硅基流动图生成（接口已就位，填配置即生效）；
 4. 新空间阈值实际值（`pnpm calibrate` 标定后回填 §4/§11.3）；

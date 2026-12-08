@@ -19,5 +19,9 @@
   "devDependencies": {
     "@types/node": "^22.10.2",
     "typescript": "^5.7.2"
-  }
+  },
+  "dependencies": {
+    "sharp": "^0.35.6"
+  },
+  "packageManager": "pnpm@11.8.0"
 }

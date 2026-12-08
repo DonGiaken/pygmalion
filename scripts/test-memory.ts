@@ -369,6 +369,44 @@ console.log("\n── 联觉：文字事实 ↔ 图像记忆自动关联 ──"
   rmSync(dir, { recursive: true, force: true });
 }
 
+// ---------------------------------------------------------------- 要素级特征
+
+console.log("\n── 要素级：addImageElements / searchElements ──");
+{
+  const { store, dir } = fresh();
+  const imgId = store.addImageMemory({
+    caption: "他给我看过一张照片，一只猫蹲在阳台",
+    concepts: [{ text: "猫" }],
+  });
+  const vecCat = bigramVector("img:cat-crop");
+  const vecPlant = bigramVector("img:plant-crop");
+  const n = store.addImageElements(imgId, [
+    { label: "猫", box: [100, 200, 500, 600], weight: 0.8, vec: vecCat },
+    { label: "绿萝", box: [700, 700, 900, 900], weight: 0.3, vec: vecPlant },
+  ]);
+  eq("要素行落库 2 条", n, 2);
+
+  const hit = store.searchElements(vecCat, 5);
+  eq("同要素能查到", hit.length, 1);
+  eq("命中的是猫要素", hit[0]?.label, "猫");
+  eq("带主行 caption", hit[0]?.caption.includes("猫"), true);
+  eq("无关向量查不到", store.searchElements(bigramVector("unrelated:vehicle"), 5).length, 0);
+
+  // 主检索池不含要素行
+  const pool = store.retrieve("猫", 10, new Date());
+  eq("要素行不进主检索池", pool.some((f) => f.text === "绿萝"), false);
+
+  // 回想带要素清单（label/box/weight）
+  const recall = store.recallImage(imgId);
+  eq("回想带要素清单", recall.elements?.length, 2);
+  eq("要素 box 正确", JSON.stringify(recall.elements?.[0]?.box), JSON.stringify([100, 200, 500, 600]));
+
+  // 遗忘覆盖要素行：主行归档后要素查不到
+  store.applyForgetting(new Date(Date.now() + 330 * 86_400_000));
+  eq("主行归档后要素查不到", store.searchElements(vecCat, 5).length, 0);
+  rmSync(dir, { recursive: true, force: true });
+}
+
 console.log(`\n════════════════════════════`);
 console.log(`  通过 ${pass} · 失败 ${fail}`);
 if (fail > 0) process.exitCode = 1;
