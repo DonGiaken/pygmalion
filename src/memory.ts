@@ -42,6 +42,7 @@ import {
   isSyncEmbedder,
   type Embedder,
 } from "./embed.ts";
+import { rngFromEnv } from "./rng.ts";
 import type { Fact, Turn } from "./types.ts";
 
 // ---------------------------------------------------------------- 文本工具
@@ -124,6 +125,70 @@ const LINK_JAC = 0.3;
 /** 每条记忆最多带几条联觉联想（避免资料块膨胀） */
 const LINK_LIMIT = 3;
 
+// ---------------------------------------------------------------- 印象动力学（2026-12 用户拍板）
+
+/** 每次被直接回忆的强化量（艾宾浩斯：复习一次，保留曲线整体上移） */
+const RECALL_BOOST = 0.08;
+/** 被联想"带出"的强化量 —— 间接想起，比直接回忆弱一半 */
+const ASSOC_BOOST = 0.04;
+/** 扩散一跳的权重衰减 */
+const HOP_DECAY = 0.5;
+/** 扩散阈值（同空间余弦；降级 Jaccard 用 LINK_JAC） */
+const SPREAD_THRESHOLD = 0.45;
+/** 扩散总上限与每跳上限（联想是受限的，不能把全库串进 prompt） */
+const SPREAD_MAX = 6;
+const HOP1_MAX = 4;
+const HOP2_MAX = 3;
+
+/**
+ * 艾宾浩斯遗忘曲线的半衰期（天），按重要性分档：
+ * 重要 ≥0.7 → 90 天；普通 ≥0.4 → 30 天；琐碎 → 7 天。
+ * 形状：R(t) = strength × e^(-t/半衰期) —— 先快后慢，与艾宾浩斯一致。
+ */
+export function halfLifeDays(importance: number): number {
+  if (importance >= 0.7) return 90;
+  if (importance >= 0.4) return 30;
+  return 7;
+}
+
+/**
+ * 合并两条记忆文本：**优先追加**（用户拍板）。
+ * 互不包含 → "旧；新"追加；新文本更完整 → 用新的；旧更完整 → 不动。
+ */
+export function mergeText(oldText: string, nextText: string): string {
+  if (!oldText.includes(nextText) && !nextText.includes(oldText)) {
+    return `${oldText}；${nextText}`;
+  }
+  if (nextText.length > oldText.length) return nextText;
+  return oldText;
+}
+
+/** 按权重无放回抽样（权重即"被联想到的概率"，印象分越高越容易被带出） */
+function weightedSample<T extends { weight: number }>(
+  pool: readonly T[],
+  take: number,
+  rng: () => number,
+): T[] {
+  const items = [...pool];
+  const out: T[] = [];
+  while (out.length < take && items.length > 0) {
+    const total = items.reduce((sum, it) => sum + it.weight, 0);
+    if (total <= 0) break;
+    let roll = rng() * total;
+    let index = 0;
+    for (let i = 0; i < items.length; i++) {
+      roll -= items[i]!.weight;
+      if (roll <= 0) {
+        index = i;
+        break;
+      }
+    }
+    const chosen = items.splice(index, 1)[0];
+    if (chosen) out.push(chosen);
+  }
+  return out;
+}
+
 // ---------------------------------------------------------------- 存储行
 
 interface Row {
@@ -146,6 +211,8 @@ interface Row {
   updatedAt: number;
   lastAccessedAt: number | null;
   accessCount: number;
+  /** strength 的锚点时间（秒）：衰减从这里起算，每次强化时刷新 */
+  strengthAt: number | null;
   /** 图像记忆主行的结构化印象（palette/mood/composition/尺寸），JSON 文本 */
   meta: string | null;
   /** 图像概念行 → 主行 id（image-detail → image） */
@@ -174,7 +241,8 @@ CREATE TABLE IF NOT EXISTS memories (
   created_at REAL NOT NULL,
   updated_at REAL NOT NULL,
   last_accessed_at REAL,
-  access_count INTEGER NOT NULL DEFAULT 0
+  access_count INTEGER NOT NULL DEFAULT 0,
+  strength_at REAL
 );
 CREATE INDEX IF NOT EXISTS memories_live ON memories(kind, archived_at);
 CREATE INDEX IF NOT EXISTS memories_group ON memories(group_id);
@@ -260,11 +328,14 @@ export class MemoryStore {
   private lastQueryVec: Float32Array | null = null;
   /** 联觉链接（fact ↔ image），内存镜像，写时同步 */
   private linkRows: Array<{ aId: string; bId: string; strength: number }> = [];
+  /** 联想扩散的采样随机源（测试注入确定性种子） */
+  private assocRng: () => number;
 
-  constructor(dir: string, embedder?: Embedder) {
+  constructor(dir: string, embedder?: Embedder, rng?: () => number) {
     this.dir = dir;
     // 可注入（测试用假云端 embedder，验证异步补算链路）
     this.embedder = embedder ?? getEmbedder();
+    this.assocRng = rng ?? rngFromEnv();
   }
 
   private path(name: string): string {
@@ -284,6 +355,7 @@ export class MemoryStore {
     for (const stmt of [
       "ALTER TABLE memories ADD COLUMN meta TEXT",
       "ALTER TABLE memories ADD COLUMN group_id TEXT",
+      "ALTER TABLE memories ADD COLUMN strength_at REAL",
     ]) {
       try {
         db.exec(stmt);
@@ -349,7 +421,7 @@ export class MemoryStore {
       "SELECT id, kind, text, embedding, embedding_model, strength, importance, " +
         "confidence, valence, intensity, keywords, source, revision, superseded_by, " +
         "meta, group_id, archived_at, created_at, updated_at, last_accessed_at, " +
-        "access_count FROM memories",
+        "access_count, strength_at FROM memories",
     );
     const rows: Row[] = [];
     for (const r of stmt.all() as Array<Record<string, unknown>>) {
@@ -377,6 +449,7 @@ export class MemoryStore {
         updatedAt: Number(r.updated_at),
         lastAccessedAt: r.last_accessed_at === null ? null : Number(r.last_accessed_at),
         accessCount: Number(r.access_count),
+        strengthAt: r.strength_at === null ? null : Number(r.strength_at),
       });
     }
     return rows;
@@ -448,13 +521,14 @@ export class MemoryStore {
       updatedAt: input.updatedAt || now,
       lastAccessedAt: null,
       accessCount: 0,
+      strengthAt: null,
     };
     db.prepare(
       "INSERT INTO memories (id, kind, text, embedding, embedding_model, strength, " +
         "importance, confidence, valence, intensity, keywords, source, revision, " +
         "superseded_by, meta, group_id, archived_at, created_at, updated_at, " +
-        "last_accessed_at, access_count) " +
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, NULL, 0)",
+        "last_accessed_at, access_count, strength_at) " +
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, NULL, 0, NULL)",
     ).run(
       row.id,
       row.kind,
@@ -531,12 +605,15 @@ export class MemoryStore {
       const { merge, conflict } = this.thresholds(inputVec, bestMatch);
 
       if (bestMatch && bestScore >= merge) {
-        // 重复：刷新，并轻微提升置信度（多次提到同一件事 → 更可信）
+        // 重复：**优先追加**（用户拍板）—— 新说法拼进旧记忆，而不是丢弃
+        bestMatch.text = mergeText(bestMatch.text, text);
         bestMatch.confidence = Math.min(1, bestMatch.confidence + 0.1);
         bestMatch.updatedAt = now;
         db.prepare(
-          "UPDATE memories SET confidence = ?, updated_at = ? WHERE id = ?",
-        ).run(bestMatch.confidence, bestMatch.updatedAt, bestMatch.id);
+          "UPDATE memories SET text = ?, confidence = ?, updated_at = ? WHERE id = ?",
+        ).run(bestMatch.text, bestMatch.confidence, bestMatch.updatedAt, bestMatch.id);
+        // 合并也算一次回忆（重新编码）：衰减 + 强化
+        this.reinforce(bestMatch, RECALL_BOOST, new Date(now * 1000));
         merged++;
         continue;
       }
@@ -1013,6 +1090,101 @@ export class MemoryStore {
     return pairs;
   }
 
+  // ------------------------------------------------------------ 印象动力学
+
+  /**
+   * 记忆当前的"印象分"：strength 按艾宾浩斯曲线衰减到 now。
+   * 锚点 = strength_at（每次强化时刷新）；旧库没有该列 → 用 updated_at。
+   */
+  effectiveStrength(row: Row, now: Date): number {
+    const anchor = row.strengthAt ?? row.updatedAt;
+    const days = Math.max(0, (now.getTime() / 1000 - anchor) / 86400);
+    return Math.max(0, Math.min(1, row.strength * Math.exp(-days / halfLifeDays(row.importance))));
+  }
+
+  /** 公开版：按 id 查印象分（调试 / 测试 / 面板用） */
+  strengthOf(id: string, now: Date = new Date()): number | null {
+    const row = this.rows.find((r) => r.id === id);
+    return row ? this.effectiveStrength(row, now) : null;
+  }
+
+  /**
+   * 回忆即强化：先衰减到 now，再加 alpha，写回并记访问。
+   * 艾宾浩斯语义：每次复习把保留曲线整体抬高一点（有上限）。
+   */
+  private reinforce(row: Row, alpha: number, now: Date): void {
+    const db = this.open();
+    const eff = this.effectiveStrength(row, now);
+    const stamp = now.getTime() / 1000;
+    row.strength = Math.min(1, eff + alpha);
+    row.strengthAt = stamp;
+    row.lastAccessedAt = stamp;
+    row.accessCount += 1;
+    db.prepare(
+      "UPDATE memories SET strength = ?, strength_at = ?, last_accessed_at = ?, " +
+        "access_count = access_count + 1 WHERE id = ?",
+    ).run(row.strength, row.strengthAt, row.lastAccessedAt, row.id);
+  }
+
+  /**
+   * 联想扩散（1~2 跳，概率采样）。
+   *
+   * 机制（docs/feature-vector-memory.md 关联方案 A）：
+   *   主记忆当激活源 → 与全库算相似度（同空间余弦 ≥0.45，否则 Jaccard ≥0.3）
+   *   → 权重 = 相似度 × 0.5^跳数 × 源印象分 × 候选印象分
+   *   → 按权重**概率抽样**（印象分越高越容易被联想到，像人）
+   *   第 1 跳最多 4 条、第 2 跳最多 3 条、总共最多 6 条。
+   * 被带出的记忆也算被回忆（半额强化 ASSOC_BOOST）。
+   * 返回 Fact[]（含 kind，image 主行也算"眼前闪过"的那张）。
+   */
+  spread(ids: readonly string[], now: Date = new Date(), options: { limit?: number } = {}): Fact[] {
+    const limit = options.limit ?? SPREAD_MAX;
+    const mains = ids
+      .map((id) => this.rows.find((r) => r.id === id))
+      .filter((r): r is Row => !!r && !r.archivedAt && !r.supersededBy);
+    if (mains.length === 0) return [];
+
+    const seen = new Set<string>(ids);
+    const picked: Row[] = [];
+    let sources = mains;
+    const hopCaps = [0, HOP1_MAX, HOP2_MAX];
+
+    for (let hop = 1; hop <= 2 && picked.length < limit; hop++) {
+      const best = new Map<string, { row: Row; weight: number }>();
+      for (const src of sources) {
+        const srcStrength = this.effectiveStrength(src, now);
+        for (const row of this.rows) {
+          if (seen.has(row.id) || row.archivedAt || row.supersededBy) continue;
+          // 与召回同一池：文字事实 + 图像主行（概念行随主行聚合）
+          if (row.kind !== "fact" && row.kind !== "image") continue;
+          const sameSpace =
+            !!src.embedding && !!row.embedding && src.embeddingModel === row.embeddingModel;
+          const sim = sameSpace
+            ? Math.max(0, cosine(src.embedding!, row.embedding!))
+            : jaccard(tokenize(src.text), tokenize(row.text));
+          const threshold = sameSpace ? SPREAD_THRESHOLD : LINK_JAC;
+          if (sim < threshold) continue;
+          const weight =
+            sim * Math.pow(HOP_DECAY, hop) * srcStrength * this.effectiveStrength(row, now);
+          if (weight <= 0) continue;
+          const prev = best.get(row.id);
+          if (!prev || weight > prev.weight) best.set(row.id, { row, weight });
+        }
+      }
+      const take = Math.min(hopCaps[hop]!, limit - picked.length);
+      const chosen = weightedSample([...best.values()], take, this.assocRng);
+      for (const c of chosen) {
+        seen.add(c.row.id);
+        picked.push(c.row);
+      }
+      sources = chosen.map((c) => c.row);
+      if (sources.length === 0) break;
+    }
+
+    for (const row of picked) this.reinforce(row, ASSOC_BOOST, now);
+    return picked.map((r) => this.rowToFact(r));
+  }
+
   // ------------------------------------------------------------ 检索
 
   /**
@@ -1079,17 +1251,8 @@ export class MemoryStore {
     scored.sort((a, b) => b.score - a.score);
     const top = scored.slice(0, limit);
 
-    // 回忆即强化记账：记录访问，强度刷新留给后续"衰减与强化"话题
-    const db = this.open();
-    const stamp = Date.now() / 1000;
-    const bump = db.prepare(
-      "UPDATE memories SET last_accessed_at = ?, access_count = access_count + 1 WHERE id = ?",
-    );
-    for (const { row } of top) {
-      bump.run(stamp, row.id);
-      row.lastAccessedAt = stamp;
-      row.accessCount += 1;
-    }
+    // 回忆即强化：艾宾浩斯 —— 衰减到当前，再加 RECALL_BOOST，写回
+    for (const { row } of top) this.reinforce(row, RECALL_BOOST, now);
 
     return top.map(({ row }) => this.rowToFact(row));
   }
@@ -1106,6 +1269,7 @@ export class MemoryStore {
   private rowToFact(row: Row): Fact {
     return {
       id: row.id,
+      kind: row.kind,
       text: row.text,
       confidence: row.confidence,
       importance: row.importance,
