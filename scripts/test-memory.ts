@@ -13,6 +13,7 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 
 import { bigramVector, type Embedder } from "../src/embed.ts";
 import { MemoryStore, jaccard, tokenize } from "../src/memory.ts";
@@ -246,7 +247,52 @@ console.log("\n── 云端模式：写后异步补算 + 失败降级 ──");
   rmSync(dir, { recursive: true, force: true });
 }
 
-// ---------------------------------------------------------------- 图像记忆
+// ---------------------------------------------------------------- 旧库升级
+
+console.log("\n── 旧库升级：无 meta/group_id 列的老表必须能启动 ──");
+{
+  const dir = mkdtempSync(join(tmpdir(), "pyg-mem-"));
+  // 模拟部署前的老 schema（图像记忆上线前的表结构，没有 meta / group_id）
+  const legacy = new DatabaseSync(join(dir, "memories.sqlite3"));
+  legacy.exec(`
+CREATE TABLE memories (
+  id TEXT PRIMARY KEY,
+  kind TEXT NOT NULL DEFAULT 'fact',
+  text TEXT NOT NULL,
+  embedding BLOB,
+  embedding_model TEXT,
+  strength REAL NOT NULL DEFAULT 1,
+  importance REAL NOT NULL DEFAULT 0.5,
+  confidence REAL NOT NULL DEFAULT 0.7,
+  valence REAL,
+  intensity REAL,
+  keywords TEXT NOT NULL DEFAULT '[]',
+  source TEXT NOT NULL DEFAULT 'user',
+  revision INTEGER NOT NULL DEFAULT 1,
+  superseded_by TEXT,
+  archived_at REAL,
+  created_at REAL NOT NULL,
+  updated_at REAL NOT NULL,
+  last_accessed_at REAL,
+  access_count INTEGER NOT NULL DEFAULT 0
+);
+`);
+  legacy
+    .prepare("INSERT INTO memories (id, kind, text, created_at, updated_at) VALUES (?, ?, ?, ?, ?)")
+    .run("old-1", "fact", "养了一只叫团子的猫", 1, 1);
+  legacy.close();
+
+  const store = new MemoryStore(dir);
+  store.load(); // ★ 回归守卫：这里曾抛 no such column: group_id（索引先于 ALTER 执行）
+  eq("旧库能正常打开", store.facts.length, 1);
+  eq("旧数据还在", store.facts[0]?.text, "养了一只叫团子的猫");
+  const id = store.addImageMemory({
+    caption: "他给我看过一张照片，一只猫蹲在阳台",
+    concepts: [{ text: "猫" }],
+  });
+  eq("升级后能写图像记忆", store.recallImage(id).main !== null, true);
+  rmSync(dir, { recursive: true, force: true });
+}
 
 console.log("\n── 图像记忆：主行 + 概念行、回想聚合、参与检索 ──");
 {

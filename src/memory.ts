@@ -268,10 +268,10 @@ export class MemoryStore {
     const db = new DatabaseSync(this.path("memories.sqlite3"));
     db.exec("PRAGMA journal_mode=WAL");
     db.exec("PRAGMA busy_timeout=5000");
-    db.exec(DDL);
-    db.exec(LINKS_DDL);
-    // 旧库升级：memories 表新增 meta / group_id 两列（图像记忆）。
-    // 新库的 CREATE TABLE 已含这两列，ALTER 报 duplicate column —— 幂等吞掉。
+    // ★ 顺序不能换：旧库（没有 meta / group_id 列）必须先 ALTER 补列，
+    //   再跑 DDL —— 因为 DDL 里的 CREATE INDEX memories_group ON memories(group_id)
+    //   要求列已存在。新库表还没建，ALTER 会失败，幂等吞掉即可。
+    //   （2026-12-08 服务器部署踩过：反着来会 "no such column: group_id" 启动崩溃。）
     for (const stmt of [
       "ALTER TABLE memories ADD COLUMN meta TEXT",
       "ALTER TABLE memories ADD COLUMN group_id TEXT",
@@ -279,9 +279,11 @@ export class MemoryStore {
       try {
         db.exec(stmt);
       } catch {
-        /* 列已存在 */
+        /* 列已存在 / 表还不存在（新库） */
       }
     }
+    db.exec(DDL);
+    db.exec(LINKS_DDL);
     this.db = db;
     return db;
   }

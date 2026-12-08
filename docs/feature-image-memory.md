@@ -118,6 +118,10 @@
 - 触发点：启动 load、每次新写入、`flushEmbeddings`——**重启即开始，中断可续**。
 - 断点语义天然正确：已迁的行模型名已更新，未迁的行还是旧值，重跑只补剩下的。
 - 失败行保留旧向量（非 NULL），下次再补；单批失败不拖垮整链。
+- ★ **旧表升级顺序**：`ALTER TABLE ADD COLUMN meta/group_id` 必须在 `db.exec(DDL)` **之前**——
+  DDL 里的 `CREATE INDEX memories_group ON memories(group_id)` 依赖新列；
+  反着来旧库启动直接崩 `no such column: group_id`（2026-12-08 服务器部署踩过）。
+  回归守卫：scripts/test-memory.ts「旧库升级」块（手工造老 schema 再打开）。
 - ★ 重嵌入只覆盖**文字可重算**的行（`fact` / `image-detail`）；`image` 主行的图向量在编码时用原图算好、原图即弃，**不参与重嵌入**（缺了也无法补，走概念文字兜底并启动告警）。
 
 ### 6.2 过渡期行为（重嵌入进行中）
