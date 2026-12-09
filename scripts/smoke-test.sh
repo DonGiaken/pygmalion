@@ -219,6 +219,7 @@ fi
 PYGMALION_PERSONA="$SMOKE_PERSONA" \
   LLM_BASE_URL=http://127.0.0.1:8899/v1 LLM_API_KEY=test LLM_MODEL=mock \
   PYGMALION_PORT=$WEB_PORT PYGMALION_DELAY=0 \
+  PYGMALION_TEST_IMAGE_EMBED=1 \
   node --experimental-strip-types src/server.ts > /tmp/pygmalion-smoke-web.log 2>&1 &
 WEB_PID=$!
 sleep 2
@@ -338,11 +339,86 @@ for _ in $(seq 1 100); do
   sleep 0.25
 done
 grep -q "vision" /tmp/pygmalion-smoke-mock.log && ok "图片转述调用发生了" || bad "图片转述调用没发生"
+# ★ 概念提取请求一定发生（vision-concepts 的 system 特征串进 dump）。
+#   不再用 chat dump 断言"转述进上下文"：她可能选择沉默（10%），
+#   沉默时没有 chat 请求、dump 里自然没有 herView —— 那不该算失败。
 for _ in $(seq 1 100); do
-  grep -rq "他发来一张图片" "$DUMP" 2>/dev/null && break
+  grep -rq "他刚刚在聊天里发给你一张图" "$DUMP" 2>/dev/null && break
   sleep 0.25
 done
-grep -rq "他发来一张图片" "$DUMP" 2>/dev/null && ok "转述文字进了她的上下文" || bad "转述文字没进她的上下文"
+grep -rq "他刚刚在聊天里发给你一张图" "$DUMP" 2>/dev/null \
+  && ok "图像概念提取调用发生了" || bad "图像概念提取调用没发生"
+
+# ★ 图像记忆（docs/feature-image-memory.md）：发图后 memories 表应有
+#   kind='image' 主行（caption 带主语）+ kind='image-detail' 概念行；原图不进记忆。
+SMOKE_MEM_DB="$TEST_DATA_ROOT/personas/${SMOKE_PERSONA}/memory/memories.sqlite3"
+for _ in $(seq 1 100); do
+  python3 - "$SMOKE_MEM_DB" <<'PYEOF' 2>/dev/null && break
+import sqlite3,sys
+db=sqlite3.connect(sys.argv[1])
+rows=db.execute("SELECT kind,text FROM memories").fetchall()
+images=[r for r in rows if r[0]=="image"]
+details=[r for r in rows if r[0]=="image-detail"]
+sys.exit(0 if images and details and "一只猫" in images[0][1] and any("猫" in d[1] for d in details) else 1)
+PYEOF
+  sleep 0.25
+done
+python3 - "$SMOKE_MEM_DB" <<'PYEOF' && ok "图像记忆落库（主行+概念行）" || bad "图像记忆没落库"
+import sqlite3,sys
+db=sqlite3.connect(sys.argv[1])
+rows=db.execute("SELECT kind,text FROM memories").fetchall()
+images=[r for r in rows if r[0]=="image"]
+details=[r for r in rows if r[0]=="image-detail"]
+sys.exit(0 if images and details and "一只猫" in images[0][1] and any("猫" in d[1] for d in details) else 1)
+PYEOF
+
+# ★ 回想接口：按消息 id 找回图像记忆。冒烟环境没有 GEN_*/EMBED_*，
+#   只文字回想（无图、无还原度），caption 与存活概念必须回来。
+RECALL="$(curl -s -X POST "http://127.0.0.1:$WEB_PORT/api/recall-image" \
+  -H 'Content-Type: application/json' -d '{"messageId":"img-1"}')"
+echo "$RECALL" | python3 -c "
+import json,sys
+d=json.load(sys.stdin)
+sys.exit(0 if isinstance(d.get('caption'),str) and '猫' in d['caption']
+  and isinstance(d.get('details'),list) and len(d['details'])>0 and d.get('image') is None else 1)" \
+  && ok "回想接口返回文字记忆" || bad "回想接口异常：$RECALL"
+
+CODE="$(curl -s -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:$WEB_PORT/api/recall-image" \
+  -H 'Content-Type: application/json' -d '{"messageId":"img-nope"}')"
+check "回想不存在的图得到 404" "$CODE" "404"
+
+# ★ 要素级（docs §11）：检测 → 裁剪 → 裁片 embedding → image-element 行 → 图查要素。
+#   冒烟图 1×1 PNG + mock 框占满整图 + PYGMALION_TEST_IMAGE_EMBED=1 的确定性伪向量。
+for _ in $(seq 1 100); do
+  python3 - "$SMOKE_MEM_DB" <<'PYEOF' 2>/dev/null && break
+import sqlite3,sys
+db=sqlite3.connect(sys.argv[1])
+rows=db.execute("SELECT kind,text,meta FROM memories").fetchall()
+els=[r for r in rows if r[0]=="image-element"]
+sys.exit(0 if els and els[0][1]=="猫" and "box" in (els[0][2] or "") else 1)
+PYEOF
+  sleep 0.25
+done
+python3 - "$SMOKE_MEM_DB" <<'PYEOF' && ok "要素行落库（label+box）" || bad "要素行没落库"
+import sqlite3,sys
+db=sqlite3.connect(sys.argv[1])
+rows=db.execute("SELECT kind,text,meta FROM memories").fetchall()
+els=[r for r in rows if r[0]=="image-element"]
+sys.exit(0 if els and els[0][1]=="猫" and "box" in (els[0][2] or "") else 1)
+PYEOF
+
+FIND="$(curl -s -X POST "http://127.0.0.1:$WEB_PORT/api/find-similar" \
+  -H 'Content-Type: application/json' -d '{"messageId":"img-1"}')"
+echo "$FIND" | python3 -c "
+import json,sys
+d=json.load(sys.stdin)
+ms=d.get('matches') or []
+sys.exit(0 if len(ms)>0 and '猫' in (ms[0].get('label') or '') and ms[0].get('sim',0)>=0.9 else 1)" \
+  && ok "图查要素命中（同要素、相似度≥0.9）" || bad "图查要素没命中：$FIND"
+
+CODE="$(curl -s -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:$WEB_PORT/api/find-similar" \
+  -H 'Content-Type: application/json' -d '{"messageId":"img-nope"}')"
+check "查不存在的图消息得到 404" "$CODE" "404"
 
 # 状态接口正常
 curl -s "http://127.0.0.1:$WEB_PORT/api/state" | grep -q '"state"' && ok "状态接口正常" || bad "状态接口异常"

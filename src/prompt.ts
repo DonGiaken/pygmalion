@@ -97,6 +97,8 @@ export function buildMemoryBlock(
   facts: readonly Fact[],
   conflicts: ReadonlyArray<[Fact, Fact]>,
   now: Date,
+  hints?: ReadonlyMap<string, Array<{ id: string; text: string; kind: string; strength: number }>>,
+  related?: readonly Fact[],
 ): string {
   if (facts.length === 0) {
     return [
@@ -111,7 +113,18 @@ export function buildMemoryBlock(
     const when =
       age < 1 ? "今天" : age < 3 ? "前几天" : age < 30 ? `${Math.round(age)} 天前` : `${Math.round(age / 30)} 个月前`;
     const unsure = fact.confidence < 0.6 ? "（不太确定）" : "";
-    return `- ${withSubject(fact.text)}${unsure} — ${when}`;
+    const base = `- ${withSubject(fact.text)}${unsure} — ${when}`;
+    // 联觉（docs/feature-image-memory.md §10）：说到事 → 闪过图，想到图 → 带出事。
+    const linkLines = (hints?.get(fact.id) ?? []).map((h) => {
+      if (h.kind === "image") {
+        const subject = h.text
+          .replace(/^他给我看过一张照片[，,]\s*/, "")
+          .trim();
+        return `    ↳ 眼前闪过他给你看过的一张照片：${subject}`;
+      }
+      return `    ↳ 顺带想起：${withSubject(h.text)}`;
+    });
+    return [base, ...linkLines].join("\n");
   });
 
   const blocks = [
@@ -141,6 +154,30 @@ export function buildMemoryBlock(
         ([a, b]) => `- 「${a.text}」 vs 「${b.text}」`,
       ),
     );
+  }
+
+  // 语义扩散（1~2 跳，概率采样）带出来的记忆 —— 与直接检索分开标注
+  if (related && related.length > 0) {
+    const seen = new Set(facts.map((f) => f.id));
+    const lines = related
+      .filter((r) => !seen.has(r.id))
+      .map((r) => {
+        if (r.kind === "image") {
+          const subject = r.text.replace(/^他给我看过一张照片[，,]\s*/, "").trim();
+          return `- 眼前闪过他给你看过的一张照片：${subject}`;
+        }
+        return `- 顺带想起：${withSubject(r.text)}`;
+      });
+    if (lines.length > 0) {
+      blocks.push(
+        "",
+        "## 连带想起来的",
+        "",
+        ...lines,
+        "",
+        "（这些是刚才那几条记忆连带出来的。自然的时候可以提，也可以不提。）",
+      );
+    }
   }
 
   return blocks.join("\n");
@@ -224,11 +261,18 @@ export function buildContextPrompt(context: PromptContext): string {
     facts = [...facts].sort(() => Math.random() - 0.5);
   }
   const conflicts = memory.detectConflicts(facts);
+  // 联觉：检索到的记忆（含图像行）各带哪几条"眼前闪过 / 顺带想起"
+  const hints = memory.associationsOf(facts.map((f) => f.id));
+  // 语义扩散（1~2 跳，概率）：印象分越高越容易被带出来
+  const related = memory.spread(
+    facts.map((f) => f.id),
+    now,
+  );
 
   const blocks: string[] = [
     "# 本轮资料（这不是对话，是你这轮可以参考的东西）",
     "",
-    buildMemoryBlock(facts, conflicts, now),
+    buildMemoryBlock(facts, conflicts, now, hints, related),
     "",
     "---",
     "",

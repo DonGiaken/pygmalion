@@ -13,9 +13,14 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 
-import { bigramVector, type Embedder } from "../src/embed.ts";
-import { MemoryStore, jaccard, tokenize } from "../src/memory.ts";
+import { bigramVector, normalize, type Embedder } from "../src/embed.ts";
+import { makeRng } from "../src/rng.ts";
+import { MemoryStore, halfLifeDays, jaccard, mergeText, tokenize } from "../src/memory.ts";
+
+// ★ 单元测试走本地兜底 embedder：测试模式（生产里兜底已被禁——不写脏向量）
+process.env["PYGMALION_TEST"] = "1";
 
 let pass = 0;
 let fail = 0;
@@ -26,9 +31,9 @@ const eq = <T,>(n: string, a: T, b: T) => {
   else bad(n, `期望 ${JSON.stringify(b)}，实际 ${JSON.stringify(a)}`);
 };
 
-function fresh(embedder?: Embedder): { store: MemoryStore; dir: string } {
+function fresh(embedder?: Embedder, rng?: () => number): { store: MemoryStore; dir: string } {
   const dir = mkdtempSync(join(tmpdir(), "pyg-mem-"));
-  const store = new MemoryStore(dir, embedder);
+  const store = new MemoryStore(dir, embedder, rng);
   store.load();
   return { store, dir };
 }
@@ -39,6 +44,10 @@ function stubCloudEmbedder(model: string): Embedder {
     model,
     async embed(texts: string[]): Promise<Float32Array[]> {
       return texts.map((text) => bigramVector(text));
+    },
+    async embedImages(images: string[]): Promise<(Float32Array | null)[]> {
+      // 测试用 stub 不真正看图：返回 null = 云端图向量缺失的降级路径
+      return images.map(() => null);
     },
   };
 }
@@ -239,6 +248,273 @@ console.log("\n── 云端模式：写后异步补算 + 失败降级 ──");
   await swapped.flushEmbeddings();
   const hit2 = swapped.retrieve("团子今天怎么样", 1, new Date("2026-11-24T15:00:00Z"));
   eq("换模型后自动重算并仍可检索", hit2[0]?.text.includes("团子"), true);
+  rmSync(dir, { recursive: true, force: true });
+}
+
+// ---------------------------------------------------------------- 旧库升级
+
+console.log("\n── 旧库升级：无 meta/group_id 列的老表必须能启动 ──");
+{
+  const dir = mkdtempSync(join(tmpdir(), "pyg-mem-"));
+  // 模拟部署前的老 schema（图像记忆上线前的表结构，没有 meta / group_id）
+  const legacy = new DatabaseSync(join(dir, "memories.sqlite3"));
+  legacy.exec(`
+CREATE TABLE memories (
+  id TEXT PRIMARY KEY,
+  kind TEXT NOT NULL DEFAULT 'fact',
+  text TEXT NOT NULL,
+  embedding BLOB,
+  embedding_model TEXT,
+  strength REAL NOT NULL DEFAULT 1,
+  importance REAL NOT NULL DEFAULT 0.5,
+  confidence REAL NOT NULL DEFAULT 0.7,
+  valence REAL,
+  intensity REAL,
+  keywords TEXT NOT NULL DEFAULT '[]',
+  source TEXT NOT NULL DEFAULT 'user',
+  revision INTEGER NOT NULL DEFAULT 1,
+  superseded_by TEXT,
+  archived_at REAL,
+  created_at REAL NOT NULL,
+  updated_at REAL NOT NULL,
+  last_accessed_at REAL,
+  access_count INTEGER NOT NULL DEFAULT 0
+);
+`);
+  legacy
+    .prepare("INSERT INTO memories (id, kind, text, created_at, updated_at) VALUES (?, ?, ?, ?, ?)")
+    .run("old-1", "fact", "养了一只叫团子的猫", 1, 1);
+  legacy.close();
+
+  const store = new MemoryStore(dir);
+  store.load(); // ★ 回归守卫：这里曾抛 no such column: group_id（索引先于 ALTER 执行）
+  eq("旧库能正常打开", store.facts.length, 1);
+  eq("旧数据还在", store.facts[0]?.text, "养了一只叫团子的猫");
+  const id = store.addImageMemory({
+    caption: "他给我看过一张照片，一只猫蹲在阳台",
+    concepts: [{ text: "猫" }],
+  });
+  eq("升级后能写图像记忆", store.recallImage(id).main !== null, true);
+  rmSync(dir, { recursive: true, force: true });
+}
+
+console.log("\n── 图像记忆：主行 + 概念行、回想聚合、参与检索 ──");
+{
+  const { store, dir } = fresh();
+  const id = store.addImageMemory({
+    caption: "他给我看过一张照片，橘猫蹲在窗台上",
+    concepts: [{ text: "橘猫" }, { text: "窗台" }, { text: "夕阳" }],
+    meta: { mood: "安静" },
+  });
+
+  const recall = store.recallImage(id);
+  eq("主行能回想", recall.main?.text.includes("橘猫"), true);
+  eq("概念全在（没被归档前）", recall.details.length, 3);
+  eq("meta 可读回", recall.meta?.["mood"], "安静");
+
+  // 图像主行参与检索（与文字事实同池）
+  store.addFacts([{ text: "他最近在练吉他" }]);
+  const imgHit = store.retrieve("你发我的那张猫的照片", 3, new Date("2026-11-24T15:00:00Z"));
+  eq("图记忆可被语义检索", imgHit.some((f) => f.id === id), true);
+  // 概念行不单独出池
+  eq("概念行不单独进检索结果", imgHit.some((f) => f.text === "夕阳"), false);
+
+  // 遗忘覆盖新 kind：细节行 importance 低 → 先归档；主行后归档。
+  // 细节寿命 ≈182 天、主行 ≈302 天（行创建于真实当前时间，按相对天数挑日期）
+  store.applyForgetting(new Date(Date.now() + 200 * 86_400_000));
+  const recall2 = store.recallImage(id);
+  eq("细节先忘（回想剩 0/3 条概念）", recall2.details.length, 0);
+  eq("主行还在（核心后忘）", recall2.main !== null, true);
+  // 再往后：主行也归档 = 她彻底忘了这张图
+  store.applyForgetting(new Date(Date.now() + 330 * 86_400_000));
+  eq("主行最终也归档", store.recallImage(id).main, null);
+  rmSync(dir, { recursive: true, force: true });
+}
+
+// ---------------------------------------------------------------- 联觉链接
+
+console.log("\n── 联觉：文字事实 ↔ 图像记忆自动关联 ──");
+{
+  const { store, dir } = fresh();
+  // 图先来（此时还没有相关事实 → 0 条链接）
+  const imgId = store.addImageMemory({
+    caption: "他给我看过一张照片，一只猫蹲在阳台",
+    concepts: [{ text: "猫" }, { text: "阳台" }],
+  });
+  eq("没有事实时不产生链接", store.linkCount, 0);
+
+  // 相关事实落库 → 自动链接（降级路径 Jaccard ≥ LINK_JAC）
+  store.addFacts([{ text: "一只猫蹲在阳台" }, { text: "他喜欢上海外滩的夜景" }]);
+  eq("相关事实自动链接到图", store.linkCount, 1);
+
+  const assoc = store.associationsOf([imgId]).get(imgId) ?? [];
+  eq("图侧能查到联想的事实", assoc.length, 1);
+  eq("联想的正是那条相关事实", assoc[0]?.text, "一只猫蹲在阳台");
+  eq("不相关的事实不链接", assoc.some((a) => a.text.includes("外滩")), false);
+
+  // 反向：新图落库自动链到已有事实
+  const img2 = store.addImageMemory({
+    caption: "他给我看过一张照片，上海外滩的夜景",
+    concepts: [{ text: "外滩" }],
+  });
+  const assoc2 = store.associationsOf([img2]).get(img2) ?? [];
+  eq("新图自动链到已有事实", assoc2.length, 1);
+  eq("链到的是外滩那条", assoc2[0]?.text, "他喜欢上海外滩的夜景");
+
+  // 事实侧反向查询：拿到图的那一边
+  const factId = store.facts.find((f) => f.text === "一只猫蹲在阳台")?.id ?? "";
+  const factAssoc = store.associationsOf([factId]).get(factId) ?? [];
+  eq("事实侧能查到联想的图", factAssoc.length, 1);
+  eq("联想的图是阳台那张", factAssoc[0]?.kind, "image");
+
+  // 归档后的图不再"闪过"（她忘了的，不联想）
+  store.applyForgetting(new Date(Date.now() + 330 * 86_400_000));
+  eq("归档后联想消失", (store.associationsOf([factId]).get(factId) ?? []).length, 0);
+  rmSync(dir, { recursive: true, force: true });
+}
+
+// ---------------------------------------------------------------- 要素级特征
+
+console.log("\n── 要素级：addImageElements / searchElements ──");
+{
+  const { store, dir } = fresh();
+  const imgId = store.addImageMemory({
+    caption: "他给我看过一张照片，一只猫蹲在阳台",
+    concepts: [{ text: "猫" }],
+  });
+  const vecCat = bigramVector("img:cat-crop");
+  const vecPlant = bigramVector("img:plant-crop");
+  const n = store.addImageElements(imgId, [
+    { label: "猫", box: [100, 200, 500, 600], weight: 0.8, vec: vecCat },
+    { label: "绿萝", box: [700, 700, 900, 900], weight: 0.3, vec: vecPlant },
+  ]);
+  eq("要素行落库 2 条", n, 2);
+
+  const hit = store.searchElements(vecCat, 5);
+  eq("同要素能查到", hit.length, 1);
+  eq("命中的是猫要素", hit[0]?.label, "猫");
+  eq("带主行 caption", hit[0]?.caption.includes("猫"), true);
+  eq("无关向量查不到", store.searchElements(bigramVector("unrelated:vehicle"), 5).length, 0);
+
+  // 主检索池不含要素行
+  const pool = store.retrieve("猫", 10, new Date());
+  eq("要素行不进主检索池", pool.some((f) => f.text === "绿萝"), false);
+
+  // 回想带要素清单（label/box/weight）
+  const recall = store.recallImage(imgId);
+  eq("回想带要素清单", recall.elements?.length, 2);
+  eq("要素 box 正确", JSON.stringify(recall.elements?.[0]?.box), JSON.stringify([100, 200, 500, 600]));
+
+  // 遗忘覆盖要素行：主行归档后要素查不到
+  store.applyForgetting(new Date(Date.now() + 330 * 86_400_000));
+  eq("主行归档后要素查不到", store.searchElements(vecCat, 5).length, 0);
+  rmSync(dir, { recursive: true, force: true });
+}
+
+console.log("\n── 印象动力学：艾宾浩斯衰减与回忆强化 ──");
+{
+  eq("半衰期分档：重要 90 天", halfLifeDays(0.9), 90);
+  eq("半衰期分档：普通 30 天", halfLifeDays(0.5), 30);
+  eq("半衰期分档：琐碎 7 天", halfLifeDays(0.1), 7);
+
+  const { store, dir } = fresh();
+  store.addFacts([{ text: "养了一只叫团子的猫", importance: 0.5 }]);
+  const id = store.facts[0]?.id ?? "";
+
+  // 把锚点拨到 60 天前：strength 按 e^(-60/30) 衰减
+  // ★ 直改库后必须 load() 重载 —— 内存镜像不会自动同步（生产=进程重启）
+  const now = new Date("2026-11-24T15:00:00Z");
+  const db = new DatabaseSync(join(dir, "memories.sqlite3"));
+  db.prepare("UPDATE memories SET updated_at = ? WHERE id = ?").run(
+    now.getTime() / 1000 - 60 * 86400,
+    id,
+  );
+  db.close();
+  store.load();
+  const decayed = store.strengthOf(id, now) ?? -1;
+  const expectDecayed = Math.exp(-60 / 30);
+  if (Math.abs(decayed - expectDecayed) < 0.01) ok(`艾宾浩斯衰减 e^(-60/30)=${decayed.toFixed(3)}`);
+  else bad("艾宾浩斯衰减", `期望 ${expectDecayed.toFixed(3)}，实际 ${decayed.toFixed(3)}`);
+
+  // 回忆一次 → 衰减后 +0.08
+  store.retrieve("团子", 5, now);
+  const boosted = store.strengthOf(id, now) ?? -1;
+  if (Math.abs(boosted - (expectDecayed + 0.08)) < 0.01) ok(`回忆强化 +0.08 → ${boosted.toFixed(3)}`);
+  else bad("回忆强化", `期望 ${(expectDecayed + 0.08).toFixed(3)}，实际 ${boosted.toFixed(3)}`);
+
+  eq("回忆后访问计数 +1", store.facts[0]?.accessCount, 1);
+  rmSync(dir, { recursive: true, force: true });
+}
+
+console.log("\n── 改写：合并时优先追加 ──");
+{
+  eq("互不包含 → 追加", mergeText("养了一只叫团子的猫", "团子是橘猫"), "养了一只叫团子的猫；团子是橘猫");
+  eq("新更完整 → 用新的", mergeText("养了一只叫团子的猫", "养了一只叫团子的猫和一只狗"), "养了一只叫团子的猫和一只狗");
+  eq("旧更完整 → 不动", mergeText("养了一只叫团子的猫和一只狗", "养了一只叫团子的猫"), "养了一只叫团子的猫和一只狗");
+
+  const { store, dir } = fresh();
+  store.addFacts([{ text: "养了一只叫团子的猫" }]);
+  const r = store.addFacts([{ text: "养了一只叫团子的猫的" }]);
+  eq("高度重合 → 合并不新增", r, { added: 0, merged: 1 });
+  eq("合并后文本换成更完整的", store.facts[0]?.text, "养了一只叫团子的猫的");
+  rmSync(dir, { recursive: true, force: true });
+}
+
+console.log("\n── 联想扩散：1~2 跳、概率采样、印象分加权 ──");
+{
+  // 受控向量空间：余弦完全可算。q/f1=e0，f2=0.8e0+0.6e1，img=0.5e0+0.86e1，其它=e2
+  const space = {
+    耳机: [1, 0, 0, 0],
+    "他经常戴耳机听歌": [1, 0, 0, 0],
+    "他买了降噪耳机": [0.8, 0.6, 0, 0],
+    "一张自拍，脖子上挂着耳机": [0.5, 0.86, 0, 0],
+    无关的事: [0, 0, 1, 0],
+  };
+  const embedder: Embedder = {
+    model: "test-space",
+    async embed(texts: string[]) {
+      return texts.map((t) => {
+        const raw = space[t as keyof typeof space];
+        const vec = new Float32Array(4);
+        if (raw) raw.forEach((v, i) => (vec[i] = v));
+        return normalize(vec);
+      });
+    },
+    async embedImages() {
+      return [];
+    },
+  };
+
+  const { store, dir } = fresh(embedder, makeRng(42));
+  store.addFacts([
+    { text: "他经常戴耳机听歌" },
+    { text: "他买了降噪耳机" },
+    { text: "无关的事" },
+  ]);
+  store.addImageMemory({ caption: "一张自拍，脖子上挂着耳机", vImage: space["一张自拍，脖子上挂着耳机"]!.map((v) => v) as unknown as Float32Array });
+  await store.flushEmbeddings();
+
+  const now = new Date("2026-11-24T15:00:00Z");
+  await store.prepareQuery("耳机");
+  const mains = store.retrieve("耳机", 2, now);
+  eq("主记忆是两条文字事实", mains.map((m) => m.text.slice(0, 6)), ["他经常戴耳机听歌".slice(0, 6), "他买了降噪耳机".slice(0, 6)]);
+
+  const related = store.spread(mains.map((m) => m.id), now);
+  eq("扩散带出图像记忆", related.length, 1);
+  eq("带出的是照片（kind=image）", related[0]?.kind, "image");
+  if (related[0]?.text.includes("挂着耳机")) ok("照片 caption 正确");
+  else bad("照片 caption 正确", String(related[0]?.text));
+
+  // 被联想带出也算被回忆：strength 已满 1.0（封顶），但访问记账必须 +1
+  // ★ 直接查库 —— recallImage() 本身也会 +1，会污染读数
+  const imgId = related[0]?.id ?? "";
+  eq("联想带出 → 印象分保持封顶 1.0", store.strengthOf(imgId, now), 1);
+  const db = new DatabaseSync(join(dir, "memories.sqlite3"), { readOnly: true });
+  const acc = db.prepare("SELECT access_count FROM memories WHERE id = ?").get(imgId) as
+    | { access_count: number }
+    | undefined;
+  db.close();
+  eq("联想带出 → 访问计数 +1", acc?.access_count, 1);
   rmSync(dir, { recursive: true, force: true });
 }
 

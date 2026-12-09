@@ -12,10 +12,16 @@
     "mira": "node --experimental-strip-types scripts/mira.ts",
     "chatlog": "node --no-warnings --experimental-strip-types scripts/chatlog.ts",
     "memorycheck": "node --no-warnings --experimental-strip-types scripts/check-memory.ts",
-    "vectors": "node --no-warnings --experimental-strip-types scripts/mem-vectors.ts"
+    "vectorcheck": "node --no-warnings --experimental-strip-types scripts/check-vector.ts",
+    "vectors": "node --no-warnings --experimental-strip-types scripts/mem-vectors.ts",
+    "calibrate": "node --no-warnings --experimental-strip-types scripts/calibrate-thresholds.ts"
   },
   "devDependencies": {
     "@types/node": "^22.10.2",
     "typescript": "^5.7.2"
-  }
+  },
+  "dependencies": {
+    "sharp": "^0.35.6"
+  },
+  "packageManager": "pnpm@11.8.0"
 }

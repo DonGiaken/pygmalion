@@ -127,6 +127,20 @@ const server = createServer((req, res) => {
       // ★ 图片转述：返回固定描述，保持确定性（不消耗 chat 队列）
       kind = "vision";
       content = "一张测试图片：上面有一只猫，背景是阳台。";
+    } else if (system.includes("他刚刚在聊天里发给你一张图")) {
+      // ★ 图像概念清单（docs/feature-image-memory.md §2）：返回固定 JSON，保持确定性
+      kind = "vision-concepts";
+      content = JSON.stringify({
+        objects: ["猫", "阳台"],
+        palette: ["暖色"],
+        mood: "安静",
+        composition: "猫在画面中央",
+        caption: "他给我看过一张照片，一只猫蹲在阳台上",
+      });
+    } else if (system.includes("拆出画面里的主要要素")) {
+      // ★ 要素检测（§11）：固定返回一个占满整图的框，冒烟图是 1×1 PNG，裁剪即整图
+      kind = "vision-elements";
+      content = JSON.stringify([{ label: "猫", box: [0, 0, 1000, 1000], weight: 0.8 }]);
     } else if (system.includes("自我描述")) {
       kind = "narrative";
       content = "最近话少了一些。\n他没再提那件事，我也没问。\n其实有点在意。\n就这样吧。";

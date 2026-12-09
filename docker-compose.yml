@@ -30,6 +30,10 @@ services:
       #   好处：改 src / public / persona / .env 都不用 rebuild。
       #   代价：镜像里那份代码不再生效（这是有意的）。
       - ./:/app
+      # ★ 依赖（sharp）在镜像里装、且是 linuxmusl 版：匿名卷首次创建时
+      #   从镜像内容初始化，避免被上面的全目录挂载盖成宿主机的 node_modules。
+      #   依赖变更时 docker compose up -d --build 重建即可。
+      - /app/node_modules
     working_dir: /app
     # 整个目录挂进来后，镜像里的 /app/entrypoint.sh 被盖住了，
     # 直接跑项目里的那份（它就在 deploy/ 下）

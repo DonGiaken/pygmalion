@@ -53,11 +53,15 @@
   ↓ 原图丢弃；chatlog 记 type='image'（meta：尺寸/字节/编码耗时；无文件路径——没有文件）
 ```
 
+**原图与聊天附件的关系（实现时对齐）**：发图文件仍作为**聊天附件**存 `data/uploads/`
+（聊天记录 UI 要显示原图，这是聊天软件层的事）；**记忆层零像素**——
+图像记忆只有向量 + 概念清单。两者互不相干，删掉 uploads/ 不影响她的记忆。
+
 **失败矩阵（这一层永不阻塞聊天）：**
 
 | 故障 | 行为 |
 |---|---|
-| embed 失败/超时（15s） | 行先落库、向量置空，后台队列补算（复用现有 `queueEmbed`） |
+| embed 失败/超时（30s） | **请求内重试 2 次**；仍失败 → 图向量置空，**永久**走概念文字兜底（原图已弃，事后补算不可能；启动时一次性告警说明条数） |
 | 视觉 LLM 失败 | 概念清单为空，重试一次；再失败 → 只有向量 + 占位句"他给我看过一张照片"，她如实说"我看到了，但说不清" |
 | 本地兜底模式（无 EMBED_API_KEY） | 图向量必空（本地二元组只懂文字）→ 检索走概念文字 Jaccard，不瘫痪 |
 
@@ -101,6 +105,7 @@
 - **记忆与生成模型完全解耦**：任何文生图模型都吃概念 prompt；换模型只换画风。
 - **还原度闭环**：编码当天重构是基线（预期 0.75+），衰减后概念残缺、还原度下滑——进 `pnpm mira` 测量体系，肥鱼.jpeg 当基准。
 - 生成失败/超时 → 只文字回想，不阻塞；同一条记忆同日缓存生成结果，跨日重绘（"每次回想都略有不同"是特性）。
+- **接口**：`POST /api/recall-image {messageId}`——按聊天消息 id 反查记忆行（meta.chatMessageId）；UI 上点你发的图即回想，气泡下方渲染重绘图 + caption + 还原度；回想即强化（accessCount 记账，与 retrieve 同口径）。
 
 ## 6. 旧数据迁移（★ 本次重点）
 
@@ -113,6 +118,11 @@
 - 触发点：启动 load、每次新写入、`flushEmbeddings`——**重启即开始，中断可续**。
 - 断点语义天然正确：已迁的行模型名已更新，未迁的行还是旧值，重跑只补剩下的。
 - 失败行保留旧向量（非 NULL），下次再补；单批失败不拖垮整链。
+- ★ **旧表升级顺序**：`ALTER TABLE ADD COLUMN meta/group_id` 必须在 `db.exec(DDL)` **之前**——
+  DDL 里的 `CREATE INDEX memories_group ON memories(group_id)` 依赖新列；
+  反着来旧库启动直接崩 `no such column: group_id`（2026-12-08 服务器部署踩过）。
+  回归守卫：scripts/test-memory.ts「旧库升级」块（手工造老 schema 再打开）。
+- ★ 重嵌入只覆盖**文字可重算**的行（`fact` / `image-detail`）；`image` 主行的图向量在编码时用原图算好、原图即弃，**不参与重嵌入**（缺了也无法补，走概念文字兜底并启动告警）。
 
 ### 6.2 过渡期行为（重嵌入进行中）
 
@@ -131,7 +141,7 @@
 `embedIds()` 目前是静默的。迁移期间需要：
 
 - 每 10 批打一行进度日志：`[memory] 重嵌入 320/1200（26%）`；
-- `scripts/check-memory.ts` 加两个断言：无 NULL 向量残留、`embedding_model` 非目标模型的未归档行数；
+- 新增 `scripts/check-vector.ts`（`pnpm vectorcheck`）：未归档行的模型分布、文字行 NULL 向量（=失败）、多空间并存（=未完成）；image 主行缺图向量只提示不算失败（不可补）；
 - 迁移完成判据：`SELECT COUNT(*) FROM memories WHERE archived_at IS NULL AND embedding_model != 'Qwen/Qwen3-VL-Embedding-8B'` → 0。
 
 ### 6.5 操作清单（迁移当天）
@@ -139,8 +149,8 @@
 1. `tar czf data-$(date +%F).tgz data`（docs/deploy.md 已有备份流程）；
 2. 改 `.env`：`EMBED_MODEL=Qwen/Qwen3-VL-Embedding-8B`；
 3. 重启，盯进度日志到 100%；
-4. 跑 `scripts/check-memory.ts` 确认零残留；
-5. 跑阈值标定脚本（§8），把新阈值写回代码并跑 `pnpm mira`。
+4. 跑 `pnpm vectorcheck` 确认零残留、单空间；
+5. 跑阈值标定脚本 `pnpm calibrate`（§8），把新阈值写回代码并跑 `pnpm mira`。
 
 **回滚**：`EMBED_MODEL` 改回 bge-m3，重启即触发反向重嵌入——机制完全对称，无需恢复数据库。
 
@@ -155,21 +165,117 @@
 | 重构 | 文生图失败 | 只文字回想 |
 | 全链路 | 无任何云 key | 图像记忆退化为"概念文字 + 本地二元组"，功能不瘫 |
 
-## 8. 回归守卫
+## 8. 回归守卫（已落地项）
 
-- **mock 视觉 embedder**：扩展 scripts/mock-llm.mjs，`{"image":…}` 输入 → 返回确定性向量（同一图恒同向量，测试可复现）。
-- **mira 增节**（全部无 key）：
-  - 发图 → 断言 `kind='image'` 主行 + 概念行落库、caption 带"他"不带"她"；
-  - 还原度：mock 生成图 re-embed → cos 在预期区间；
-  - 降级：无视觉配置 → 占位句 + 不阻塞；
-  - **迁移**：造 100 行 bge-m3 假库 → 换模型启动 → 断言全量重嵌入、过渡期 Jaccard 可用、中途 kill 后续跑补完。
-- **阈值标定**：新增 `scripts/calibrate-thresholds.ts` —— 采样库内记忆对，输出余弦分布（同事实对 / 近义对 / 无关对），供 SIM_MERGE/SIM_CONFLICT 定值。
+- **mock 视觉**：scripts/mock-llm.mjs 增加 `vision-concepts` 分支（按 system 里"他刚刚在聊天里发给你一张图"识别）→ 返回确定性概念 JSON，不消耗 chat 回复队列。
+- **冒烟增节**（scripts/smoke-test.sh，全部无 key）：
+  - 发图 → 断言 memories 表 `kind='image'` 主行（caption 含"一只猫"）+ `image-detail` 概念行落库；
+  - 回想接口：按 messageId 返回 caption 与存活概念（无 GEN_*/EMBED_* 时只有文字、无图）；
+  - 回想不存在的图 → 404。
+- **单元**：scripts/test-memory.ts 图像记忆块——主行+概念行、回想聚合、参与检索、概念行不出池、细节先忘/核心后忘（42 项）。
+- **阈值标定**：`pnpm calibrate`（scripts/calibrate-thresholds.ts）——按向量空间分组采样，输出余弦分位数与最相似 10 对，供 SIM_MERGE/SIM_CONFLICT 定值。
+- **迁移健康**：`pnpm vectorcheck`（scripts/check-vector.ts）——NULL 向量残留、多空间并存、图向量缺失提示。
 - 三段式断言（test-prompt）不变：概念回想进"本轮资料块"，不污染设定块与对话流。
 
-## 9. 待定与下一步
+## 9. 联觉与保存频率（2026-12-08 用户方向）
 
-1. 视觉 LLM 具体型号（硅基流动 qwen-vl / glm-4v 系，`VISION_*` 配置）；
-2. `GEN_*` 文生图通道：复用 DSH image2 已配的那家，还是硅基流动图生成；
-3. 概念拆行 vs 主行单行 JSON（本稿按拆行写，MVP 可先单行）；
-4. 新空间阈值实际值（标定后回填 §4）；
-5. 音频记忆：`kind='audio'`，下个话题。
+### 9.1 文字记忆 ↔ 图像记忆的关联（联觉）
+
+人类的回忆是跨感官的：说到"团子"会闪过它蹲在窗台的照片，想起照片又带出"他住在上海"。
+实现：
+
+- **`memory_links` 表**（同库新表）：`a_id` 恒为 fact、`b_id` 恒为 image，一对一条，`strength` 取建立时的相似度，`ON CONFLICT` 取历史最大。
+- **写入时自动建立**：新图落库 → 找最相关 ≤3 条事实（`linkImageToFacts`）；新事实落库 → 找最相关 ≤3 张图（`linkFactToImages`）。
+- **相似度与检索同一降级链**：同空间余弦（阈值 = SIM_CONFLICT 0.65）；向量缺失回退 Jaccard（阈值 LINK_JAC = 0.3，比改口松——沾点边就"闪过"）。
+- **查询即强化**：`associationsOf()` 返回联想时给链接记 access_count（与回想同口径）。
+- **遗忘即断联**：已归档的记忆不再作为联想返回（她忘了的不会"闪过"）。
+- **渲染**：本轮资料块里，事实带 `↳ 眼前闪过他给你看过的一张照片：…`，图像行带 `↳ 顺带想起：…`；回想接口响应带 `links`。
+
+### 9.2 保存频率：贪婪保存，难在回想
+
+原抽取口径"宁缺勿滥、只记稳定事实"与人类相反——人几乎存下一切，**难的是想起来**。
+所以翻转：
+
+- **prompts/extract.md 重写**：分两档——核心（importance 0.5–0.9）与细节（0.1–0.3）；细节再琐碎也记，靠低 importance 自然衰减；"宁多勿漏，不确定就低 confidence"。
+- **回复后异步补记"共同时刻"**：她的话里的共同经历也抽（`他们聊到……`，importance 压到 ≤0.35），失败静默、不阻塞回复；她沉默或空回复时不抽。
+- 回想端的难度不变，由检索打分（0.45 语义 + 0.30 时间衰减 + 0.25 重要性×置信度）与 `applyForgetting` 承担——存得多、想起难，符合人类。
+
+## 11. 要素级特征（2026-12-09 用户确定方向，已实现）
+
+> 除了整图 embedding，要把图片的**主要要素分割出来分别 embedding**。
+> 用户拍板：① 裁片不留（向量即弃）；② 检测用 Qwen3-VL（VISION 通道要包围框）；
+> ③ 人要素多框（人多就都框，上限 8），其他要素最多 3–4 个按显著度取；
+> ④ 图片查询时，库里若有相同要素应当能查到（图查要素）。
+
+### 11.1 流水线（编码阶段插入"检测"）
+
+```
+整图 → ① 全局 embedding（§2 已有，v_img）
+     → ② 要素检测（VISION 通道，Qwen3-VL，prompts/vision-elements.md）
+        输出 JSON 数组：[{label:"耳机", box:[x1,y1,x2,y2], weight:0.6}]
+        · 人优先：画面里清晰可辨的人逐个框（上限 8），分不开就框群组
+        · 其他要素 ≤3–4 个：面积大/与主题相关的"重点"
+        · 坐标归一化 0–1000（Qwen-VL 惯例），weight=显著度 0–1
+        · 宁缺毋滥：看不清的不报
+     → ③ 本地裁剪（sharp，每要素一个裁片，只存在于内存）
+     → ④ 裁片批量 embedding（一次调用，接口支持混合图列表）
+     → ⑤ 落库 kind='image-element'（只有拿到向量才落库，见降级）
+     → ⑥ 裁片即弃，不落盘
+```
+
+### 11.2 存储（复用 memories 表，新 kind）
+
+一张图三类行共存，`group_id` 都挂主行：
+
+| 行 | 内容 | 用途 |
+|---|---|---|
+| `image` 主行 | 整图全局向量 | 场景语义检索 |
+| `image-detail` 概念行 | 文字概念（词向量） | 重绘 prompt 原料，可衰减 |
+| **`image-element` 要素行** | **裁片向量** + label + meta{box, weight} | 像素级证据：文字→要素、图→图比对 |
+
+- `text` = label（"耳机"/"男人"），`importance` = 由 weight 映射（显著度低 → 先忘），
+  `meta` = {box, weight}；不进主检索池（随主行聚合），衰减与概念行同规则。
+- ★ **裁片不留**：要素行的向量和主行图向量一样是"一次机会"——embed 失败不落库、
+  不可补算。将来升级身份特征（人脸模型）时，从聊天附件 uploads/ 的原图重新提取
+  （§2 的附件与记忆分层保证了这个后路）。
+
+### 11.3 检索：文字查要素 + 图查要素
+
+- **文字 → 要素**（内部可用）：`cos(v_txt("耳机"), v_element)` —— VL 图文同空间的
+  直接红利，问的是耳机的**视觉**特征而非词面。
+- **图 → 图**（新接口 `POST /api/find-similar`）：输入 = 一张图（dataUrl 或已有
+  图片消息的 messageId，后者从 uploads/ 取原图）→ 检测其要素 → 每个要素与库里
+  全部 `image-element` 行算余弦 → 返回 ≥ 阈值（SIM_CONFLICT 0.65 起步，标定后调）
+  的匹配：`[{imageId, caption, elementLabel, sim}]`，按 sim 排序、同图去重。
+- 查询图同样即用即弃。
+
+### 11.4 降级矩阵（追加）
+
+| 层级 | 故障 | 行为 |
+|---|---|---|
+| 检测 | VISION 不可用 / 检测失败 | 无要素行，退回现状（全局向量 + 文字概念） |
+| 裁剪 | sharp 缺失 / 框越界 | 跳过该要素，trace 记录；其余要素照常 |
+| 编码 | 要素 embed 失败 | 该要素行**不落库**（裁片已弃，不可补） |
+| 兜底 | 本地二元组 embedder | 看不懂图 → 不产生要素行 |
+
+### 11.5 实现要点（已落地）
+
+- **新依赖 sharp**（本地裁剪，Dockerfile 装 linuxmusl 预编译；compose 匿名卷
+  `/app/node_modules` 保住镜像依赖不被全目录挂载盖掉；依赖变更要
+  `docker compose up -d --build`）。`cropRegion` 用动态 import——sharp 加载失败
+  不拖垮服务，要素层静默降级。
+- `prompts/vision-elements.md` 检测 prompt；mock-llm 有 `vision-elements` 分支返回固定框。
+- 冒烟（`PYGMALION_TEST_IMAGE_EMBED=1` 确定性伪向量，无 key）：
+  发图 → 断言 `kind='image-element'` 行落库（label/box 正确）、
+  `/api/find-similar` 命中同要素（sim≥0.9）、无对应图消息 404。
+- 单元：test-memory 要素块（落库/查同要素/无关查不到/不进主池/回想带要素/归档后查不到）。
+
+## 10. 待定与下一步
+
+1. ~~要素级特征（§11）实现~~ ✅ 已完成（2026-12-09）；
+2. 视觉 LLM 具体型号（`VISION_*` 配置；缺省回退 deepseek-flash 原生视觉）；
+3. `GEN_*` 文生图通道：复用 DSH image2 已配的那家，还是硅基流动图生成（接口已就位，填配置即生效）；
+4. 新空间阈值实际值（`pnpm calibrate` 标定后回填 §4/§11.3）；
+5. 图像记忆之间的串台/merge（图-图余弦已可用，第二期）；
+6. 身份特征（人脸模型）：从"人"要素行升级，原图可经 uploads/ 后补提取；
+7. 音频记忆：`kind='audio'`，下个话题。

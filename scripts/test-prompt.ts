@@ -24,6 +24,9 @@ let fail = 0;
 const ok = (n: string) => { pass++; console.log(`  ✓ ${n}`); };
 const bad = (n: string, d: string) => { fail++; console.log(`  ✗ ${n} — ${d}`); };
 
+// ★ 单元测试走本地兜底 embedder：测试模式（生产里兜底已被禁——不写脏向量）
+process.env["PYGMALION_TEST"] = "1";
+
 // 直接调私有函数不现实，用「组装后看结果」的方式测。
 const { buildSystemPrompt, buildIdentityPrompt, buildContextPrompt } =
   await import("../src/prompt.ts");
