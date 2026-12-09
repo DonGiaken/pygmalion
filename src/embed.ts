@@ -23,6 +23,12 @@ export interface Embedder {
   /** 该 embedder 产出的向量空间的唯一标识，会随每条记忆一起存盘 */
   readonly model: string;
   embed(texts: string[]): Promise<Float32Array[]>;
+  /**
+   * 图像批（base64 或 data URL）。云端多模态模型（如 Qwen3-VL-Embedding）
+   * 把图映射进与文本**同一个语义空间**；本地兜底看不懂图 → 返回 null 占位
+   * （记忆行向量置空，检索走概念文字，不瘫痪）。
+   */
+  embedImages(images: string[]): Promise<(Float32Array | null)[]>;
 }
 
 // ---------------------------------------------------------------- 向量工具
@@ -101,6 +107,15 @@ export function fallbackEmbedder(): Embedder {
     async embed(texts: string[]): Promise<Float32Array[]> {
       return texts.map((text) => bigramVector(text));
     },
+    async embedImages(images: string[]): Promise<(Float32Array | null)[]> {
+      // 测试专用（冒烟设 PYGMALION_TEST_IMAGE_EMBED=1）：给确定性伪向量，
+      // 让"检测→裁剪→要素 embedding→图查要素"整条链路无 key 也能验证。
+      // 生产兜底模式看不懂图 → null（要素层不产生，检索走文字概念）。
+      const testVec = process.env["PYGMALION_TEST_IMAGE_EMBED"] === "1";
+      return images.map((img) =>
+        testVec ? bigramVector("img:" + img.slice(0, 128)) : null,
+      );
+    },
   };
 }
 
@@ -124,44 +139,62 @@ export function readEmbedConfig(): EmbedConfig | null {
 export const EMBED_BATCH_LIMIT = 64;
 
 function cloudEmbedder(cfg: EmbedConfig): Embedder {
+  const url = `${cfg.baseUrl.replace(/\/+$/, "")}/embeddings`;
+  const headers = {
+    "Content-Type": "application/json",
+    Authorization: `Bearer ${cfg.apiKey}`,
+  };
+
+  /** 发请求并把响应解析成已归一化的向量列表（条数必须与输入一致） */
+  async function requestVectors(input: unknown, timeoutMs: number): Promise<Float32Array[]> {
+    const response = await fetch(url, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ model: cfg.model, input }),
+      // 检索路径等不起无限挂起：超时就降级
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+
+    if (!response.ok) {
+      const body = await response.text().catch(() => "");
+      throw new Error(
+        `Embedding 请求失败 ${response.status} ${response.statusText}\n${body.slice(0, 500)}`,
+      );
+    }
+
+    const data = (await response.json()) as {
+      data?: Array<{ embedding?: number[] }>;
+    };
+    const list = data.data ?? [];
+    const expected = Array.isArray(input) ? input.length : 1;
+    if (list.length !== expected) {
+      throw new Error(
+        `Embedding 返回条数不符：期望 ${expected}，实际 ${list.length}`,
+      );
+    }
+
+    return list.map((item) => {
+      if (!Array.isArray(item.embedding) || item.embedding.length === 0) {
+        throw new Error(`Embedding 响应里没有向量：${JSON.stringify(data).slice(0, 300)}`);
+      }
+      return normalize(Float32Array.from(item.embedding));
+    });
+  }
+
   return {
     model: cfg.model,
     async embed(texts: string[]): Promise<Float32Array[]> {
-      const url = `${cfg.baseUrl.replace(/\/+$/, "")}/embeddings`;
-      const response = await fetch(url, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${cfg.apiKey}`,
-        },
-        body: JSON.stringify({ model: cfg.model, input: texts }),
-        // 检索路径等不起无限挂起：超时就降级
-        signal: AbortSignal.timeout(15_000),
-      });
-
-      if (!response.ok) {
-        const body = await response.text().catch(() => "");
-        throw new Error(
-          `Embedding 请求失败 ${response.status} ${response.statusText}\n${body.slice(0, 500)}`,
-        );
-      }
-
-      const data = (await response.json()) as {
-        data?: Array<{ embedding?: number[] }>;
-      };
-      const list = data.data ?? [];
-      if (list.length !== texts.length) {
-        throw new Error(
-          `Embedding 返回条数不符：期望 ${texts.length}，实际 ${list.length}`,
-        );
-      }
-
-      return list.map((item) => {
-        if (!Array.isArray(item.embedding) || item.embedding.length === 0) {
-          throw new Error(`Embedding 响应里没有向量：${JSON.stringify(data).slice(0, 300)}`);
-        }
-        return normalize(Float32Array.from(item.embedding));
-      });
+      return requestVectors(texts, 15_000);
+    },
+    async embedImages(images: string[]): Promise<(Float32Array | null)[]> {
+      // 契约：硅基流动 VL Embedding 的 input 支持 {"image": base64或URL} 与文本混合。
+      // 图片较大（base64 上传 + 视觉 token 化），超时放宽到 30s。
+      // 失败时上层按 null 处理（向量置空、检索走概念文字），不在这里吞。
+      const vecs = await requestVectors(
+        images.map((img) => ({ image: img })),
+        30_000,
+      );
+      return vecs;
     },
   };
 }
@@ -177,21 +210,40 @@ function warnOnce(message: string): void {
 }
 
 /**
+ * 生产环境没配 key 时的 embedder：**不生成任何向量**。
+ *
+ * ★ 2026-12 用户拍板：本地兜底向量与云端向量不同空间，写进库就是脏数据。
+ *   生产缺配置 → 行保持 NULL（诚实的不存在），检索退化为字面匹配；
+ *   配好 key 后 reindex 自动补算。本地兜底只留给测试模式（PYGMALION_TEST=1）。
+ */
+function unconfiguredEmbedder(): Embedder {
+  return {
+    model: "unconfigured",
+    async embed(): Promise<Float32Array[]> {
+      throw new Error("EMBED_API_KEY 未配置，不生成向量");
+    },
+    async embedImages(): Promise<(Float32Array | null)[]> {
+      return [];
+    },
+  };
+}
+
+/**
  * 当前进程用的 embedder。
  *
- * 优先云端（EMBED_BASE_URL / EMBED_API_KEY / EMBED_MODEL 三者齐全）；
- * 测试模式强制本地兜底（测试绝不打网络、绝不需要 key）；
- * 缺配置时本地兜底 + 一次性告警，语义质量降级但功能不瘫。
+ * 测试模式（PYGMALION_TEST=1）→ 本地兜底（测试绝不打网络、绝不需要 key）；
+ * 生产配齐 EMBED_* → 云端（图/文看 EMBED_MODEL 是否多模态）；
+ * 生产缺配置 → unconfigured（不生成向量，一次性告警），不写兜底脏数据。
  */
 export function getEmbedder(): Embedder {
   const cfg = readEmbedConfig();
-  if (cfg && !isTestMode()) return cloudEmbedder(cfg);
   if (isTestMode()) return fallbackEmbedder();
+  if (cfg) return cloudEmbedder(cfg);
   warnOnce(
-    "[memory] 未配置 EMBED_API_KEY，记忆检索退回本地二元组向量（语义质量降级）。\n" +
-      "  在 .env 里配置 EMBED_BASE_URL / EMBED_API_KEY / EMBED_MODEL 即可启用云端语义向量。",
+    "[memory] 未配置 EMBED_BASE_URL / EMBED_API_KEY / EMBED_MODEL：不生成向量，" +
+      "检索退化为字面匹配。配置后旧记忆会自动补算。",
   );
-  return fallbackEmbedder();
+  return unconfiguredEmbedder();
 }
 
 /** 兜底 embedder 的 embed 是纯本地计算，可以同步完成 */

@@ -771,6 +771,13 @@ export class Session {
       logUserMessage?: boolean;
       /** 这一条用户消息入聊天库的时间戳；recall 只翻比它更早的记录 */
       recallBeforeAt?: number;
+      /**
+       * 记忆抽取的输入（发图轮用）：图片的 caption 已作为图像记忆落库
+       * （kind='image'），不该再被抽成文字事实；这里只抽用户自己附带说的话。
+       * 空字符串 = 本轮没有要抽的文字（纯图），跳过抽取。
+       * 不传 = 沿用 userText（普通文字轮）。
+       */
+      extractInput?: string;
     } = {},
   ): Promise<string[]> {
     this.lastTurnSilent = false;
@@ -785,18 +792,21 @@ export class Session {
     //   回复必须基于"刚记住的事"——你刚说考驾照，她回的时候就知道。
     //   （docs/agent-architecture.md §4）
     //   失败兜底：抓异常、用上一轮的记忆与状态继续回复，绝不阻塞聊天。
-    try {
-      const extraction = await this.extractor.extract(userText, "");
-      if (extraction.facts.length > 0) {
-        this.memory.addFacts(extraction.facts);
-        this.affect = applyFactStatus(this.affect, extraction.facts, now);
+    const extractSource = options.extractInput === undefined ? userText : options.extractInput;
+    if (extractSource.trim().length > 0) {
+      try {
+        const extraction = await this.extractor.extract(extractSource, "");
+        if (extraction.facts.length > 0) {
+          this.memory.addFacts(extraction.facts);
+          this.affect = applyFactStatus(this.affect, extraction.facts, now);
+        }
+        if (extraction.moodDelta !== 0) {
+          this.affect = applyMoodDelta(this.affect, extraction.moodDelta);
+        }
+        this.save();
+      } catch {
+        traceEvent("extract-failed", {});
       }
-      if (extraction.moodDelta !== 0) {
-        this.affect = applyMoodDelta(this.affect, extraction.moodDelta);
-      }
-      this.save();
-    } catch {
-      traceEvent("extract-failed", {});
     }
 
     const config = this.persona.config;
@@ -947,6 +957,25 @@ export class Session {
         .filter(Boolean);
     }
     const agentText = result.join("\n");
+    // ★ 保存要贪婪（docs/feature-image-memory.md §10）：人类几乎存下一切，难的是回想。
+    //   回复后异步补记"共同时刻"——她话里的共同经历也值得存（importance 压到低档，
+    //   自然衰减）。失败静默，绝不阻塞回复；她没说话（沉默/空回复）就不抽。
+    if (agentText.trim()) {
+      void this.extractor
+        .extract(userText, agentText)
+        .then((shared) => {
+          if (shared.facts.length === 0) return;
+          this.memory.addFacts(
+            shared.facts.map((f) => ({
+              ...f,
+              importance: Math.min(0.35, f.importance ?? 0.4),
+            })),
+          );
+          this.save();
+          traceEvent("shared-saved", { n: shared.facts.length });
+        })
+        .catch(() => traceEvent("shared-extract-failed", {}));
+    }
     // ★ 上下文里存她**实际发出去的内容**（含拼在前面的溢出句、去标点后的样子），
     //   不能是生成前的原文 —— 否则她看到的自己和人看到的不一样。
     this.messages[this.messages.length - 1] = { role: "assistant", content: agentText };

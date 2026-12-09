@@ -63,6 +63,8 @@ export interface PersonaConfig {
  */
 export interface Fact {
   id: string;
+  /** 记忆种类：fact 文字事实 / image 图像主行 / image-detail 概念 / image-element 要素 */
+  kind?: string;
   text: string;
   /** 置信度 0-1。低置信度的事实不注入 prompt */
   confidence: number;

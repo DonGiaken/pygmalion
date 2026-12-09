@@ -316,6 +316,14 @@ export class ChatLog {
     return rows.reverse().map(rowToMessage);
   }
 
+  /** 按 id 取一条消息（/api/find-similar 用 messageId 找回图片路径） */
+  getMessage(id: string): Message | null {
+    const row = this.db
+      .prepare("SELECT rowid AS seq, * FROM messages WHERE id = ?")
+      .get(id) as unknown as MessageRow | undefined;
+    return row ? rowToMessage(row) : null;
+  }
+
   /** 软删除：保留记录，但不出现在列表里 */
   deleteMessage(id: string): boolean {
     const r = this.db

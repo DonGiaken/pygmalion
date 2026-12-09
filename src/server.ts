@@ -26,6 +26,10 @@ import type { StyledMessage } from "./style.ts";
 import { networkInterfaces } from "node:os";
 
 import { chatVision, readLlmConfig, traceEvent } from "./llm.ts";
+import { describeImage, imageMime, readVisionConfig } from "./vision.ts";
+import { encodeImageElements } from "./elements.ts";
+import { buildRecallPrompt, generateImage, readGenConfig } from "./gen.ts";
+import { cosine } from "./embed.ts";
 import { browseOnce, shouldBrowse } from "./life.ts";
 import { loadPersona } from "./prompt.ts";
 import { PROJECT_ROOT, dataRoot, personaMemoryDir } from "./paths.ts";
@@ -49,6 +53,9 @@ const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve,
 //   （见 src/llm.ts 的 chatVision）。转述文本走她的正常管线。
 
 const UPLOADS_DIR = join(dataRoot(), "uploads");
+
+/** 回想时重绘的图（她的记忆，不是原图）也存数据根，跟 data/ 一起备份 */
+const GEN_DIR = join(dataRoot(), "gen");
 
 /** 单张图片上限：12 MiB（base64 之后也在接口的 48 MiB 请求体限制内） */
 const MAX_IMAGE_BYTES = 12 * 1024 * 1024;
@@ -343,17 +350,84 @@ async function handleSend(req: IncomingMessage, res: ServerResponse): Promise<vo
     json(res, 202, { ok: true });
 
     enqueueTurn(async () => {
-      let described: string | null = null;
+      // ★ ① 编码（docs/feature-image-memory.md §2）：图 → 向量 + 概念清单。
+      //   向量与概念一起进图像记忆（原图不参与记忆存储）；
+      //   这轮结束图片 base64 即弃（文件本体作为聊天附件留在 uploads/，UI 显示用）。
+      const vImage = await session.memory.embedImageForMemory(img.dataUrl);
+
+      let concepts: Awaited<ReturnType<typeof describeImage>> = null;
+      // VISION_* 未配置时回退主模型（deepseek-flash 原生支持图像输入）
+      const visionCfg = readVisionConfig() ?? llm;
       try {
-        described = await chatVision(llm, img.dataUrl);
+        concepts = await describeImage(visionCfg, b64, img.mime);
       } catch (error) {
         reportProblem(`图片识别失败：${(error as Error).message}`);
       }
-      // ★ 识别失败也照常走一轮：她会如实说她没看清，而不是悄悄跳过。
-      //   带文字说明的图片（caption）也一起给她看。
-      const vision = described && described.trim() ? described.trim().slice(0, 400) : null;
-      const herView = vision
-        ? `${text ? text + "\n" : ""}（他发来一张图片，你看到的是：${vision}）`
+      // 结构化提取失败 → 旧路径的纯文本转述兜底（只有 caption，没有概念拆行）
+      if (!concepts) {
+        try {
+          const described = await chatVision(llm, img.dataUrl);
+          if (described?.trim()) {
+            concepts = {
+              objects: [],
+              palette: [],
+              mood: "",
+              composition: "",
+              caption: `他给我看过一张照片，${described.trim().slice(0, 200)}`,
+            };
+          }
+        } catch (error) {
+          reportProblem(`图片识别失败：${(error as Error).message}`);
+        }
+      }
+
+      if (concepts) {
+        // 要素 + 色彩各拆成一条概念行（细节先忘 → 回想时生成图自动失真）
+        const conceptRows = [...concepts.objects, ...concepts.palette].map(
+          (text) => ({ text }),
+        );
+        const imageMemoryId = session.memory.addImageMemory({
+          caption: concepts.caption || "他给我看过一张照片",
+          concepts: conceptRows,
+          vImage,
+          meta: {
+            mood: concepts.mood,
+            composition: concepts.composition,
+            palette: concepts.palette,
+            bytes: b64.length,
+            mime: img.mime,
+            // 反查锚：聊天消息 id → 记忆行（回想接口按这个找）
+            chatMessageId: logged?.id ?? clientId ?? null,
+          },
+        });
+
+        // ③ 要素级特征（docs §11）：检测 → 裁剪 → 批量 embed → 落库。
+        //    失败静默降级（要素层是增强，不是必需）。
+        const encoded = await encodeImageElements(
+          visionCfg,
+          b64,
+          img.mime,
+          (images) => session.memory.embedImages(images),
+        );
+        if (encoded.length > 0) {
+          session.memory.addImageElements(
+            imageMemoryId,
+            encoded.map((el) => ({
+              label: el.label,
+              box: el.box,
+              weight: el.weight,
+              vec: el.vec,
+            })),
+          );
+        }
+      }
+
+      // ② 她这轮的"看到"：caption 去掉主语前缀更自然
+      const viewCaption = concepts?.caption
+        ? concepts.caption.replace(/^他给我看过一张照片[，,]\s*/, "")
+        : null;
+      const herView = viewCaption
+        ? `${text ? text + "\n" : ""}（他发来一张图片，你看到的是：${viewCaption}）`
         : `${text ? text + "\n" : ""}（他发来一张图片，但你没能看清里面是什么）`;
       lastUserText = herView;
       try {
@@ -361,6 +435,8 @@ async function handleSend(req: IncomingMessage, res: ServerResponse): Promise<vo
           messageId: clientId,
           logUserMessage: false, // 图片消息已经记过了，别再记一遍
           recallBeforeAt: logged?.createdAt,
+          // caption 已作为图像记忆落库，这里只抽用户自己附带说的话（纯图则不抽）
+          extractInput: text,
         });
         if (messages.length === 0) {
           sending = false;
@@ -826,6 +902,179 @@ const server = createServer((req, res) => {
     return;
   }
 
+  // 她重绘的记忆图：回想接口产出 gen/<name>
+  if (req.method === "GET" && url.pathname.startsWith("/gen/")) {
+    const name = url.pathname.slice("/gen/".length);
+    if (!name || name.includes("/") || name.includes("..") || name.includes("\\")) {
+      res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
+      res.end("404");
+      return;
+    }
+    const file = join(GEN_DIR, name);
+    if (!existsSync(file)) {
+      res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
+      res.end("404");
+      return;
+    }
+    const buf = readFileSync(file);
+    res.writeHead(200, {
+      "Content-Type": "image/png",
+      "Content-Length": buf.length,
+      "Cache-Control": "public, max-age=31536000, immutable",
+    });
+    res.end(buf);
+    return;
+  }
+
+  // ★ 回想一张图（docs/feature-image-memory.md §5）：
+  //   按聊天消息 id 找到图像记忆 → 聚合存活概念 → 文生图重绘 → 还原度打分。
+  //   没配 GEN_* 时只有文字回想；生成失败同理。
+  if (req.method === "POST" && url.pathname === "/api/recall-image") {
+    void (async () => {
+      let messageId = "";
+      try {
+        const body = JSON.parse(await readBody(req)) as { messageId?: unknown };
+        messageId = typeof body.messageId === "string" ? body.messageId.trim() : "";
+      } catch {
+        json(res, 400, { error: "请求体不是合法 JSON" });
+        return;
+      }
+      if (!messageId) {
+        json(res, 400, { error: "缺 messageId" });
+        return;
+      }
+      const imageId = session.memory.findImageByMessageId(messageId);
+      if (!imageId) {
+        json(res, 404, { error: "这张图没有对应的记忆（可能是在图像记忆上线之前发的）" });
+        return;
+      }
+      const { main, details, meta, elements } = session.memory.recallImage(imageId);
+      if (!main) {
+        json(res, 404, { error: "她记不起这张图了（太久没提，记忆已经归档）" });
+        return;
+      }
+
+      const prompt = buildRecallPrompt(main.text, details, meta);
+      let genPath: string | null = null;
+      let fidelity: number | null = null;
+      const gen = readGenConfig();
+      if (gen) {
+        const out = await generateImage(gen, prompt);
+        if (out?.b64) {
+          mkdirSync(GEN_DIR, { recursive: true });
+          const fileName = `${randomUUID()}.png`;
+          writeFileSync(join(GEN_DIR, fileName), Buffer.from(out.b64, "base64"));
+          genPath = `gen/${fileName}`;
+          // 还原度 = 生成图再 embed 一次，与记忆向量比余弦（同一空间才有意义）
+          const vImage = session.memory.imageVector(imageId);
+          if (vImage) {
+            try {
+              const vGen = await session.memory.embedImageForMemory(
+                `data:image/png;base64,${out.b64}`,
+              );
+              if (vGen) fidelity = Math.max(0, cosine(vImage, vGen));
+            } catch {
+              fidelity = null;
+            }
+          }
+        }
+      }
+
+      // 联觉：她想起这张图时，顺带想起的相关事实
+      const links = (session.memory.associationsOf([imageId]).get(imageId) ?? [])
+        .filter((l) => l.kind === "fact")
+        .map((l) => ({ text: l.text, strength: Number(l.strength.toFixed(3)) }));
+
+      json(res, 200, {
+        caption: main.text,
+        details,
+        meta,
+        links,
+        elements,
+        recallCount: main.accessCount,
+        prompt,
+        fidelity: fidelity === null ? null : Number(fidelity.toFixed(3)),
+        image: genPath,
+      });
+    })();
+    return;
+  }
+
+  // ★ 图查要素（docs/feature-image-memory.md §11.3）：
+  //   给一张图（image dataUrl，或已有图片消息的 messageId）→ 检测要素 →
+  //   与库里全部要素行比余弦 → 返回"哪张照片、哪个要素、相似度"。
+  if (req.method === "POST" && url.pathname === "/api/find-similar") {
+    void (async () => {
+      let b64 = "";
+      let mime = "image/jpeg";
+      try {
+        const body = JSON.parse(await readBody(req)) as {
+          messageId?: unknown;
+          image?: unknown;
+        };
+        if (typeof body.messageId === "string" && body.messageId.trim()) {
+          const msg = chatlog.getMessage(body.messageId.trim());
+          if (!msg || msg.type !== "image") {
+            json(res, 404, { error: "没有这条图片消息" });
+            return;
+          }
+          const file = join(dataRoot(), msg.content); // content = "uploads/<name>"
+          if (!existsSync(file)) {
+            json(res, 404, { error: "图片文件不在了" });
+            return;
+          }
+          b64 = readFileSync(file).toString("base64");
+          const ext = msg.content.split(".").pop() ?? "";
+          mime = imageMime(ext) ?? "image/jpeg";
+        } else if (body.image && typeof body.image === "object") {
+          const parsed = parseImage(body.image as { dataUrl?: unknown; name?: unknown });
+          if (!parsed) {
+            json(res, 400, { error: "图片无效或超过 12MB" });
+            return;
+          }
+          b64 = parsed.dataUrl.slice(parsed.dataUrl.indexOf(";base64,") + 8);
+          mime = parsed.mime;
+        } else {
+          json(res, 400, { error: "缺 messageId 或 image" });
+          return;
+        }
+      } catch {
+        json(res, 400, { error: "请求体不是合法 JSON" });
+        return;
+      }
+
+      const visionCfg = readVisionConfig() ?? llm;
+      const queried = await encodeImageElements(
+        visionCfg,
+        b64,
+        mime,
+        (images) => session.memory.embedImages(images),
+      );
+      if (queried.length === 0) {
+        json(res, 200, { matches: [], queriedElements: 0 });
+        return;
+      }
+
+      const seen = new Set<string>();
+      const matches: Array<{ imageId: string; caption: string; label: string; sim: number }> = [];
+      for (const el of queried) {
+        for (const m of session.memory.searchElements(el.vec, 5)) {
+          if (seen.has(m.imageId)) continue;
+          seen.add(m.imageId);
+          matches.push({
+            imageId: m.imageId,
+            caption: m.caption,
+            label: m.label,
+            sim: Number(m.sim.toFixed(3)),
+          });
+        }
+      }
+      matches.sort((a, b) => b.sim - a.sim);
+      json(res, 200, { matches: matches.slice(0, 5), queriedElements: queried.length });
+    })();
+    return;
+  }
+
   if (req.method === "GET" && url.pathname === "/api/history") {
     // ★ 界面显示**全部**历史；但她只看到窗口内的那些（HISTORY_REPLAY）。
     //   这是两件事，不要混。
@@ -985,7 +1234,11 @@ const browseMemoryDir = personaMemoryDir(PERSONA_ID);
 
 async function browseIfTime(): Promise<void> {
   try {
-    const now = new Date();
+    // ★ 与 Session 共用 PYGMALION_NOW 锚点（session.clock 同款）：
+    //   冒烟测试把时间固定到 15:00，夜里跑测试时若用真实时钟，
+    //   "她这个点基本是睡着的"会让浏览静默跳过，§14 稳定挂掉。
+    const pinned = process.env["PYGMALION_NOW"];
+    const now = pinned ? new Date(pinned) : new Date();
     const gate = shouldBrowse(browseMemoryDir, browsePersonaConfig, now);
     if (!gate.should) return; // 没到时刻：每 10 分钟检查一次，不值得刷屏
     const result = await browseOnce(llm, browseMemoryDir, browsePersonaConfig, now);

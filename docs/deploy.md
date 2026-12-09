@@ -2,7 +2,8 @@
 
 > 目标：**不依赖你家里那台 Mac**，服务跑在服务器上，手机随时能开。
 >
-> 零运行时依赖，镜像就是「官方 node + 源码」，没有构建步骤。
+> 部分依赖（sharp，图像要素裁剪）在镜像里安装，构建时需要能访问 npm 源；
+> 运行时代码仍然零构建步骤（Node 直接跑 TypeScript）。
 
 ---
 
@@ -110,13 +111,18 @@ PYGMALION_PASSWORD=换成你自己的密码
 ## 四、起服务
 
 ```bash
-docker compose up -d
+docker compose up -d --build    # 首次/依赖变更要 --build（sharp 装在镜像里）
 docker compose logs -f          # 看日志
 curl http://127.0.0.1:8791/healthz
 ```
 
 看到 `{"ok":true,...}` 就成了。
 
+> ★ 2026-12-09 起有运行时依赖（sharp，要素裁剪）：它在**镜像**里安装
+> （linuxmusl 预编译，构建时需要联网），compose 用匿名卷 `/app/node_modules`
+> 防止被全目录挂载盖掉。改 src/prompts/persona 仍不用 rebuild；改了依赖才要
+> `docker compose up -d --build`。
+>
 > compose 只把端口绑在 `127.0.0.1:8791`，公网直连打不到 —— 由下面的 nginx 对外提供 HTTPS。
 
 ---
