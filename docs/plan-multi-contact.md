@@ -120,6 +120,17 @@
    先过滤测试噪音（"排队测试""立即显示测试"这类消息）；
    重放成本 ≈ 75 轮抽取调用（deepseek-flash 上很便宜）。
 
+**已实现工具**（scripts/，本地与服务器通用）：
+
+| 命令 | 作用 |
+|---|---|
+| `pnpm data:backup` | WAL checkpoint 后快照记忆库 + 聊天库 + 人格文件，manifest 含 sha256；保留最近 10 份 |
+| `pnpm data:audit` | 只读审计：聊天记录统计、测试噪音、无主语事实、embedding 覆盖、她自己的记忆占比 |
+| `pnpm data:rebuild` | 默认 dry-run（不花钱）；`--yes` 时先自动备份再重放写库，断点续跑，事实时间用原始消息时间 |
+
+服务器用法：`docker compose exec pygmalion pnpm data:rebuild`（先 dry-run，
+确认计划后 `--yes`）。冒烟测试第 15 节覆盖三件套（含"旧消息时间戳进入记忆"守卫）。
+
 ### 3.6 记忆密度：保存要贪婪，回想才困难
 
 - **方向**：人类的记忆几乎什么都存（形成频繁），难的是想起来

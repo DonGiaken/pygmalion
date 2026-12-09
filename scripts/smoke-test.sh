@@ -579,7 +579,67 @@ kill $BROWSE_PID 2>/dev/null; wait $BROWSE_PID 2>/dev/null
 rm -rf "$BROWSE_DIR"
 
 echo
-echo "── 15. 测试隔离 ──"
+echo "── 15. 数据工具：备份 / 审计 / 重建（回归守卫）──"
+# ★ 对应 docs/plan-multi-contact.md §3.5：备份旧库 → 从头刷聊天记录 →
+#   按新规则重新生成（主语/她的发言/贪婪密度/角色与时间）。
+REBUILD_PERSONA="_smoke_data"
+REBUILD_DIR="$TEST_DATA_ROOT/personas/$REBUILD_PERSONA"
+REBUILD_CHAT="$REBUILD_DIR/chatlog.sqlite3"
+REBUILD_MEM="$REBUILD_DIR/memory/memories.sqlite3"
+rm -rf "$REBUILD_DIR" "$TEST_DATA_ROOT/backups"
+
+node --experimental-strip-types src/new-persona.ts "$REBUILD_PERSONA" --seed=1 --force > /dev/null 2>&1
+printf '你好\n我叫Giaken，养了一只叫团子的猫\n/exit\n' | \
+  PYGMALION_PERSONA="$REBUILD_PERSONA" CHATLOG_DB="$REBUILD_CHAT" \
+  LLM_BASE_URL=http://127.0.0.1:8899/v1 LLM_API_KEY=test LLM_MODEL=mock PYGMALION_DELAY=0 \
+  node --experimental-strip-types src/index.ts > /dev/null 2>&1
+
+# 注入一条 30 天前的旧消息（用 ChatLog API，绕开 CLI sqlite3 的 FTS 限制）
+OLD_MS=$(( $(date +%s) * 1000 - 30*86400*1000 ))
+OLD_MS="$OLD_MS" CHATLOG_DB="$REBUILD_CHAT" node --experimental-strip-types -e "
+import { ChatLog } from './src/chatlog/index.ts';
+const log = ChatLog.open(process.env.CHATLOG_DB);
+const p = log.upsertParticipant({ handle: 'chen' });
+log.appendMessage({ conversationId: 'main', senderId: p.id, content: '我三十天前住在上海', createdAt: Number(process.env.OLD_MS) });
+log.close();
+" > /dev/null 2>&1
+
+# 审计（只读）
+AUDIT_OUT="$(PYGMALION_TEST=1 PYGMALION_PERSONA="$REBUILD_PERSONA" CHATLOG_DB="$REBUILD_CHAT" \
+  node --no-warnings --experimental-strip-types scripts/data-audit.ts 2>/dev/null)"
+echo "$AUDIT_OUT" | grep -q "事实总数" && ok "审计能读事实数" || bad "审计能读事实数" "$(echo "$AUDIT_OUT" | head -3)"
+
+# 重建（写库前自动备份）
+PYGMALION_TEST=1 PYGMALION_PERSONA="$REBUILD_PERSONA" CHATLOG_DB="$REBUILD_CHAT" \
+  LLM_BASE_URL=http://127.0.0.1:8899/v1 LLM_API_KEY=test LLM_MODEL=mock \
+  node --no-warnings --experimental-strip-types scripts/data-rebuild.ts --yes --fresh > /tmp/pygmalion-smoke-rebuild.log 2>&1
+[ $? -eq 0 ] && ok "重建跑通" || bad "重建跑通" "$(tail -3 /tmp/pygmalion-smoke-rebuild.log)"
+ls "$TEST_DATA_ROOT/backups" > /dev/null 2>&1 && ok "重建前自动备份了" || bad "重建前自动备份了" "没有 backups 目录"
+
+# 旧消息的原始时间戳要进入记忆（角色与时间规则）
+python3 - "$OLD_MS" "$REBUILD_MEM" <<'PYEOF' && ok "旧消息时间戳进入记忆" || bad "旧消息时间戳进入记忆" "没查到"
+import sqlite3, sys
+old_ms = int(sys.argv[1]); path = sys.argv[2]
+rows = sqlite3.connect(path).execute(
+    "SELECT text, created_at FROM memories WHERE kind='fact' AND superseded_by IS NULL AND text LIKE '%上海%'"
+).fetchall()
+sys.exit(0 if any(abs(r[1] - old_ms/1000) < 5 for r in rows) else 1)
+PYEOF
+
+# 显式备份一次，检查 manifest 完整
+PYGMALION_TEST=1 PYGMALION_PERSONA="$REBUILD_PERSONA" CHATLOG_DB="$REBUILD_CHAT" \
+  node --no-warnings --experimental-strip-types scripts/data-backup.ts > /dev/null 2>&1
+python3 - "$TEST_DATA_ROOT" <<'PYEOF' && ok "备份 manifest 完整" || bad "备份 manifest 完整" "manifest 缺字段"
+import json, sys, glob, os
+root = sys.argv[1]
+files = sorted(glob.glob(root + "/backups/*/manifest.json"))
+m = json.load(open(files[-1]))
+sys.exit(0 if ("files" in m and "chatlog" in m and len(m["files"]) >= 2) else 1)
+PYEOF
+rm -rf "$REBUILD_DIR" "$TEST_DATA_ROOT/backups"
+
+echo
+echo "── 16. 测试隔离 ──"
 REAL_DATA_AFTER="$(cd "$REAL_DATA" 2>/dev/null && find . -type f | sort | xargs shasum 2>/dev/null | shasum | cut -d' ' -f1)"
 # ★ 字节一致只在"你本机的服务没在跑"时才有意义 —— 服务自己会正常保存状态，
 #   拿它当污染证据会误伤（实测过）。
@@ -598,7 +658,7 @@ rm -rf "$SMOKE_DIR"
 
 
 echo
-echo "── 16. 镜子模式（mode: mira）──"
+echo "── 17. 镜子模式（mode: mira）──"
 # 回归守卫：web 端 Mira 是后加的，之前完全没有测试覆盖。
 # 注意：第 12 节已经把 $SMOKE_PERSONA 删了，这里必须重建。
 
@@ -658,7 +718,7 @@ EOF
 kill $MIRA_B 2>/dev/null; wait $MIRA_B 2>/dev/null
 rm -f "$TMP_CORPUS"
 
-echo "── 17. 类型安全 ──"
+echo "── 18. 类型安全 ──"
 if pnpm typecheck > /dev/null 2>&1; then ok "tsc 无错误"; else bad "tsc 报错"; fi
 
 echo

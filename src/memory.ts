@@ -274,6 +274,16 @@ export interface NewFactInput {
   keywords?: string[];
   valence?: number | null;
   intensity?: number | null;
+  /**
+   * 原始发生时间（epoch 秒）。
+   *
+   * ★ 只有"历史重放重建"会传：把聊天记录里那条消息的时间作为记忆的
+   *   发生时间，衰减与 recall 的时间加权才按**真实过去**计算，
+   *   而不是按"重建当天"算 —— 否则旧记忆会被当成昨天刚发生的。
+   *   日常抽取不传，默认取写入时刻。
+   */
+  createdAt?: number;
+  updatedAt?: number;
 }
 
 /** 图查要素的一次命中（docs/feature-image-memory.md §11.3） */
@@ -608,7 +618,7 @@ export class MemoryStore {
         // 重复：**优先追加**（用户拍板）—— 新说法拼进旧记忆，而不是丢弃
         bestMatch.text = mergeText(bestMatch.text, text);
         bestMatch.confidence = Math.min(1, bestMatch.confidence + 0.1);
-        bestMatch.updatedAt = now;
+        bestMatch.updatedAt = input.updatedAt ?? now;
         db.prepare(
           "UPDATE memories SET text = ?, confidence = ?, updated_at = ? WHERE id = ?",
         ).run(bestMatch.text, bestMatch.confidence, bestMatch.updatedAt, bestMatch.id);
@@ -625,8 +635,8 @@ export class MemoryStore {
         keywords: input.keywords,
         valence: input.valence ?? null,
         intensity: input.intensity ?? null,
-        createdAt: now,
-        updatedAt: now,
+        createdAt: input.createdAt ?? now,
+        updatedAt: input.updatedAt ?? now,
       });
 
       // 中度重合：标记为可能的改口，让 prompt 知道"她可能记岔了"
