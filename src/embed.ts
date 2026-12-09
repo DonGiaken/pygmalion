@@ -210,21 +210,40 @@ function warnOnce(message: string): void {
 }
 
 /**
+ * 生产环境没配 key 时的 embedder：**不生成任何向量**。
+ *
+ * ★ 2026-12 用户拍板：本地兜底向量与云端向量不同空间，写进库就是脏数据。
+ *   生产缺配置 → 行保持 NULL（诚实的不存在），检索退化为字面匹配；
+ *   配好 key 后 reindex 自动补算。本地兜底只留给测试模式（PYGMALION_TEST=1）。
+ */
+function unconfiguredEmbedder(): Embedder {
+  return {
+    model: "unconfigured",
+    async embed(): Promise<Float32Array[]> {
+      throw new Error("EMBED_API_KEY 未配置，不生成向量");
+    },
+    async embedImages(): Promise<(Float32Array | null)[]> {
+      return [];
+    },
+  };
+}
+
+/**
  * 当前进程用的 embedder。
  *
- * 优先云端（EMBED_BASE_URL / EMBED_API_KEY / EMBED_MODEL 三者齐全）；
- * 测试模式强制本地兜底（测试绝不打网络、绝不需要 key）；
- * 缺配置时本地兜底 + 一次性告警，语义质量降级但功能不瘫。
+ * 测试模式（PYGMALION_TEST=1）→ 本地兜底（测试绝不打网络、绝不需要 key）；
+ * 生产配齐 EMBED_* → 云端（图/文看 EMBED_MODEL 是否多模态）；
+ * 生产缺配置 → unconfigured（不生成向量，一次性告警），不写兜底脏数据。
  */
 export function getEmbedder(): Embedder {
   const cfg = readEmbedConfig();
-  if (cfg && !isTestMode()) return cloudEmbedder(cfg);
   if (isTestMode()) return fallbackEmbedder();
+  if (cfg) return cloudEmbedder(cfg);
   warnOnce(
-    "[memory] 未配置 EMBED_API_KEY，记忆检索退回本地二元组向量（语义质量降级）。\n" +
-      "  在 .env 里配置 EMBED_BASE_URL / EMBED_API_KEY / EMBED_MODEL 即可启用云端语义向量。",
+    "[memory] 未配置 EMBED_BASE_URL / EMBED_API_KEY / EMBED_MODEL：不生成向量，" +
+      "检索退化为字面匹配。配置后旧记忆会自动补算。",
   );
-  return fallbackEmbedder();
+  return unconfiguredEmbedder();
 }
 
 /** 兜底 embedder 的 embed 是纯本地计算，可以同步完成 */

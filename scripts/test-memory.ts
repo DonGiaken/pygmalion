@@ -19,6 +19,9 @@ import { bigramVector, normalize, type Embedder } from "../src/embed.ts";
 import { makeRng } from "../src/rng.ts";
 import { MemoryStore, halfLifeDays, jaccard, mergeText, tokenize } from "../src/memory.ts";
 
+// ★ 单元测试走本地兜底 embedder：测试模式（生产里兜底已被禁——不写脏向量）
+process.env["PYGMALION_TEST"] = "1";
+
 let pass = 0;
 let fail = 0;
 const ok = (n: string) => { pass++; console.log(`  ✓ ${n}`); };
