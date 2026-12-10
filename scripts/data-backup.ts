@@ -35,6 +35,7 @@ import { join, relative } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
 import { chatlogPath, dataRoot, personaDir, personaMemoryDir } from "../src/paths.ts";
+import { resolveDefaultPersonaId } from "../src/registry.ts";
 
 const KEEP = (() => {
   const arg = process.argv.find((a) => a.startsWith("--keep="));
@@ -42,7 +43,7 @@ const KEEP = (() => {
   return Number.isFinite(n) && n > 0 ? Math.floor(n) : 10;
 })();
 
-const PERSONA = process.env["PYGMALION_PERSONA"] ?? "virgo";
+const PERSONA = resolveDefaultPersonaId() ?? "virgo";
 const ROOT = dataRoot();
 const STAMP = new Date().toISOString().replace(/[:T]/g, "-").slice(0, 19);
 const BACKUP_DIR = join(ROOT, "backups", STAMP);

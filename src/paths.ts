@@ -80,3 +80,14 @@ export function chatlogPath(): string {
   if (override) return resolve(override);
   return join(dataRoot(), "chatlogs", "chat.sqlite3");
 }
+
+/**
+ * 人格注册表的位置（src/registry.ts）。
+ *
+ * ★ 人格/行为/记忆都是数据：注册表存所有人格的 id、active 标记与
+ *   配置全文，运行时以它为源；data/personas/<id>/ 下的文件是磁盘副本
+ *   （工具链与备份直接读文件）。
+ */
+export function registryPath(): string {
+  return join(dataRoot(), "registry.sqlite3");
+}

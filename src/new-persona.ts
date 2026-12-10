@@ -14,6 +14,7 @@ import { join } from "node:path";
 
 import { generatePersona } from "./persona-gen.ts";
 import { PROJECT_ROOT, personaDir } from "./paths.ts";
+import { syncPersonaFromDisk } from "./registry.ts";
 import type { PersonaConfig } from "./types.ts";
 
 function main(): void {
@@ -62,6 +63,9 @@ function main(): void {
   mkdirSync(dir, { recursive: true });
   writeFileSync(configPath, JSON.stringify(config, null, 2) + "\n", "utf8");
   writeFileSync(personaPath, markdown, "utf8");
+
+  // ★ 人格是数据：写盘后同步进注册表（数据库），运行时以库为准。
+  syncPersonaFromDisk(id);
 
   console.log(`已生成 ${id}`);
   console.log(`  类型标签：${config.typeLabel}`);

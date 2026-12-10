@@ -19,10 +19,11 @@ import { join } from "node:path";
 
 import { cosine } from "../src/embed.ts";
 import { personaMemoryDir } from "../src/paths.ts";
+import { resolveDefaultPersonaId } from "../src/registry.ts";
 
 const pairsArg = process.argv.find((a) => a.startsWith("--pairs="));
 const PAIRS = pairsArg ? Number(pairsArg.split("=")[1]) : 300;
-const persona = process.env["PYGMALION_PERSONA"] ?? "virgo";
+const persona = resolveDefaultPersonaId() ?? "virgo";
 const dbPath = join(personaMemoryDir(persona), "memories.sqlite3");
 
 const db = new DatabaseSync(dbPath, { readOnly: true });

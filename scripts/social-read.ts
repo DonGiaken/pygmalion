@@ -16,6 +16,7 @@ import { chat, readLlmConfig } from "../src/llm.ts";
 import { addImpression, loadImpressions, prune, saveImpressions } from "../src/impression.ts";
 import { fetchBilibili, fetchBilibiliComments, fetchExternal, type SourceName } from "../src/social.ts";
 import { personaMemoryDir } from "../src/paths.ts";
+import { resolveDefaultPersonaId } from "../src/registry.ts";
 
 const IMPRESSION_PROMPT = `你在外面看了一圈（公开的视频、帖子和别人的评论），现在要留下**印象**。
 
@@ -104,7 +105,7 @@ async function main(): Promise<void> {
 
   // ★ 必须写到 memory 目录 —— session 是从那里读的。
   //   写错位置的话，她会"记得"但永远想不起来。
-  const dir = personaMemoryDir(process.env["PYGMALION_PERSONA"] ?? "virgo");
+  const dir = personaMemoryDir(resolveDefaultPersonaId() ?? "virgo");
   const now = new Date();
 
   console.log(`留下 ${parsed.length} 条印象：`);

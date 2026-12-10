@@ -16,9 +16,10 @@ import { join } from "node:path";
 
 import { ChatLog } from "../src/chatlog/index.ts";
 import { chatlogPath, personaMemoryDir } from "../src/paths.ts";
+import { resolveDefaultPersonaId } from "../src/registry.ts";
 
 const personaArg = process.argv.find((a) => a.startsWith("--persona="));
-const persona = personaArg ? personaArg.split("=")[1] : (process.env["PYGMALION_PERSONA"] ?? "virgo");
+const persona = personaArg ? personaArg.split("=")[1] : (resolveDefaultPersonaId() ?? "virgo");
 
 const memDir = personaMemoryDir(persona as string);
 const historyPath = join(memDir, "history.jsonl");

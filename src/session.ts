@@ -40,7 +40,7 @@ import { Extractor, generateSelfNarrative } from "./extract.ts";
 import {
   applyModifiers,
   computeSignals,
-  loadBehavior,
+  loadBehaviorForPersona,
   memoryMultipliers,
   renderDirective,
   sampleTurn,
@@ -315,7 +315,7 @@ export class Session {
     );
     this.archived = this.memory.applyForgetting(now);
 
-    this.behavior = loadBehavior(personaDir(personaId));
+    this.behavior = loadBehaviorForPersona(personaId);
     // ★ 外部见闻：只在会话开始时施加一次极小的情绪偏移。
     //   每轮都施加会累积，那就不是"轻轻影响"了。
     //   spec §2.2：外部互动只能写 state，永远不写 identity / facts。
@@ -389,12 +389,15 @@ export class Session {
     text: string;
     confidence: number;
     importance: number;
+    source: string;
   }> {
-    return this.memory.topByImportance(50).map((fact) => ({
+    // ★ 面板要能看到全部记忆（含浏览见闻），单独列出 source 便于区分
+    return this.memory.topByImportance(50, ["user", "inference", "browse"]).map((fact) => ({
       id: fact.id,
       text: fact.text,
       confidence: fact.confidence,
       importance: fact.importance,
+      source: fact.source,
     }));
   }
 

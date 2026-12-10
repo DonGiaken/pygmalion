@@ -263,6 +263,20 @@ pnpm mira test            # 38 项端到端冒烟，不需要 key ✓
 **单元测试和冒烟测试都不需要 `.env`** —— 它们用内置的 mock 接口。
 只有真正聊天才需要 API key。
 
+### 人格是数据（多个人格并存）
+
+人格、行为、记忆都是数据，存 `data/personas/<id>/` 并登记在注册表
+`data/registry.sqlite3`（见 docs/persona-registry.md）。默认人格来自注册表：
+
+```bash
+pnpm new-persona 小满        # 随机生成一个新人格（或 mira build 从语料长一个）
+curl localhost:8787/api/personas            # 人格列表与 active
+curl -X POST localhost:8787/api/personas/active -d '{"id":"小满"}'   # 切换
+```
+
+服务端按请求的 `persona` 字段路由到对应人格（每人独立的记忆/状态/对话），
+`PYGMALION_PERSONA` 环境变量仍是显式覆盖。
+
 ### 聊天
 
 ```bash

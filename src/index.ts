@@ -17,13 +17,24 @@ import { createInterface } from "node:readline/promises";
 import { stdin, stdout } from "node:process";
 
 import { readLlmConfig } from "./llm.ts";
+import { resolveDefaultPersonaId } from "./registry.ts";
 import {
   Session,
   interMessageDelayMs,
   thinkDelayMs,
 } from "./session.ts";
 
-const PERSONA_ID = process.env["PYGMALION_PERSONA"] ?? "virgo";
+// ★ 人格是数据：默认人格来自注册表（数据库），env 只是显式覆盖。
+const RESOLVED = resolveDefaultPersonaId();
+if (!RESOLVED) {
+  stdout.write(
+    "\n[pygmalion] 还没有任何人格。先创建一个：\n" +
+      "  pnpm new-persona <id>          随机生成\n" +
+      "  pnpm mira build <语料> --yes   从聊天记录长出来\n",
+  );
+  process.exit(1);
+}
+const PERSONA_ID = RESOLVED;
 const SIMULATE_DELAY = (process.env["PYGMALION_DELAY"] ?? "1") !== "0";
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));

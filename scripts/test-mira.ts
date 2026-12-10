@@ -392,6 +392,76 @@ console.log("\n── behavior 映射 ──");
   else bad("句长模型合法", JSON.stringify(b.turn.sentenceChars));
 }
 
+// ---------------------------------------------------------------- 人格注册表
+
+console.log("\n── 人格注册表 ──");
+{
+  const fs = await import("node:fs");
+  const { personaDir } = await import("../src/paths.ts");
+  const registry = await import("../src/registry.ts");
+  const promptMod = await import("../src/prompt.ts");
+  const behaviorMod = await import("../src/behavior.ts");
+
+  const ID_A = "reg-test-a";
+  const ID_B = "reg-test-b";
+  const mk = (id: string, displayName: string, withBehavior = false) => {
+    const dir = personaDir(id);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(
+      `${dir}/config.json`,
+      JSON.stringify({ id, displayName, traits: { extraversion: 50, openness: 50, agreeableness: 50, conscientiousness: 50 }, chronotype: "night", chronotypeDrift: 0, createdAt: "2026-01-01T00:00:00Z" }),
+    );
+    fs.writeFileSync(`${dir}/persona.md`, `# ${displayName}\n测试人格。`);
+    if (withBehavior) fs.writeFileSync(`${dir}/behavior.json`, JSON.stringify({ schema: 1, id, turn: { messageCount: { alpha: 1.8, cutoff: 12, max: 30 }, sentenceChars: { median: 20, sigma: 0.5, min: 3, tailP: 0.1, tailScale: 2 } }, acts: {}, modifiers: {}, bounds: {}, lengthModifiers: {} }));
+  };
+
+  const clean = () => {
+    for (const id of [ID_A, ID_B]) fs.rmSync(personaDir(id), { recursive: true, force: true });
+    registry.resetRegistry();
+  };
+  clean();
+  const envBefore = process.env["PYGMALION_PERSONA"];
+  delete process.env["PYGMALION_PERSONA"];
+
+  mk(ID_A, "甲", true);
+  mk(ID_B, "乙");
+
+  registry.syncAllFromDisk();
+  const rows = registry.listPersonas();
+  if (rows.length === 2) ok("磁盘人格全部进库");
+  else bad("磁盘人格全部进库", `rows=${rows.length}`);
+
+  registry.setActive(ID_A);
+  eq("resolve 取 active 人格", registry.resolveDefaultPersonaId(), ID_A);
+
+  const loaded = promptMod.loadPersona(ID_A);
+  eq("loadPersona 从注册表读", loaded.config.id, ID_A);
+  if (loaded.personaText.includes("测试人格")) ok("persona.md 内容在库里");
+  else bad("persona.md 内容在库里", loaded.personaText.slice(0, 20));
+
+  const beh = behaviorMod.loadBehaviorForPersona(ID_A);
+  eq("behavior 从注册表读", beh.id, ID_A);
+  if (beh.turn.sentenceChars.median === 20) ok("behavior 参数在库里");
+  else bad("behavior 参数在库里", String(beh.turn.sentenceChars.median));
+
+  registry.setActive(ID_B);
+  eq("切换 active 后 resolve 跟随", registry.resolveDefaultPersonaId(), ID_B);
+
+  // 删除目录 → 注册表行被修剪
+  fs.rmSync(personaDir(ID_B), { recursive: true, force: true });
+  registry.syncAllFromDisk();
+  eq("删除的人格从库中修剪", registry.getPersonaRecord(ID_B), null);
+  eq("剩下的仍是 active", registry.resolveDefaultPersonaId(), ID_A);
+
+  // env 显式覆盖优先
+  process.env["PYGMALION_PERSONA"] = ID_A;
+  eq("env 覆盖优先", registry.resolveDefaultPersonaId(), ID_A);
+
+  if (envBefore === undefined) delete process.env["PYGMALION_PERSONA"];
+  else process.env["PYGMALION_PERSONA"] = envBefore;
+  clean();
+}
+
 // ---------------------------------------------------------------- 结果
 
 console.log(`\n════════════════════════════`);

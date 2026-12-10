@@ -46,6 +46,7 @@ import {
 } from "../src/mira-persona.ts";
 import { generatePersona } from "../src/persona-gen.ts";
 import { personaDir, personaMemoryDir, PROJECT_ROOT } from "../src/paths.ts";
+import { syncPersonaFromDisk } from "../src/registry.ts";
 import { extractStyle, formatStyleReport, type StyledMessage } from "../src/style.ts";
 
 // ---------------------------------------------------------------- 参数
@@ -203,7 +204,9 @@ async function main(): Promise<void> {
   writeFileSync(join(targetDir, "config.json"), JSON.stringify(config, null, 2) + "\n", "utf8");
   writeFileSync(join(targetDir, "behavior.json"), JSON.stringify(behavior, null, 2) + "\n", "utf8");
   writeFileSync(join(targetDir, "persona.md"), personaMd + "\n", "utf8");
-  console.log(`  已写 config.json / behavior.json / persona.md`);
+  // ★ 人格是数据：写盘后同步进注册表（数据库）。
+  syncPersonaFromDisk(ID);
+  console.log(`  已写 config.json / behavior.json / persona.md（并同步注册表）`);
 
   // ── 3. 事实抽取 → memories.sqlite3
   console.log("\n── 记忆抽取 ──");

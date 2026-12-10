@@ -34,12 +34,30 @@ import { browseOnce, shouldBrowse } from "./life.ts";
 import { loadPersona } from "./prompt.ts";
 import { PROJECT_ROOT, dataRoot, personaMemoryDir } from "./paths.ts";
 import {
+  getPersonaRecord,
+  listPersonas,
+  resolveDefaultPersonaId,
+  setActive as setActivePersona,
+  syncAllFromDisk,
+  syncPersonaFromDisk,
+} from "./registry.ts";
+import {
   Session,
   interMessageDelayMs,
   thinkDelayMs,
 } from "./session.ts";
 
-const PERSONA_ID = process.env["PYGMALION_PERSONA"] ?? "virgo";
+// ★ 人格是数据：默认人格来自注册表（数据库），env 只是显式覆盖。
+const RESOLVED_PERSONA = resolveDefaultPersonaId();
+if (!RESOLVED_PERSONA) {
+  console.error(
+    "[pygmalion] 没有任何人格。先创建一个：\n" +
+      "  pnpm new-persona <id>          随机生成\n" +
+      "  pnpm mira build <语料> --yes   从聊天记录长出来\n",
+  );
+  process.exit(1);
+}
+const PERSONA_ID = RESOLVED_PERSONA;
 const PORT = Number(process.env["PYGMALION_PORT"] ?? 8787);
 const HOST = process.env["PYGMALION_HOST"] ?? "127.0.0.1";
 const SIMULATE_DELAY = (process.env["PYGMALION_DELAY"] ?? "1") !== "0";
@@ -139,23 +157,43 @@ if (!chatlog.listConversations().some((c) => c.id === CHATLOG_CONV)) {
 if (!chatlog.listConversations().some((c) => c.id === CHATLOG_MIRROR_CONV)) {
   chatlog.createConversation({ id: CHATLOG_MIRROR_CONV, title: "和镜子的对话", members: [chUser.id, chVirgo.id] });
 }
-const participantNames = new Map<string, string>([
-  [chUser.id, "你"],
-  [chVirgo.id, "她"],
-]);
 
-const session = new Session(PERSONA_ID, llm, {
-  chatlog,
-  conversationId: CHATLOG_CONV,
-  selfParticipantId: chVirgo.id,
-  userParticipantId: chUser.id,
-  participantNames,
-});
+// ★ 多个人格并存：每人一个 Session（各自的记忆/状态/行为），惰性创建。
+//   启动时的活跃人格沿用旧会话 id "main"（历史记录兼容），
+//   其他人格用 main:<id>，各自独立的对话记录，互不串味。
+const sessions = new Map<string, Session>();
 
-// 她开始翻记录时，让前端知道（显示"正在翻记录"）
-// 翻记录动作现在由 /api/since 的 problem 通道外的普通轮询反映（她发的消息里会提到），
-// 不再单独推送。保留回调便于以后接别的通知方式。
-session.onRecall = () => {};
+function convIdFor(personaId: string): string {
+  return personaId === PERSONA_ID ? CHATLOG_CONV : `main:${personaId}`;
+}
+
+function sessionFor(personaId: string): Session {
+  const existing = sessions.get(personaId);
+  if (existing) return existing;
+  const bot = chatlog.upsertParticipant({ handle: personaId, displayName: personaId, kind: "bot" });
+  const convId = convIdFor(personaId);
+  if (!chatlog.listConversations().some((c) => c.id === convId)) {
+    chatlog.createConversation({ id: convId, title: "和她的对话", members: [chUser.id, bot.id] });
+  }
+  const s = new Session(personaId, llm, {
+    chatlog,
+    conversationId: convId,
+    selfParticipantId: bot.id,
+    userParticipantId: chUser.id,
+    participantNames: new Map([
+      [chUser.id, "你"],
+      [bot.id, "她"],
+    ]),
+  });
+  // 她开始翻记录时，让前端知道（显示"正在翻记录"）。
+  // 翻记录动作由 /api/since 的 problem 通道外的普通轮询反映，
+  // 不再单独推送。保留回调便于以后接别的通知方式。
+  s.onRecall = () => {};
+  sessions.set(personaId, s);
+  return s;
+}
+
+const session = sessionFor(PERSONA_ID);
 
 const INDEX_PATH = join(PROJECT_ROOT, "public", "index.html");
 
@@ -243,6 +281,7 @@ async function handleSend(req: IncomingMessage, res: ServerResponse): Promise<vo
   const raw = await readBody(req);
   let text = "";
   let mode = "virgo";
+  let persona = PERSONA_ID;
   /**
    * 客户端生成的 id。
    *
@@ -259,11 +298,14 @@ async function handleSend(req: IncomingMessage, res: ServerResponse): Promise<vo
     const body = JSON.parse(raw) as {
       text?: unknown;
       mode?: unknown;
+      persona?: unknown;
       clientId?: unknown;
       image?: unknown;
     };
     text = String(body.text ?? "").trim();
     mode = String(body.mode ?? "virgo");
+    const pid = typeof body.persona === "string" ? body.persona.trim() : "";
+    persona = pid.length > 0 && pid.length <= 64 ? pid : PERSONA_ID;
     const cid = typeof body.clientId === "string" ? body.clientId.trim() : "";
     clientId = cid.length > 0 && cid.length <= 64 ? cid : null;
     if (body.image !== undefined && body.image !== null) {
@@ -329,6 +371,14 @@ async function handleSend(req: IncomingMessage, res: ServerResponse): Promise<vo
     return;
   }
 
+  // ── 指定人格：注册表里有才算数，否则 400（人格是数据，不接受猜 id） ──
+  const personaRec = getPersonaRecord(persona) ?? syncPersonaFromDisk(persona);
+  if (!personaRec) {
+    json(res, 400, { error: `没有这个人格：${persona}（可先 pnpm new-persona ${persona}）` });
+    return;
+  }
+  const s = sessionFor(persona);
+
   // ── 图片消息：落盘 + 视觉转述，她"看"的是转述文字 ──
   if (image) {
     const img = image;
@@ -340,7 +390,7 @@ async function handleSend(req: IncomingMessage, res: ServerResponse): Promise<vo
     // 聊天库记 type=image，内容是可访问路径 —— 文字描述只进她的上下文
     const logged = chatlog.appendMessage({
       ...(clientId ? { id: clientId } : {}),
-      conversationId: CHATLOG_CONV,
+      conversationId: convIdFor(persona),
       senderId: chUser.id,
       content: `uploads/${fileName}`,
       type: "image",
@@ -353,7 +403,7 @@ async function handleSend(req: IncomingMessage, res: ServerResponse): Promise<vo
       // ★ ① 编码（docs/feature-image-memory.md §2）：图 → 向量 + 概念清单。
       //   向量与概念一起进图像记忆（原图不参与记忆存储）；
       //   这轮结束图片 base64 即弃（文件本体作为聊天附件留在 uploads/，UI 显示用）。
-      const vImage = await session.memory.embedImageForMemory(img.dataUrl);
+      const vImage = await s.memory.embedImageForMemory(img.dataUrl);
 
       let concepts: Awaited<ReturnType<typeof describeImage>> = null;
       // VISION_* 未配置时回退主模型（deepseek-flash 原生支持图像输入）
@@ -386,7 +436,7 @@ async function handleSend(req: IncomingMessage, res: ServerResponse): Promise<vo
         const conceptRows = [...concepts.objects, ...concepts.palette].map(
           (text) => ({ text }),
         );
-        const imageMemoryId = session.memory.addImageMemory({
+        const imageMemoryId = s.memory.addImageMemory({
           caption: concepts.caption || "他给我看过一张照片",
           concepts: conceptRows,
           vImage,
@@ -407,10 +457,10 @@ async function handleSend(req: IncomingMessage, res: ServerResponse): Promise<vo
           visionCfg,
           b64,
           img.mime,
-          (images) => session.memory.embedImages(images),
+          (images) => s.memory.embedImages(images),
         );
         if (encoded.length > 0) {
-          session.memory.addImageElements(
+          s.memory.addImageElements(
             imageMemoryId,
             encoded.map((el) => ({
               label: el.label,
@@ -431,7 +481,7 @@ async function handleSend(req: IncomingMessage, res: ServerResponse): Promise<vo
         : `${text ? text + "\n" : ""}（他发来一张图片，但你没能看清里面是什么）`;
       lastUserText = herView;
       try {
-        const messages = await session.respond(herView, {
+        const messages = await s.respond(herView, {
           messageId: clientId,
           logUserMessage: false, // 图片消息已经记过了，别再记一遍
           recallBeforeAt: logged?.createdAt,
@@ -440,7 +490,7 @@ async function handleSend(req: IncomingMessage, res: ServerResponse): Promise<vo
         });
         if (messages.length === 0) {
           sending = false;
-          if (session.lastTurnSilent) return;
+          if (s.lastTurnSilent) return;
           reportProblem("她这次没有输出");
           return;
         }
@@ -458,7 +508,7 @@ async function handleSend(req: IncomingMessage, res: ServerResponse): Promise<vo
   //   回应排进串行队列，轮到了再生成。不再拒绝（原来是 409）。
   //   拿写入记录的时间戳：这一轮的 recall 只许翻比它更早的，
   //   否则排队期间新发进来的话会被她"提前看到"（答非所问）。
-  const logged = session.logUserMessage(text, clientId);
+  const logged = s.logUserMessage(text, clientId);
 
   lastUserTypingAt = 0; // 发出去了就不再算"正在输入"
 
@@ -469,7 +519,7 @@ async function handleSend(req: IncomingMessage, res: ServerResponse): Promise<vo
     // ★ 轮到这一条时才把它设为"最近的话"：思考延迟要看的是**被回应**的那句
     lastUserText = text;
     try {
-      const messages = await session.respond(text, {
+      const messages = await s.respond(text, {
         messageId: clientId,
         logUserMessage: false, // 上面已经记过了，别再记一遍
         recallBeforeAt: logged?.createdAt,
@@ -477,7 +527,7 @@ async function handleSend(req: IncomingMessage, res: ServerResponse): Promise<vo
       if (messages.length === 0) {
         sending = false;
         // 她选择不回复，不是出错
-        if (session.lastTurnSilent) return;
+        if (s.lastTurnSilent) return;
         reportProblem("她这次没有输出");
         return;
       }
@@ -1137,10 +1187,51 @@ const server = createServer((req, res) => {
   }
 
   if (req.method === "GET" && url.pathname === "/api/state") {
+    // ?persona= 指定人格（默认活跃人格）—— 每个人格的状态各自独立
+    const pid = url.searchParams.get("persona") ?? PERSONA_ID;
+    const s = sessionFor(pid);
     json(res, 200, {
-      state: session.stateSummary(),
-      memory: session.memorySummary(),
+      persona: pid,
+      state: s.stateSummary(),
+      memory: s.memorySummary(),
     });
+    return;
+  }
+
+  if (req.method === "GET" && url.pathname === "/api/personas") {
+    // ★ 人格是数据：前端从这里拿人格列表，不写死任何 id
+    syncAllFromDisk();
+    const active = listPersonas().find((r) => r.active === 1)?.id ?? null;
+    json(res, 200, {
+      active,
+      personas: listPersonas().map((r) => ({
+        id: r.id,
+        displayName: r.displayName,
+        kind: r.kind,
+        active: r.active === 1,
+      })),
+    });
+    return;
+  }
+
+  if (req.method === "POST" && url.pathname === "/api/personas/active") {
+    void (async () => {
+      const raw = await readBody(req);
+      let id = "";
+      try {
+        id = String((JSON.parse(raw) as { id?: unknown }).id ?? "").trim();
+      } catch {
+        json(res, 400, { error: "请求体不是合法 JSON" });
+        return;
+      }
+      try {
+        setActivePersona(id);
+        sessionFor(id); // 预热：不存在也会在这里报错之前把人格建起来
+        json(res, 200, { ok: true, active: id });
+      } catch (error) {
+        json(res, 404, { error: (error as Error).message });
+      }
+    })();
     return;
   }
 
@@ -1159,7 +1250,8 @@ const server = createServer((req, res) => {
         json(res, 400, { error: "请求体不是合法 JSON" });
         return;
       }
-      const removed = session.forget(id);
+      const s = sessionFor(url.searchParams.get("persona") ?? PERSONA_ID);
+      const removed = s.forget(id);
       json(res, removed ? 200 : 404, { ok: removed });
       // 删掉的事实会在下一次 /api/state 轮询里反映出来
     })();
@@ -1167,7 +1259,8 @@ const server = createServer((req, res) => {
   }
 
   if (req.method === "POST" && url.pathname === "/api/reset") {
-    session.resetContext();
+    const s = sessionFor(url.searchParams.get("persona") ?? PERSONA_ID);
+    s.resetContext();
     json(res, 200, { ok: true });
     return;
   }
@@ -1241,10 +1334,13 @@ async function browseIfTime(): Promise<void> {
     const now = pinned ? new Date(pinned) : new Date();
     const gate = shouldBrowse(browseMemoryDir, browsePersonaConfig, now);
     if (!gate.should) return; // 没到时刻：每 10 分钟检查一次，不值得刷屏
-    const result = await browseOnce(llm, browseMemoryDir, browsePersonaConfig, now);
-    if (result.kept > 0) {
+    // ★ 与对话共用同一个 MemoryStore 实例：印象进 jsonl，记忆进 sqlite，
+    //   写完后当轮检索就能想起（不会出现"记了却想不起来"的错位）。
+    const result = await browseOnce(llm, session.memory, browseMemoryDir, browsePersonaConfig, now);
+    if (result.kept > 0 || result.memorized > 0) {
       console.log(
-        `[pygmalion] 她出去看了一圈：读到 ${result.fetched} 条，留下 ${result.kept} 条印象`,
+        `[pygmalion] 她出去看了一圈：读到 ${result.fetched} 条，` +
+          `留下 ${result.kept} 条印象、${result.memorized} 条记忆`,
       );
     } else if (result.fetched > 0) {
       console.log(`[pygmalion] 她出去看了一圈：读到 ${result.fetched} 条，没有打动她的`);
@@ -1273,8 +1369,9 @@ for (const signal of ["SIGINT", "SIGTERM"] as const) {
     if (shuttingDown) return;
     shuttingDown = true;
     console.log("\n[pygmalion] 保存中…");
-    void session.shutdown().finally(() => {
-      console.log(`[pygmalion] 已保存。她记得 ${session.memory.factCount} 件事。`);
+    // ★ 每个人格各自保存（多人格并存后，不能只存启动时那一个）
+    void Promise.allSettled([...sessions.values()].map((s) => s.shutdown())).finally(() => {
+      console.log(`[pygmalion] 已保存。共 ${sessions.size} 个人格。`);
       process.exit(0);
     });
   });

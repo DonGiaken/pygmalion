@@ -8,14 +8,16 @@
  * 用法：node --experimental-strip-types scripts/check-behavior.ts
  */
 
-import { applyModifiers, loadBehavior, memoryMultipliers, sampleTurn, type ActName, type BehaviorSpec } from "../src/behavior.ts";
+import { applyModifiers, loadBehaviorForPersona, memoryMultipliers, sampleTurn, type ActName, type BehaviorSpec } from "../src/behavior.ts";
 import { makeRng } from "../src/rng.ts";
 import type { Affect } from "../src/types.ts";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { PROJECT_ROOT } from "../src/paths.ts";
+import { resolveDefaultPersonaId } from "../src/registry.ts";
 
-const spec = loadBehavior("virgo");
+// ★ 人格是数据：验证的是当前活跃人格的 behavior，不写死 virgo。
+const spec = loadBehaviorForPersona(resolveDefaultPersonaId() ?? "virgo");
 const N = 40000;
 
 function baseAffect(over: Partial<Affect> = {}): Affect {

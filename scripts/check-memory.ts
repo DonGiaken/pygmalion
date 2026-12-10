@@ -22,6 +22,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
 import { personaMemoryDir } from "../src/paths.ts";
+import { resolveDefaultPersonaId } from "../src/registry.ts";
 
 /** mock 服务会用来冒充用户的固定假信息 */
 const MOCK_FIXTURES = ["团子", "产品经理", "上海", "失眠"];
@@ -87,7 +88,7 @@ function scanSqlite(dir: string): Finding[] {
 }
 
 const personaArg = process.argv.find((a) => a.startsWith("--persona="));
-const persona = personaArg ? personaArg.split("=")[1] : (process.env["PYGMALION_PERSONA"] ?? "virgo");
+const persona = personaArg ? personaArg.split("=")[1] : (resolveDefaultPersonaId() ?? "virgo");
 const dir = personaMemoryDir(persona as string);
 
 console.log(`\n扫描 ${persona} 的记忆目录：${dir}\n`);

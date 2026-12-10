@@ -20,12 +20,13 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
 import { chatlogPath, dataRoot, personaMemoryDir } from "../src/paths.ts";
+import { resolveDefaultPersonaId } from "../src/registry.ts";
 
 const JSON_ONLY = process.argv.includes("--json");
 const personaArg = process.argv.find((a) => a.startsWith("--persona="));
 const PERSONA: string = personaArg
   ? personaArg.slice("--persona=".length)
-  : (process.env["PYGMALION_PERSONA"] ?? "virgo");
+  : (resolveDefaultPersonaId() ?? "virgo");
 
 /** 测试噪音消息的特征（重建时会跳过这些） */
 const NOISE = /排队测试|连发测试|立即显示测试|隧道测试|本地测试|冒烟|mock|测试-/;

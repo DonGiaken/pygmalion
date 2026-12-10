@@ -14,6 +14,8 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { driftVerbosity, looksLikeQuestion, looksNegative } from "./expression.ts";
+import { personaDir } from "./paths.ts";
+import { loadBehaviorFromRegistry } from "./registry.ts";
 import type { Affect, PersonaConfig } from "./types.ts";
 
 // ---------------------------------------------------------------- 类型
@@ -179,6 +181,16 @@ export function loadBehavior(personaDir: string): BehaviorSpec {
     // 文件坏了也不该让人格无法启动
     return defaultBehavior();
   }
+}
+
+/**
+ * 按人格 id 加载行为模型 —— **注册表（数据库）优先，文件兜底**。
+ * 与 loadPersona 同一原则：行为也是数据，运行时以库为准。
+ */
+export function loadBehaviorForPersona(personaId: string): BehaviorSpec {
+  const fromDb = loadBehaviorFromRegistry(personaId);
+  if (fromDb) return fromDb;
+  return loadBehavior(personaDir(personaId));
 }
 
 // ---------------------------------------------------------------- 情境判定

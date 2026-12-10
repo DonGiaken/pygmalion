@@ -21,6 +21,7 @@ import { join } from "node:path";
 import { describeAffect } from "./affect.ts";
 import { daysSince, type MemoryStore } from "./memory.ts";
 import { PROJECT_ROOT, personaDir } from "./paths.ts";
+import { getPersonaRecord, syncPersonaFromDisk } from "./registry.ts";
 import { describeEnergy, energyAt } from "./state.ts";
 import type { Affect, Fact, PersonaConfig } from "./types.ts";
 
@@ -44,9 +45,26 @@ export interface LoadedPersona {
   personaText: string;
 }
 
+/**
+ * 加载人格 —— **注册表（数据库）优先，文件兜底**。
+ *
+ * ★ 人格是数据：运行时读 registry.sqlite3；注册表缺行或文件更新时
+ *   从磁盘惰性同步。文件读取只作为注册表打不开时的最后兜底。
+ */
 export function loadPersona(personaId: string): LoadedPersona {
-  const dir = personaDir(personaId);
+  const rec = getPersonaRecord(personaId) ?? syncPersonaFromDisk(personaId);
+  if (rec) {
+    try {
+      return {
+        config: JSON.parse(rec.configJson) as PersonaConfig,
+        personaText: rec.personaMd,
+      };
+    } catch {
+      // 库里内容坏了 → 走文件兜底
+    }
+  }
 
+  const dir = personaDir(personaId);
   const config = JSON.parse(
     readFileSync(join(dir, "config.json"), "utf8"),
   ) as PersonaConfig;
@@ -166,6 +184,10 @@ export function buildMemoryBlock(
           const subject = r.text.replace(/^他给我看过一张照片[，,]\s*/, "").trim();
           return `- 眼前闪过他给你看过的一张照片：${subject}`;
         }
+        // ★ 浏览见闻不补「他」主语：那是外面的世界，不是他的事
+        if (r.source === "browse") {
+          return `- 顺带想起（在外面刷到的）：${r.text}`;
+        }
         return `- 顺带想起：${withSubject(r.text)}`;
       });
     if (lines.length > 0) {
@@ -181,6 +203,33 @@ export function buildMemoryBlock(
   }
 
   return blocks.join("\n");
+}
+
+/**
+ * 浏览见闻块 —— 她在外面刷到、留下来的**低置信度记忆**。
+ *
+ * ★ 与"关于他的事"分开渲染（2026-12 用户拍板"浏览也要有记忆"）：
+ *   不补「他」主语、不参与改口检测，明确标注不是关于他、也不是亲身经历。
+ *   细节记不清，只记得大概 —— 与印象层同一口径。
+ */
+export function buildBrowseBlock(facts: readonly Fact[], now: Date): string {
+  if (facts.length === 0) return "";
+  const lines = facts.map((fact) => {
+    const age = daysSince(fact.updatedAt, now);
+    const when =
+      age < 1 ? "今天" : age < 3 ? "前几天" : age < 30 ? `${Math.round(age)} 天前` : `${Math.round(age / 30)} 个月前`;
+    const unsure = fact.confidence < 0.5 ? "（也不太确定）" : "";
+    return `- ${fact.text}${unsure} — ${when}`;
+  });
+  return [
+    "## 你在外面知道的事",
+    "",
+    ...lines,
+    "",
+    "这些是你最近在网上刷到/看到的，**不是关于他**的，也不是你亲身经历的。",
+    "具体细节你记不清，只说大概 —— 不要编细节。",
+    "聊到相关话题时自然带一句，不要念清单，也不要为了说而说。",
+  ].join("\n");
 }
 
 export interface PromptContext {
@@ -254,7 +303,9 @@ export function buildIdentityPrompt(context: PromptContext): string {
 export function buildContextPrompt(context: PromptContext): string {
   const { persona, memory, affect, query, now } = context;
 
-  let facts = memory.retrieve(query, 12, now);
+  let facts = memory.retrieve(query, 12, now, { sources: ["user", "inference"] });
+  // ★ 浏览见闻单独召回（低置信度、独立分组渲染），不与"关于他的事"抢名额
+  const browseFacts = memory.retrieve(query, 4, now, { sources: ["browse"] });
   // ★ 主动搭话时打散顺序：列表顺序就是权重，固定顺序会让她每次都挑同一条说
   //   （实测 6 次里 4 次都在问同一个话题）
   if (context.proactive && facts.length > 1) {
@@ -273,11 +324,14 @@ export function buildContextPrompt(context: PromptContext): string {
     "# 本轮资料（这不是对话，是你这轮可以参考的东西）",
     "",
     buildMemoryBlock(facts, conflicts, now, hints, related),
-    "",
-    "---",
-    "",
-    buildStateBlock(persona.config, affect, now),
   ];
+
+  const browseBlock = buildBrowseBlock(browseFacts, now);
+  if (browseBlock) {
+    blocks.push("", "---", "", browseBlock);
+  }
+
+  blocks.push("", "---", "", buildStateBlock(persona.config, affect, now));
 
   if (context.turnDirective) {
     blocks.push("", "---", "", context.turnDirective);

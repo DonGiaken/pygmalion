@@ -16,8 +16,9 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
 import { personaMemoryDir } from "../src/paths.ts";
+import { resolveDefaultPersonaId } from "../src/registry.ts";
 
-const persona = process.env["PYGMALION_PERSONA"] ?? "virgo";
+const persona = resolveDefaultPersonaId() ?? "virgo";
 const dbPath = join(personaMemoryDir(persona), "memories.sqlite3");
 const db = new DatabaseSync(dbPath, { readOnly: true });
 

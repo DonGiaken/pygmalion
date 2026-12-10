@@ -37,6 +37,7 @@ import { Extractor } from "../src/extract.ts";
 import { readLlmConfig } from "../src/llm.ts";
 import { MemoryStore, type NewFactInput } from "../src/memory.ts";
 import { chatlogPath, dataRoot, personaMemoryDir } from "../src/paths.ts";
+import { resolveDefaultPersonaId } from "../src/registry.ts";
 
 const YES = process.argv.includes("--yes");
 const NOISE_ON = !process.argv.includes("--noise=off");
@@ -46,7 +47,7 @@ const LIMIT = limitArg ? Number(limitArg.split("=")[1]) : Infinity;
 const personaArg = process.argv.find((a) => a.startsWith("--persona="));
 const PERSONA: string = personaArg
   ? personaArg.slice("--persona=".length)
-  : (process.env["PYGMALION_PERSONA"] ?? "virgo");
+  : (resolveDefaultPersonaId() ?? "virgo");
 
 const NOISE = /排队测试|连发测试|立即显示测试|隧道测试|本地测试|冒烟|mock|测试-/;
 const STATE_PATH = join(dataRoot(), ".data-rebuild.json");
