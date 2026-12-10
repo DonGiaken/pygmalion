@@ -219,6 +219,32 @@ export function applyFactStatus(
   return next;
 }
 
+/**
+ * 从一整批事实**重新推导**在意话题 —— 供数据重建后使用。
+ *
+ * ★ 为什么需要：data:rebuild 从聊天记录重放事实时走的是 addFacts，
+ *   不经过 applyFactStatus，所以 affect.json 里的 cares 不会跟着变。
+ *   重建后记忆很丰富、在意话题却是旧的（或空的）——记忆影响行为的
+ *   通道就断了。用这个函数按同一套规则（每个关键词 +0.25，封顶 1，
+ *   留前 30）从重建后的记忆重新算一遍 cares。
+ */
+export function caresFromFacts(
+  facts: ReadonlyArray<{ keywords?: string[] }>,
+): Array<{ topic: string; weight: number }> {
+  const cares = new Map<string, number>();
+  for (const f of facts) {
+    for (const kw of new Set(f.keywords ?? [])) {
+      const t = kw.trim();
+      if (!t) continue;
+      cares.set(t, Math.min(1, (cares.get(t) ?? 0) + 0.25));
+    }
+  }
+  return [...cares.entries()]
+    .map(([topic, weight]) => ({ topic, weight }))
+    .sort((a, b) => b.weight - a.weight)
+    .slice(0, 30);
+}
+
 /** 她主动搭话，但用户没回应 */
 export function applyIgnoredOutreach(affect: Affect, now: Date): Affect {
   // 三次没回 → 基本退到不再主动（见 docs/spec-subject.md §5.3 的反应表）

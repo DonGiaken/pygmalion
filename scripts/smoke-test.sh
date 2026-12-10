@@ -626,6 +626,20 @@ rows = sqlite3.connect(path).execute(
 sys.exit(0 if any(abs(r[1] - old_ms/1000) < 5 for r in rows) else 1)
 PYEOF
 
+# ★ 记忆 → 状态：重建后在意话题（cares）要从新记忆重新推导，通道不能断
+python3 - "$REBUILD_DIR/memory/affect.json" <<'PYEOF' && ok "重建后在意话题从记忆重算" || bad "重建后在意话题从记忆重算" "cares 为空"
+import json, sys
+a = json.load(open(sys.argv[1]))
+sys.exit(0 if len(a.get("cares", [])) > 0 else 1)
+PYEOF
+
+# ★ 重建后必须还能跑起来：用重建后的记忆开一轮对话
+REBUILD_RUN="$(printf '在吗\n/exit\n' | \
+  PYGMALION_PERSONA="$REBUILD_PERSONA" CHATLOG_DB="$REBUILD_CHAT" \
+  LLM_BASE_URL=http://127.0.0.1:8899/v1 LLM_API_KEY=test LLM_MODEL=mock PYGMALION_DELAY=0 \
+  node --experimental-strip-types src/index.ts 2>&1)"
+echo "$REBUILD_RUN" | grep -q "已保存" && ok "重建后她能正常跑起来" || bad "重建后她能正常跑起来" "$(echo "$REBUILD_RUN" | tail -2)"
+
 # 显式备份一次，检查 manifest 完整
 PYGMALION_TEST=1 PYGMALION_PERSONA="$REBUILD_PERSONA" CHATLOG_DB="$REBUILD_CHAT" \
   node --no-warnings --experimental-strip-types scripts/data-backup.ts > /dev/null 2>&1

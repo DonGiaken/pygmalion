@@ -32,6 +32,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
 import { ChatLog } from "../src/chatlog/index.ts";
+import { caresFromFacts, loadAffect, saveAffect } from "../src/affect.ts";
 import { Extractor } from "../src/extract.ts";
 import { readLlmConfig } from "../src/llm.ts";
 import { MemoryStore, type NewFactInput } from "../src/memory.ts";
@@ -222,6 +223,24 @@ async function main(): Promise<void> {
   }
 
   console.log(`\n重建完成：新增 ${added} 条 · 合并 ${merged} 条 · 失败 ${failed} 轮。`);
+
+  // ★ 记忆 → 状态：重建后重新推导在意话题（cares）。
+  //   重放走的是 addFacts，不经过 applyFactStatus，affect.json 里的 cares
+  //   不会跟着变 —— 不重算的话，重建后的丰富记忆影响不到行为。
+  //   情绪/亲密度/退缩**不动**：那是实时相处出来的关系状态，
+  //   不能从事实里倒推（重建不重放情绪）。
+  const topFacts = memory.topByImportance(100);
+  const cares = caresFromFacts(topFacts);
+  const affectPath = join(personaMemoryDir(PERSONA), "affect.json");
+  const affect = loadAffect(affectPath, 0.1);
+  affect.cares = cares;
+  saveAffect(affectPath, affect);
+  console.log(
+    `在意话题重算（前 10）：${
+      cares.slice(0, 10).map((c) => `${c.topic}(${c.weight.toFixed(2)})`).join(" ") || "（空）"
+    }`,
+  );
+
   console.log(`（回滚：停服务后把 backups/ 最新一份拷回原位）`);
 }
 

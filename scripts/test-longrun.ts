@@ -23,6 +23,7 @@ import {
   applyIgnoredOutreach,
   applyMoodDelta,
   applyUserTurn,
+  caresFromFacts,
   defaultAffect,
   intimacyCeiling,
   shouldReachOut,
@@ -447,6 +448,19 @@ console.log("\n── 记忆 → 状态：重要事实加深亲密度、关键�
   );
   if ((gone.cares ?? []).length === 0) ok("60 天不提彻底淡出");
   else bad("60 天不提彻底淡出", JSON.stringify(gone.cares));
+
+  // 4. caresFromFacts：数据重建后从记忆重新推导在意话题（同一套规则）
+  const derived = caresFromFacts([
+    { keywords: ["失眠", "猫"] },
+    { keywords: ["失眠"] },
+    { keywords: ["猫"] },
+    { keywords: ["失眠", "猫", "失眠", "失眠"] }, // 重复关键词按去重算
+  ]);
+  const got2 = derived.map((c) => `${c.topic}:${c.weight.toFixed(2)}`).join(",");
+  if (got2 === "失眠:0.75,猫:0.75") ok(`重建后在意话题可重新推导（${got2}）`);
+  else bad("重建后在意话题可重新推导", got2);
+  if (caresFromFacts([]).length === 0) ok("空事实 → 空在意话题");
+  else bad("空事实 → 空在意话题", "不是空");
 }
 
 // ---------------------------------------------------------------- 上下文窗口
