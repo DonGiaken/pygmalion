@@ -275,6 +275,14 @@ export interface NewFactInput {
   valence?: number | null;
   intensity?: number | null;
   /**
+   * 来源（默认 "user"）。见 types.ts Fact.source。
+   *
+   * ★ "browse" 受规格硬上限约束（docs/feature-social-browsing.md §2.2，
+   *   2026-12 用户拍板"浏览也要有记忆"）：外部见闻**允许**进 facts，
+   *   但 confidence / importance 被夹在低档，永远不能和"用户说过的"同权重。
+   */
+  source?: "user" | "inference" | "browse";
+  /**
    * 原始发生时间（epoch 秒）。
    *
    * ★ 只有"历史重放重建"会传：把聊天记录里那条消息的时间作为记忆的
@@ -285,6 +293,15 @@ export interface NewFactInput {
   createdAt?: number;
   updatedAt?: number;
 }
+
+/**
+ * 浏览见闻的置信度 / 重要性硬区间。
+ *
+ * ★ 无论 LLM 输出什么，落库时都被夹在这里（写入与合并都夹）：
+ *   "相对清楚的可以不高，但要有" —— 有，但永远是低权重。
+ */
+export const BROWSE_CONF_RANGE: readonly [number, number] = [0.3, 0.6];
+export const BROWSE_IMP_RANGE: readonly [number, number] = [0.2, 0.5];
 
 /** 图查要素的一次命中（docs/feature-image-memory.md §11.3） */
 export interface ElementMatch {
@@ -614,10 +631,16 @@ export class MemoryStore {
 
       const { merge, conflict } = this.thresholds(inputVec, bestMatch);
 
-      if (bestMatch && bestScore >= merge) {
+      // ★ 跨来源不合并："他玩某游戏"（user）和"这游戏最近很火"（browse）
+      //   是两件不同的事，拼进一条会互相污染（"关于他的事"里混进网络见闻）。
+      const sameSource = bestMatch !== null && bestMatch.source === (input.source ?? "user");
+
+      if (bestMatch && bestScore >= merge && sameSource) {
         // 重复：**优先追加**（用户拍板）—— 新说法拼进旧记忆，而不是丢弃
         bestMatch.text = mergeText(bestMatch.text, text);
-        bestMatch.confidence = Math.min(1, bestMatch.confidence + 0.1);
+        // ★ 浏览见闻永远低权重：重复确认也不能把置信度顶过 0.6
+        const cap = bestMatch.source === "browse" ? BROWSE_CONF_RANGE[1] : 1;
+        bestMatch.confidence = Math.min(cap, bestMatch.confidence + 0.1);
         bestMatch.updatedAt = input.updatedAt ?? now;
         db.prepare(
           "UPDATE memories SET text = ?, confidence = ?, updated_at = ? WHERE id = ?",
@@ -628,19 +651,35 @@ export class MemoryStore {
         continue;
       }
 
+      const source = input.source ?? "user";
       const row = this.insertRow(db, {
         text,
-        confidence: input.confidence ?? 0.7,
-        importance: input.importance ?? 0.5,
+        // ★ 浏览见闻落库前先夹进低档区间（spec §2.2 的写回权限）
+        confidence:
+          source === "browse"
+            ? Math.min(
+                BROWSE_CONF_RANGE[1],
+                Math.max(BROWSE_CONF_RANGE[0], input.confidence ?? 0.5),
+              )
+            : (input.confidence ?? 0.7),
+        importance:
+          source === "browse"
+            ? Math.min(
+                BROWSE_IMP_RANGE[1],
+                Math.max(BROWSE_IMP_RANGE[0], input.importance ?? 0.3),
+              )
+            : (input.importance ?? 0.5),
         keywords: input.keywords,
         valence: input.valence ?? null,
         intensity: input.intensity ?? null,
+        source,
         createdAt: input.createdAt ?? now,
         updatedAt: input.updatedAt ?? now,
       });
 
-      // 中度重合：标记为可能的改口，让 prompt 知道"她可能记岔了"
-      if (bestMatch && bestScore >= conflict) {
+      // 中度重合：标记为可能的改口，让 prompt 知道"她可能记岔了"。
+      // ★ 同来源才算改口：浏览见闻与"他说过的"相撞不是改口，是两件事。
+      if (bestMatch && bestScore >= conflict && sameSource) {
         row.revision = (bestMatch.revision ?? 1) + 1;
         db.prepare("UPDATE memories SET revision = ? WHERE id = ?").run(
           row.revision,
@@ -1237,17 +1276,27 @@ export class MemoryStore {
    * 而不是只翻库里的前几条）：
    *   score = 0.45×语义相似 + 0.30×时间衰减(30天半衰期) + 0.25×重要性×置信度
    * 语义相似 = 与查询向量的余弦（同模型）；向量缺失时回退 Jaccard。
+   *
+   * @param sources 只在这些来源里检索（默认全部）。
+   *   prompt 组装用它把"关于他的事"与"她在外面看到的事"分开召回。
    */
-  retrieve(query: string, limit: number, now: Date): Fact[] {
+  retrieve(
+    query: string,
+    limit: number,
+    now: Date,
+    options: { sources?: readonly string[] } = {},
+  ): Fact[] {
     const queryText = query.trim();
     const queryVec = queryText && queryText === this.lastQueryText
       ? this.lastQueryVec
       : (isSyncEmbedder(this.embedder) && queryText ? bigramVector(queryText) : null);
+    const allowed = options.sources ? new Set(options.sources) : null;
 
     const scored: Array<{ row: Row; score: number }> = [];
     for (const row of this.rows) {
       // 文字事实与图像主行都参与召回；图像概念行（image-detail）随主行聚合，不单独出池
       if ((row.kind !== "fact" && row.kind !== "image") || row.supersededBy || row.archivedAt) continue;
+      if (allowed && !allowed.has(row.source)) continue;
       const sim = queryVec && row.embedding && row.embeddingModel === this.embedder.model
         ? Math.max(0, cosine(queryVec, row.embedding))
         : jaccard(tokenize(queryText), tokenize(row.text));
@@ -1267,10 +1316,22 @@ export class MemoryStore {
     return top.map(({ row }) => this.rowToFact(row));
   }
 
-  /** 按重要性取事实（用于自我描述的涌现） */
-  topByImportance(limit: number): Fact[] {
+  /**
+   * 按重要性取事实（用于自我描述的涌现 / 行为调节的"在意话题"）。
+   *
+   * ★ 默认排除浏览见闻：她在意的是**他**的事，网络见闻不该参与
+   *   行为概率调制（否则刷到的热点会改她的行为倾向）。
+   */
+  topByImportance(limit: number, sources: readonly string[] = ["user", "inference"]): Fact[] {
+    const allowed = new Set(sources);
     return [...this.rows]
-      .filter((row) => row.kind === "fact" && !row.supersededBy && !row.archivedAt)
+      .filter(
+        (row) =>
+          row.kind === "fact" &&
+          !row.supersededBy &&
+          !row.archivedAt &&
+          allowed.has(row.source),
+      )
       .sort((a, b) => b.importance * b.confidence - a.importance * a.confidence)
       .slice(0, limit)
       .map((row) => this.rowToFact(row));
@@ -1284,7 +1345,7 @@ export class MemoryStore {
       confidence: row.confidence,
       importance: row.importance,
       keywords: row.keywords,
-      source: row.source as "user" | "inference",
+      source: row.source as "user" | "inference" | "browse",
       createdAt: toIso(row.createdAt),
       updatedAt: toIso(row.updatedAt),
       supersededBy: row.supersededBy ?? undefined,

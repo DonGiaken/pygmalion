@@ -575,6 +575,13 @@ grep -q "怀念小时候的游戏" "$BROWSE_DIR/memory/impressions.jsonl" 2>/dev
   && ok "印象内容正确（有损摘要）" || bad "印象内容正确" "没找到 mock 印象"
 grep -q "你在外面看了一圈" "$DUMP"/*.txt 2>/dev/null \
   && ok "浏览走了独立的 LLM 压缩调用" || bad "浏览走了独立的 LLM 压缩调用" "dump 里没有浏览 prompt"
+# ★ 2026-12 用户拍板：浏览也要有记忆 —— 见闻进 memories.sqlite3（source=browse）
+check "浏览后留下记忆（sqlite）" "$(python3 - "$BROWSE_DIR/memory" <<'EOF'
+import sqlite3, sys
+db = sqlite3.connect(sys.argv[1] + "/memories.sqlite3")
+print(db.execute("SELECT COUNT(*) FROM memories WHERE kind='fact' AND source='browse'").fetchone()[0])
+EOF
+)" "1"
 kill $BROWSE_PID 2>/dev/null; wait $BROWSE_PID 2>/dev/null
 rm -rf "$BROWSE_DIR"
 

@@ -50,6 +50,7 @@ function persona(): { config: PersonaConfig; personaText: string } {
 
 function build(opts: {
   facts?: string[];
+  browseFacts?: string[];
   query?: string;
   thoughts?: string[];
   directive?: string;
@@ -60,6 +61,11 @@ function build(opts: {
   mem.load();
   if (opts.facts && opts.facts.length > 0) {
     mem.addFacts(opts.facts.map((text) => ({ text })));
+  }
+  if (opts.browseFacts && opts.browseFacts.length > 0) {
+    mem.addFacts(
+      opts.browseFacts.map((text) => ({ text, confidence: 0.5, source: "browse" as const })),
+    );
   }
   const ctx = {
     persona: persona(),
@@ -235,6 +241,44 @@ console.log("\n── 三段式分离（agent-architecture 铁律）──");
   else bad("资料块不含人格正文", "人格混进了资料块");
   if (context.includes("这不是对话")) ok("资料块标注了「不是对话」");
   else bad("资料块标注了「不是对话」", "没找到标注");
+  rmSync(dir, { recursive: true, force: true });
+}
+
+// ---------------------------------------------------------------- 浏览见闻
+
+console.log("\n── 浏览见闻与「关于他的事」分开渲染（2026-12 用户拍板）──");
+{
+  const { text, dir } = build({
+    facts: ["最近经常失眠"],
+    browseFacts: ["最近有款新游戏PV大家都在讨论"],
+    query: "游戏",
+  });
+
+  // 浏览见闻在自己的块里，**不补「他」主语**
+  if (text.includes("## 你在外面知道的事")) ok("有浏览见闻块标题");
+  else bad("有浏览见闻块标题", "没找到");
+
+  if (text.includes("最近有款新游戏PV大家都在讨论")) ok("浏览见闻原文进入资料块");
+  else bad("浏览见闻原文进入资料块", "没找到");
+
+  if (!text.includes("他最近有款新游戏PV")) ok("浏览见闻没有被补「他」主语");
+  else bad("浏览见闻没有被补「他」主语", "被误补成他的事");
+
+  // 用户事实仍在自己的块里补主语，两者不混
+  if (text.includes("他最近经常失眠")) ok("用户事实照常补主语");
+  else bad("用户事实照常补主语", "没找到");
+
+  // 浏览见闻块明确标注"不是关于他"
+  if (text.includes("不是关于他")) ok("浏览见闻块标注「不是关于他」");
+  else bad("浏览见闻块标注「不是关于他」", "没找到");
+  rmSync(dir, { recursive: true, force: true });
+}
+
+{
+  // 没有浏览见闻时不出现该块
+  const { text, dir } = build({ facts: ["最近经常失眠"], query: "睡不着" });
+  if (!text.includes("## 你在外面知道的事")) ok("没有浏览见闻时不出现该块");
+  else bad("没有浏览见闻时不出现该块", "出现了");
   rmSync(dir, { recursive: true, force: true });
 }
 

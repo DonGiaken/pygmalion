@@ -520,7 +520,8 @@
       const li = document.createElement("li");
       li.className = "mem";
       const span = document.createElement("span");
-      span.textContent = f.text;
+      // 浏览见闻单独标注（source=browse：低置信度的外部记忆）
+      span.textContent = (f.source === "browse" ? "浏览 · " : "") + f.text;
       const del = document.createElement("button");
       del.textContent = "×";
       del.title = "删掉这条";

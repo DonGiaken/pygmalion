@@ -71,7 +71,14 @@ export interface Fact {
   /** 重要性 0-1，影响遗忘速度 */
   importance: number;
   keywords: string[];
-  source: "user" | "inference";
+  /**
+   * 来源：
+   *   user      —— 用户说过的（高权重，补「他」主语渲染）
+   *   inference —— 从用户的话推出的
+   *   browse    —— 她在外面浏览看到的（见闻类，低置信度上限 0.6，
+   *                独立分组渲染，**不补主语、不混进"关于他的事"**）
+   */
+  source: "user" | "inference" | "browse";
   createdAt: string;
   updatedAt: string;
   /** 若被更新的事实取代，记录取代者的 id */

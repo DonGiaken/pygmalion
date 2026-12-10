@@ -518,6 +518,52 @@ console.log("\n── 联想扩散：1~2 跳、概率采样、印象分加权 �
   rmSync(dir, { recursive: true, force: true });
 }
 
+// ---------------------------------------------------------------- 浏览见闻
+
+console.log("\n── 浏览见闻：低置信度、跨来源不合并、独立检索 ──");
+{
+  const { store, dir } = fresh();
+
+  // 1. 写入时夹进低档区间，source 标记 browse
+  const r = store.addFacts([
+    { text: "最近有款新游戏PV大家都在讨论", confidence: 0.99, importance: 0.9, source: "browse" },
+  ]);
+  eq("browse 来源正常落库", r, { added: 1, merged: 0 });
+  const b = store.facts[0];
+  eq("置信度被夹到 0.6", b?.confidence, 0.6);
+  eq("重要性被夹到 0.5", b?.importance, 0.5);
+  eq("source 标记 browse", b?.source, "browse");
+
+  // 2. 跨来源不合并：一模一样的话，用户事实和浏览事实是两件事
+  store.addFacts([{ text: "最近在学吉他" }]);
+  const cross = store.addFacts([{ text: "最近在学吉他", source: "browse" }]);
+  eq("跨来源不合并（新增）", cross, { added: 1, merged: 0 });
+  eq("库里两条同名事实共存", store.facts.length, 3);
+
+  // 3. browse → browse 重复合并，置信度封顶 0.6
+  const again = store.addFacts([
+    { text: "最近有款新游戏PV大家都在讨论", confidence: 0.6, source: "browse" },
+  ]);
+  eq("browse 内重复合并", again, { added: 0, merged: 1 });
+  const merged = store.facts.find((f) => f.source === "browse" && f.text.includes("新游戏PV"));
+  eq("合并后置信度仍封顶 0.6", merged?.confidence, 0.6);
+
+  // 4. 检索按来源分组
+  const now = new Date("2026-11-24T15:00:00Z");
+  await store.prepareQuery("吉他");
+  const userOnly = store.retrieve("吉他", 10, now, { sources: ["user", "inference"] });
+  eq("只召回用户来源", userOnly.every((f) => f.source !== "browse"), true);
+  eq("用户来源里有学吉他", userOnly.some((f) => f.text === "最近在学吉他"), true);
+  const browseOnly = store.retrieve("吉他", 10, now, { sources: ["browse"] });
+  eq("只召回浏览来源", browseOnly.every((f) => f.source === "browse"), true);
+
+  // 5. 浏览见闻不进"在意话题"（行为调制只看用户来源）
+  eq("topByImportance 默认排除 browse", store.topByImportance(10).every((f) => f.source !== "browse"), true);
+  eq("显式包含时才出现 browse", store.topByImportance(10, ["browse"]).every((f) => f.source === "browse"), true);
+
+  rmSync(dir, { recursive: true, force: true });
+}
+
 console.log(`\n════════════════════════════`);
 console.log(`  通过 ${pass} · 失败 ${fail}`);
 if (fail > 0) process.exitCode = 1;
