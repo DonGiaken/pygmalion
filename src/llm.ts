@@ -43,7 +43,11 @@ export interface LlmConfig {
 // ---------------------------------------------------------------- 请求抓包
 
 /**
- * 抓包开关：LLM_TRACE=1 时，把发往 LLM 的请求与响应**逐行追加**到一个日志文件。
+ * 抓包开关。两种开启方式：
+ *
+ *   1) 启动时 `LLM_TRACE=1`（常开）
+ *   2) **运行时**创建一个标志文件（见 TRACE_FLAG_PATH），
+ *      存在就抓、删掉就停 —— 不用重启服务。
  *
  * 一行一个 JSON 事件，可以直接 `tail -f` 实时看：
  *   {"t":时间,"event":"req", "kind":"chat-main", "url":…, "model":…, "messages":[…完整对话…]}
@@ -59,20 +63,40 @@ export interface LlmConfig {
  *
  * ★ 日志永远不含 Authorization（API key 不落盘）。
  */
-import { appendFileSync, mkdirSync } from "node:fs";
-import { dirname } from "node:path";
+import { appendFileSync, existsSync, mkdirSync } from "node:fs";
+import { dirname, join } from "node:path";
 
-const traceEnabled = ["1", "on", "true"].includes(
+import { dataRoot } from "./paths.ts";
+
+/** 启动时就看一眼的常开开关 */
+const traceByEnv = ["1", "on", "true"].includes(
   (process.env["LLM_TRACE"] ?? "").toLowerCase(),
 );
-/** 日志文件位置；默认 /tmp/pygmalion-llm.log，可用 LLM_TRACE_LOG 改 */
+
+/**
+ * 日志与标志文件都放在数据目录下（默认 data/）：
+ *   宿主机和容器通过同一个挂载看到同一份文件，tail 哪边都行。
+ */
 export const TRACE_LOG_PATH =
-  process.env["LLM_TRACE_LOG"] ?? "/tmp/pygmalion-llm.log";
+  process.env["LLM_TRACE_LOG"] ?? join(dataRoot(), "llm.trace.log");
+export const TRACE_FLAG_PATH =
+  process.env["LLM_TRACE_FLAG"] ?? join(dataRoot(), "llm.trace.flag");
+
 let traceSeq = 0;
 let traceWarned = false;
 
+/** 每次都现查：标志文件存在就算开，删掉就停（不用重启） */
+function traceOn(): boolean {
+  if (traceByEnv) return true;
+  try {
+    return existsSync(TRACE_FLAG_PATH);
+  } catch {
+    return false;
+  }
+}
+
 function traceLine(entry: Record<string, unknown>): void {
-  if (!traceEnabled) return;
+  if (!traceOn()) return;
   try {
     // ★ 目录不存在就建：否则 appendFileSync 抛错会被吞掉，
     //   表现是"开了开关但一直没有日志文件"（服务器上实际踩过）。

@@ -41,19 +41,24 @@ pnpm web                 # 网页版 → http://127.0.0.1:8787
 
 ### 抓包：实时看她每次发给模型的请求
 
-```bash
-LLM_TRACE=1 pnpm web       # 开抓包；或把 LLM_TRACE=1 写进 .env
+**不用重启服务**。创建一个标志文件就开，删掉就停：
 
-# 另开一个终端，实时看（一行一个 JSON 事件）
-tail -f /tmp/pygmalion-llm.log
+```bash
+touch data/llm.trace.flag     # 开启监听
+tail -f data/llm.trace.log    # 实时看（一行一个 JSON 事件）
+rm data/llm.trace.flag        # 关掉
 ```
+
+日志和标志文件都在数据目录 `data/` 下，宿主机和容器（整目录挂载）看到的是同一份，
+`tail` 哪边都行。
 
 每个请求 / 响应各一行，`event` 是 `req`（发出去）/ `res`（模型原文）/ `err`（报错）；
 `kind` 标明用途：`chat-main` 主对话、`extract` 记忆抽取、`afterthought` 余念、
 `narrative` 自我描述重算。
 
 - **永远不含 `Authorization`**——API key 不会落盘。
-- 日志路径默认 `/tmp/pygmalion-llm.log`，用 `LLM_TRACE_LOG` 改。
+- 想常开（重启也在）：`.env` 里设 `LLM_TRACE=1`。
+- 路径可改：`LLM_TRACE_LOG` / `LLM_TRACE_FLAG`。
 
 ### 从手机访问
 
