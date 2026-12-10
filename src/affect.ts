@@ -325,66 +325,44 @@ export function shouldReachOut(
 
 /** 注入 prompt 的状态描述 */
 export function describeAffect(affect: Affect): string {
-  // ★ 情绪必须相对**她自己的基线**判断，不能用绝对阈值。
-  //   神经质高的人基线本就偏低，用绝对值会让她永远显示"情绪差"。
+  // ★ 状态 → 提示词：全部是**程序写死的固定句子**，按阈值选档。
+  //   不把数值扔给模型，也不给任何示例 —— 模型看到的只是"你现在大概是这个状态"。
   const delta = affect.mood - affect.moodBaseline;
 
-  const moodWord =
-    delta > 0.3
-      ? "比平时好不少"
-      : delta > 0.1
-        ? "比平时好一点"
-        : delta > -0.1
-          ? "跟平时差不多"
-          : delta > -0.35
-            ? "比平时低"
-            : "情绪很差";
+  const moodLine =
+    delta > 0.3 ? "心情比平时好不少，说话会轻快一点。"
+    : delta > 0.1 ? "心情比平时好一点。"
+    : delta > -0.1 ? "心情跟平时差不多。"
+    : delta > -0.35 ? "心情比平时差。"
+    : "心情很差。";
+
+  const intimacyLine =
+    affect.intimacy > 0.6
+      ? "你和他已经很熟了：可以直接说，不用解释自己，也敢开他的玩笑、说他两句。"
+      : affect.intimacy > 0.25
+        ? "你和他聊过一阵了：自然但不越界，接得住他的情绪，但不会装得认识很久。"
+        : "你和他认识不久：有距离感是正常的，不装熟。";
+
+  const withdrawalLine =
+    affect.withdrawal > 0.6
+      ? "你最近找过他几次他都没回，你现在不太想再主动，回话也偏冷、偏短。"
+      : affect.withdrawal > 0.2
+        ? "他之前冷落过你，你还没完全缓过来，会稍微试探，不会立刻恢复原样。"
+        : "";
 
   const lines = [
-    `情绪：${moodWord}（当前 ${affect.mood.toFixed(2)}，你的基线 ${affect.moodBaseline.toFixed(2)}）`,
+    `心情：${moodLine}`,
+    intimacyLine,
+    ...(withdrawalLine ? [withdrawalLine] : []),
   ];
 
-  // ★ 关系不只决定"客不客套"，还决定说话的**口吻**。
-  //   之前只有一句冷冰冰的"你们很熟了"，模型根本感受不到差别。
-  if (affect.intimacy > 0.6) {
-    lines.push(
-      "关系：你们已经很熟了（亲密 ${affect.intimacy.toFixed(2)}）。说话可以直接、带点默契，",
-      "不用解释自己，也敢开他的玩笑、说他两句。",
-    );
-  } else if (affect.intimacy > 0.25) {
-    lines.push(
-      "关系：聊过一阵了，但还算不上很熟（亲密 ${affect.intimacy.toFixed(2)}）。",
-      "自然但不越界，接得住他的情绪，但不会假装你们认识很久。",
-    );
-  } else {
-    lines.push(
-      "关系：认识不久（亲密 ${affect.intimacy.toFixed(2)}）。",
-      "有距离感是正常的，别装熟，也别一口一个'亲爱的'。",
-    );
-  }
-
-  if (affect.withdrawal > 0.6) {
-    lines.push(
-      "★ 你最近找过他几次，他都没回。你现在不太想再主动了，回话也偏冷、偏短。",
-    );
-  } else if (affect.withdrawal > 0.2) {
-    lines.push(
-      "★ 他之前冷落过你。你还没完全缓过来 —— 会稍微试探，不会立刻恢复原样。",
-    );
-  }
-
-  if (delta < -0.1) {
-    lines.push("情绪低的时候：话更少，不爱展开，不用力安慰别人。");
-  }
-
-  // ★ 记忆 → 状态 → 内容：她在意的话题直接进状态描述，
-  //   让她聊到相关话题时自然带上"你记得这件事、在意这件事"的分量。
+  // ★ 记忆 → 状态：她在意的话题直接进状态，让她聊到时自然带出分量。
   const topCares = (affect.cares ?? [])
     .filter((c) => c.weight >= 0.5)
     .slice(0, 3)
     .map((c) => c.topic);
   if (topCares.length > 0) {
-    lines.push(`你很在意这些话题（他说起时你会更上心）：${topCares.join("、")}。`);
+    lines.push(`他在意的话题里，这几个你会特别上心：${topCares.join("、")}。`);
   }
 
   return lines.join("\n");
