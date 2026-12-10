@@ -133,7 +133,15 @@ curl http://127.0.0.1:8791/healthz
 
 ```nginx
 location ^~ /pygmalion/ {
-    proxy_pass http://pygmalion:8787/;
+    # ★ 用 Docker 内置 DNS 动态解析，别在加载配置时把 IP 缓存死。
+    #   否则容器一重建（IP 变了），nginx 还连旧 IP → 502，
+    #   只能 nginx -s reload 救回来（实测踩过）。
+    resolver 127.0.0.11 valid=30s ipv6=off;
+
+    set $pygmalion_upstream pygmalion:8787;
+    # 变量方式不会自动剥前缀，先 rewrite 再转发
+    rewrite ^/pygmalion/(.*)$ /$1 break;
+    proxy_pass http://$pygmalion_upstream;
 
     proxy_http_version 1.1;
     proxy_set_header Upgrade           $http_upgrade;
@@ -149,8 +157,11 @@ location ^~ /pygmalion/ {
 }
 ```
 
-`proxy_pass` 末尾那个 `/` 是关键：它会把 `/pygmalion/` 前缀剥掉再转给后端，
-所以 `/pygmalion/api/history` 到容器里就是 `/api/history`。
+- 静态写法 `proxy_pass http://pygmalion:8787/` 会把 `/pygmalion/` 前缀剥掉；换成变量后
+  nginx 不再做这个替换，所以上面**必须**有 `rewrite` 那行，否则后端会收到带前缀的路径而 404。
+- `resolver 127.0.0.11` 是 Docker 容器网络的内置 DNS，每 30 秒重查一次：
+  **容器重建后最多 30 秒自动恢复，不用 reload nginx**。
+- 如果你的 nginx 不在容器里（宿主机直跑），把 resolver 换成宿主机 DNS（如 `resolver 127.0.0.53;`）。
 
 | 按你环境改 | 说明 |
 |---|---|
