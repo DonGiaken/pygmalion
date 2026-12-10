@@ -50,7 +50,7 @@ messages = [
 | 设定块 | `prompts/expression.md` + `<persona>/persona.md` + `memory/self_narrative.md` → [src/prompt.ts](../src/prompt.ts) `buildIdentityPrompt()` |
 | 本轮资料块 | 记忆检索 + 状态 + 倾向 + 余念 + 见闻 + 时间 → `buildContextPrompt()` |
 | 纯对话流 | `Session.messages`（只含 user/assistant 真实对话，见 [src/session.ts](../src/session.ts)） |
-| 抓包验证 | `LLM_TRACE=1`，日志 `req/chat-main` 里应看到恰好两个 system 消息 + 纯对话 |
+| 抓包验证 | 开抓包 `touch data/llm.trace.flag` → `tail -f data/llm.trace.log`，`req/chat-main` 里应看到恰好两个 system 消息 + 纯对话；关掉 `rm data/llm.trace.flag`（不用重启服务） |
 
 旧 `buildSystemPrompt()`（合并串）仅保留给单元测试做兼容断言，线上路径一律走三段式。
 
