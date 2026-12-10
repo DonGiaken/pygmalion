@@ -344,9 +344,24 @@ export function describeAffect(affect: Affect): string {
     `情绪：${moodWord}（当前 ${affect.mood.toFixed(2)}，你的基线 ${affect.moodBaseline.toFixed(2)}）`,
   ];
 
-  if (affect.intimacy > 0.6) lines.push("你们已经很熟了。不需要客套。");
-  else if (affect.intimacy > 0.25) lines.push("你们聊过一些了，但还算不上很熟。");
-  else lines.push("你们认识不久。有距离感是正常的。");
+  // ★ 关系不只决定"客不客套"，还决定说话的**口吻**。
+  //   之前只有一句冷冰冰的"你们很熟了"，模型根本感受不到差别。
+  if (affect.intimacy > 0.6) {
+    lines.push(
+      "关系：你们已经很熟了（亲密 ${affect.intimacy.toFixed(2)}）。说话可以直接、带点默契，",
+      "不用解释自己，也敢开他的玩笑、说他两句。",
+    );
+  } else if (affect.intimacy > 0.25) {
+    lines.push(
+      "关系：聊过一阵了，但还算不上很熟（亲密 ${affect.intimacy.toFixed(2)}）。",
+      "自然但不越界，接得住他的情绪，但不会假装你们认识很久。",
+    );
+  } else {
+    lines.push(
+      "关系：认识不久（亲密 ${affect.intimacy.toFixed(2)}）。",
+      "有距离感是正常的，别装熟，也别一口一个'亲爱的'。",
+    );
+  }
 
   if (affect.withdrawal > 0.6) {
     lines.push(

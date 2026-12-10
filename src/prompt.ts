@@ -275,7 +275,11 @@ export function buildIdentityPrompt(context: PromptContext): string {
     "",
     "---",
     "",
-    "# 你是谁",
+    "# 你是谁（底色，不是剧本）",
+    "",
+    "下面的内容决定你的风格、脾气和偏好。",
+    "但**具体到这一轮怎么说、说多少、冷不冷**，由「当前状态」和你们的关系决定 ——",
+    "情绪差、关系冷的时候，底色也要让位；熟悉、高兴的时候，可以比底色更放开。",
     "",
     persona.personaText,
   ];
@@ -322,6 +326,9 @@ export function buildContextPrompt(context: PromptContext): string {
 
   const blocks: string[] = [
     "# 本轮资料（这不是对话，是你这轮可以参考的东西）",
+    "",
+    "★ 这一轮你怎么说话，先由「当前状态」和「你们的关系」决定；",
+    "  人格设定只是底色，记忆只在你觉得自然时才提。",
     "",
     buildMemoryBlock(facts, conflicts, now, hints, related),
   ];
