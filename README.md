@@ -39,6 +39,22 @@ pnpm web                 # 网页版 → http://127.0.0.1:8787
 
 任何 **OpenAI 兼容**接口都可以：DeepSeek / OpenAI / Moonshot / 本地 vLLM 等。
 
+### 抓包：实时看她每次发给模型的请求
+
+```bash
+LLM_TRACE=1 pnpm web       # 开抓包；或把 LLM_TRACE=1 写进 .env
+
+# 另开一个终端，实时看（一行一个 JSON 事件）
+tail -f /tmp/pygmalion-llm.log
+```
+
+每个请求 / 响应各一行，`event` 是 `req`（发出去）/ `res`（模型原文）/ `err`（报错）；
+`kind` 标明用途：`chat-main` 主对话、`extract` 记忆抽取、`afterthought` 余念、
+`narrative` 自我描述重算。
+
+- **永远不含 `Authorization`**——API key 不会落盘。
+- 日志路径默认 `/tmp/pygmalion-llm.log`，用 `LLM_TRACE_LOG` 改。
+
 ### 从手机访问
 
 服务默认只监听 `127.0.0.1`，**手机连不上**（那指向手机自己）。三种办法：
