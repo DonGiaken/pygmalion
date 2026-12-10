@@ -21,8 +21,11 @@ import type { Band, PersonaConfig, TraitBands, TraitKey, Traits } from "./types.
  *
  * ★ 区间不贴 50 分界线 —— 否则会随机出大量"51 分的 I 人"，
  *   而 51 分的 I 人和 51 分的 E 人在行为上几乎没区别。
+ *
+ * ★ 导出给 mira-persona.ts 复用：残像人格的分档必须和随机人格用同一张表，
+ *   否则两份表迟早长歪（本项目的度量 bug 教训：同一模式别写两遍）。
  */
-const BANDS: Record<TraitKey, Record<"low" | "high", Record<Band, [number, number]>>> = {
+export const BANDS: Record<TraitKey, Record<"low" | "high", Record<Band, [number, number]>>> = {
   extraversion: {
     low: { mild: [40, 48], moderate: [25, 40], strong: [5, 25] },
     high: { mild: [52, 60], moderate: [60, 75], strong: [75, 95] },

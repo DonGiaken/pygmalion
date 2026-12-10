@@ -34,7 +34,7 @@ interface Command {
  * 唯一的例外是下面这几个**本来就要作用于真实数据**的命令，
  * 它们在 TESTS_MAY_TOUCH_REAL 里列出。
  */
-const REAL_DATA_COMMANDS = new Set(["memorycheck", "chatlogtest", "import"]);
+const REAL_DATA_COMMANDS = new Set(["memorycheck", "chatlogtest", "import", "build"]);
 
 const COMMANDS: Record<string, Command> = {
   // ── 看自己 ──
@@ -52,6 +52,12 @@ const COMMANDS: Record<string, Command> = {
     script: "mira-chat.ts",
     summary: "和你的残像对话（可加 --half=all --facet=emotional）",
     needsCorpus: true,
+  },
+  build: {
+    script: "mira-build.ts",
+    summary: "语料 → 完整 persona（config/behavior/persona/memory，与 virgo 同构）",
+    needsCorpus: true,
+    note: "默认 dry-run；--yes 真跑（要 LLM）；--id=mira 指定人格 id",
   },
 
   // ── 量保真 ──

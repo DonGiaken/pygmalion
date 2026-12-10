@@ -33,6 +33,16 @@ import { describeFeatures, sampleTargetChars, sampleNoPunct } from "../src/mira.
 import { mirrorLine, shouldMirror } from "../src/mirror.ts";
 import { sampleCount, defaultBehavior } from "../src/behavior.ts";
 import { extractStyle, bigrams } from "../src/style.ts";
+import { parseCorpusLines, splitTurns } from "../src/corpus.ts";
+import {
+  behaviorFromCorpus,
+  chronotypeFromTimes,
+  coerceTraits,
+  extractLexicon,
+  fitMessageCount,
+  lengthSpecFromLengths,
+  personaConfigFromTraits,
+} from "../src/mira-persona.ts";
 
 let pass = 0;
 let fail = 0;
@@ -231,6 +241,155 @@ console.log("\n── 默认行为模型 ──");
   else bad("目标长度从真实样本里抽", String(t));
 
   eq("无标点采样不越界", typeof sampleNoPunct(f, () => 0.5), "boolean");
+}
+
+// ---------------------------------------------------------------- 语料解析
+
+console.log("\n── 语料解析 ──");
+{
+  const raw = [
+    JSON.stringify({ type: "user/message", time: 1000, data: { content: [{ type: "text", text: "你好" }] } }),
+    JSON.stringify({ type: "assistant/message", data: { message: { content: [{ type: "text", text: "在的" }] } } }),
+    JSON.stringify({ type: "user/message", time: 2000, data: { content: [{ type: "text", text: "Current runtime context. snapshot" }] } }),
+    JSON.stringify({ type: "session" }),
+    "not json",
+    JSON.stringify({ role: "user", content: "简化格式", at: "2026-01-01T00:00:00Z" }),
+    JSON.stringify({ type: "user/message", data: { content: [{ type: "text", text: "   " }] } }),
+  ].join("\n");
+  const msgs = parseCorpusLines(raw);
+  eq("解析出 3 条有效消息", msgs.length, 3);
+  eq("DSH user 消息角色", msgs[0]?.role, "user");
+  eq("DSH assistant 消息角色", msgs[1]?.role, "agent");
+  eq("运行时上下文被过滤", msgs[2]?.content, "简化格式");
+  eq("DSH 时间戳是毫秒", msgs[0]?.atMs, 1000);
+  if ((msgs[2]?.atMs ?? 0) > 0) ok("简化格式 ISO 时间被解析");
+  else bad("简化格式 ISO 时间被解析", String(msgs[2]?.atMs));
+}
+
+console.log("\n── 轮次切分 ──");
+{
+  const m = (role: "user" | "agent", content: string, atMs = 0) => ({ role, content, atMs });
+  const turns = splitTurns(
+    [
+      m("user", "a", 0),
+      m("user", "b", 0),          // 连发 → 同一轮
+      m("agent", "x", 0),
+      m("user", "c", 1000),       // 对方开口后 → 新一轮
+      m("user", "d", 1000 + 20 * 60 * 1000), // 隔太久 → 新一轮
+    ],
+    "user",
+  );
+  eq("切成 3 轮", turns.length, 3);
+  eq("第一轮两条", turns[0]?.length, 2);
+  eq("第三轮因时间间隔切开", turns[2]?.length, 1);
+}
+
+// ---------------------------------------------------------------- 条数分布拟合
+
+console.log("\n── 条数分布拟合 ──");
+{
+  const small = fitMessageCount([1, 2, 1]);
+  eq("样本不足退回默认 alpha", small.alpha, 1.8);
+  eq("样本不足退回默认 cutoff", small.cutoff, 12);
+
+  // 绝大多数轮只有 1 条，偶尔连发 → alpha 应该偏大（尾巴轻）
+  const mostlyOne = fitMessageCount([...Array(30).fill(1), 2, 3, 5]);
+  if (mostlyOne.alpha >= 2.5) ok("短轮为主时 alpha 大");
+  else bad("短轮为主时 alpha 大", `alpha=${mostlyOne.alpha}`);
+  eq("max 取观测最大值", mostlyOne.max, 5);
+
+  // 常有连发 → alpha 应该小（尾巴重）
+  const bursty = fitMessageCount([...Array(30).fill(3), 4, 5, 6, 7]);
+  if (bursty.alpha < 2.0) ok("连发为主时 alpha 小");
+  else bad("连发为主时 alpha 小", `alpha=${bursty.alpha}`);
+
+  // 单条消息也必须是合法模型（K=1 时所有模型都退化成常数，但参数要合法）
+  const single = fitMessageCount([...Array(20).fill(1)]);
+  if (single.alpha >= 1.2 && single.cutoff >= 2 && single.max >= 1) ok("单条退化情形参数合法");
+  else bad("单条退化情形参数合法", JSON.stringify(single));
+}
+
+// ---------------------------------------------------------------- 长度映射
+
+console.log("\n── 长度映射 ──");
+{
+  const spec = lengthSpecFromLengths([...Array(50).fill(10), 100, 200]);
+  near("中位长度取实测", spec.median, 10, 1);
+  if (spec.sigma < 1.2) ok("sigma 在合法范围");
+  else bad("sigma 在合法范围", String(spec.sigma));
+  if (spec.tailP >= 0.04 && spec.tailP <= 0.4) ok("tailP 在合法范围");
+  else bad("tailP 在合法范围", String(spec.tailP));
+  if (spec.tailScale >= 1.5) ok("长尾倍数是正的");
+  else bad("长尾倍数是正的", String(spec.tailScale));
+
+  const empty = lengthSpecFromLengths([]);
+  eq("空输入退回默认 median", empty.median, defaultBehavior().turn.sentenceChars.median);
+}
+
+// ---------------------------------------------------------------- 词表
+
+console.log("\n── 词表 ──");
+{
+  const lexicon = extractLexicon([
+    "那就这样吧",
+    "那就这样吧",
+    "那就这样吧",
+    "我在想这件事",
+  ]);
+  if (lexicon.includes("那就")) ok("高频口头禅进词表");
+  else bad("高频口头禅进词表", lexicon.join(","));
+  if (!lexicon.includes("这样") || !lexicon.includes("件事")) ok("功能性二元组被过滤");
+  else bad("功能性二元组被过滤", lexicon.join(","));
+}
+
+// ---------------------------------------------------------------- 作息与五维
+
+console.log("\n── 作息与五维 ──");
+{
+  // ★ 用本地时间构造，避免测试结果依赖机器时区
+  const day = chronotypeFromTimes([new Date(2026, 0, 1, 14, 0, 0).getTime()]);
+  const night = chronotypeFromTimes([
+    new Date(2026, 0, 1, 23, 0, 0).getTime(),
+    new Date(2026, 0, 2, 1, 0, 0).getTime(),
+    new Date(2026, 0, 2, 2, 0, 0).getTime(),
+  ]);
+  eq("白天消息 → 晨型", day, "morning");
+  eq("深夜消息为主 → 夜型", night, "night");
+  eq("无时间戳退回夜型", chronotypeFromTimes([]), "night");
+
+  const t = coerceTraits({ extraversion: 120, openness: 70, agreeableness: 30, conscientiousness: 55, neuroticism: -5 });
+  eq("越界分数被夹住", t?.extraversion, 95);
+  eq("低分被夹到 5", t?.neuroticism, 5);
+  eq("缺维整体判废", coerceTraits({ extraversion: 1, openness: 2 }), null);
+  eq("非对象判废", coerceTraits("hi"), null);
+
+  const cfg = personaConfigFromTraits("mira", {
+    extraversion: 35, openness: 75, agreeableness: 40, conscientiousness: 60, neuroticism: 50,
+  }, { chronotype: "night" });
+  eq("类型标签", cfg.typeLabel, "INTJ");
+  near("情绪基线公式", cfg.moodBaseline ?? 0, 0, 0.01);
+  if (cfg.bands && Object.keys(cfg.bands).length === 4) ok("四维都有分档");
+  else bad("四维都有分档", JSON.stringify(cfg.bands));
+}
+
+// ---------------------------------------------------------------- behavior 映射
+
+console.log("\n── behavior 映射 ──");
+{
+  const f = extractStyle(
+    [user("行"), user("嗯嗯"), user("那怎么办？"), user("好，就这样。"), user("😀 哈哈")],
+    "user",
+  );
+  const b = behaviorFromCorpus(f, [1, 1, 2, 2, 1], [1, 2, 5, 6, 4], ["行", "嗯嗯"]);
+  eq("schema 版本", b.schema, 1);
+  near("无标点率直接映射", b.turn.barePunctuationRate ?? 0, f.punctuation.none, 0.01);
+  near("提问率直接映射", b.acts["askQuestion"] ?? 0, f.endQuestion, 0.01);
+  near("emoji 率直接映射", b.acts["useEmoji"] ?? 0, f.emoji, 0.01);
+  eq("词表透传", b.lexicon, ["行", "嗯嗯"]);
+  if (b.turn.messageCount.max >= 1 && b.turn.messageCount.max <= 30) ok("条数模型合法");
+  else bad("条数模型合法", JSON.stringify(b.turn.messageCount));
+  if (b.turn.sentenceChars.median >= 1) ok("句长模型合法");
+  else bad("句长模型合法", JSON.stringify(b.turn.sentenceChars));
 }
 
 // ---------------------------------------------------------------- 结果

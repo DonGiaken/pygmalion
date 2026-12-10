@@ -282,7 +282,13 @@ pnpm chat     # 命令行
 pnpm mira                       # 列出所有命令
 pnpm mira facets mira/corpus.jsonl   # 你有哪些说话切面
 pnpm mira chat   mira/corpus.jsonl --half=all --facet=emotional
+pnpm mira build  mira/corpus.jsonl   # 语料 → 完整 persona（与 virgo 同构）
+pnpm mira build  mira/corpus.jsonl --yes --id=mira  # 真跑，写 data/personas/mira/
 ```
+
+`build` 把语料反推成一个人：config（五维分数）+ behavior（实测风格映射）+
+persona.md（附真实原句）+ 记忆（事实、对话史、自我叙事），
+丢进 `data/personas/<id>/` 就能被引擎原样运行。默认 dry-run，不花钱。
 
 ### 一次典型的测量流程
 
