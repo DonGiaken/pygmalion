@@ -140,6 +140,11 @@ const COMMANDS: Record<string, Command> = {
     summary: "记忆污染自检：真实人格里有没有混进 mock 测试数据",
     note: "团子/产品经理/上海/失眠 是 mock 的固定假信息",
   },
+  tooltest: {
+    script: "test-tools.ts",
+    summary: "工具层（时间/搜索格式化）16 项",
+    note: "联网不测（花钱）；只测纯函数",
+  },
   authtest: {
     script: "test-auth.ts",
     summary: "认证（17 项）：定长比较 / 登录签发 / 登出 / 限速 / 静态令牌",

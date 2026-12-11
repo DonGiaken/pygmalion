@@ -17,6 +17,7 @@ import { join } from "node:path";
 import { replyDelayMs } from "./timing.ts";
 import { chatlogPath } from "./paths.ts";
 import { RECALL_TOOL, runRecall } from "./recall.ts";
+import { SEARCH_TOOL, TIME_TOOL, runSearch, runTime } from "./tools.ts";
 import { ChatLog, type Message } from "./chatlog/index.ts";
 
 import {
@@ -730,8 +731,13 @@ export class Session {
 
     const convo: ChatMessage[] = [...head, ...this.messages];
 
+    // 三个工具：翻记录 / 查时间 / 联网搜索。
+    // 搜索花钱（5 元/千次），用 PYGMALION_SEARCH=0 可以只关掉它。
+    const searchOn = (process.env["PYGMALION_SEARCH"] ?? "1") !== "0";
+    const toolList = searchOn ? [RECALL_TOOL, TIME_TOOL, SEARCH_TOOL] : [RECALL_TOOL, TIME_TOOL];
+
     for (let round = 0; round < 2; round++) {
-      const result = await chatWithTools(this.llm, convo, [RECALL_TOOL]);
+      const result = await chatWithTools(this.llm, convo, toolList);
 
       if (result.toolCalls.length === 0) return result.content;
 
@@ -742,23 +748,38 @@ export class Session {
       });
 
       for (const call of result.toolCalls) {
-        let payload: { query?: unknown } = {};
+        let payload: Record<string, unknown> = {};
         try {
-          payload = JSON.parse(call.function.arguments || "{}") as { query?: unknown };
+          payload = JSON.parse(call.function.arguments || "{}") as Record<string, unknown>;
         } catch {
           payload = {};
         }
-        const query = String(payload.query ?? "");
-        this.onRecall?.(query);
 
-        const { text } = runRecall(
-          this.chatlog,
-          this.chatlogConversationId,
-          query,
-          this.participantNames,
-          this.clock(),
-          recallBeforeAt,
-        );
+        let text: string;
+        switch (call.function.name) {
+          case "recall": {
+            const query = String(payload["query"] ?? "");
+            this.onRecall?.(query);
+            ({ text } = runRecall(
+              this.chatlog,
+              this.chatlogConversationId,
+              query,
+              this.participantNames,
+              this.clock(),
+              recallBeforeAt,
+            ));
+            break;
+          }
+          case "get_time":
+            text = runTime(this.clock());
+            break;
+          case "search_web":
+            text = await runSearch(String(payload["query"] ?? ""), this.llm);
+            break;
+          default:
+            text = `（未知工具 ${call.function.name}，忽略）`;
+        }
+
         convo.push({ role: "tool", tool_call_id: call.id, content: text });
       }
     }

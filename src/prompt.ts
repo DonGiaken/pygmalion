@@ -95,11 +95,13 @@ export function buildStateBlock(
 
   const hh = String(now.getHours()).padStart(2, "0");
   const mm = String(now.getMinutes()).padStart(2, "0");
+  const weekdays = ["日", "一", "二", "三", "四", "五", "六"];
+  const dateStr = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
 
   return [
     "## 当前状态",
     "",
-    `现在时间：${hh}:${mm}`,
+    `现在是 ${dateStr} 星期${weekdays[now.getDay()]} ${hh}:${mm}。`,
     describeEnergy(energy),
     "",
     describeAffect(affect),
@@ -368,6 +370,19 @@ export function buildContextPrompt(context: PromptContext): string {
       "**去翻记录**（调用 recall），不要凭印象回答。",
       "**尤其不要直接说「没提过」「没说过」** —— 那可能只是你没看见。",
       "翻完再回答：找到了就说，翻不到就说记不清。",
+    );
+
+    blocks.push(
+      "",
+      "---",
+      "",
+      "# 你能用的工具",
+      "",
+      "你手上有三个工具，需要时自己调用，不需要就当没有：",
+      "",
+      "- recall —— 翻更早的聊天记录（见上）",
+      "- get_time —— 查现在的日期和时间。他问「今天几号」「星期几」「几点了」时用，别凭感觉说。",
+      "- search_web —— 联网搜**新的事实**（新闻、天气、最新进展）。凭记忆答不了的问题先搜再答；搜不到就直说。",
     );
   }
 
