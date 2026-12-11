@@ -86,6 +86,47 @@ export function loadSelfNarrative(personaId: string): string | null {
 }
 
 /** 状态块：精力 + 情绪 */
+/**
+ * 状态 → 指令：全部由数值计算成**固定句子**，程序选档拼出来。
+ *
+ * ★ 给模型的不是状态数据（"精力 0.65 / mood 0.08"），也不是
+ *   "精力：中等 → 正常说话"这种让模型自己理解的描述，
+ *   而是已经算好的、可以直接执行的指令。
+ *   和字数一样：算好，塞进去，模型照做。
+ */
+function stateDirective(energy: number, affect: Affect): string {
+  const lines: string[] = [];
+
+  if (energy < 0.2) lines.push("你困得快睡着，只回一两个字，不展开。");
+  else if (energy < 0.45) lines.push("你有点困，话少，不聊费脑子的事。");
+  else if (energy < 0.75) lines.push("你精神中等，正常说话。");
+  else lines.push("你精神好，话可以多一点。");
+
+  const delta = affect.mood - affect.moodBaseline;
+  if (delta > 0.3) lines.push("心情比平时好，说话轻快。");
+  else if (delta > 0.1) lines.push("心情比平时好一点。");
+  else if (delta > -0.1) lines.push("心情跟平时差不多。");
+  else if (delta > -0.35) lines.push("心情比平时差，话变少。");
+  else lines.push("心情很差，不太想说话。");
+
+  if (affect.intimacy > 0.6) lines.push("你和他很熟，直接说，可以开他玩笑。");
+  else if (affect.intimacy > 0.25) lines.push("你和他聊过一阵，自然但不越界。");
+  else lines.push("你和他还不熟，有距离感，不装熟。");
+
+  if (affect.withdrawal > 0.6) lines.push("他最近没理你，你这轮不想主动，回得偏冷偏短。");
+  else if (affect.withdrawal > 0.2) lines.push("他冷落过你，你还没完全缓过来，会试探，不马上恢复原样。");
+
+  const topCares = (affect.cares ?? [])
+    .filter((c) => c.weight >= 0.5)
+    .slice(0, 3)
+    .map((c) => c.topic);
+  if (topCares.length > 0) {
+    lines.push(`他在意的话题里，这几个你会特别上心：${topCares.join("、")}。`);
+  }
+
+  return lines.join("");
+}
+
 export function buildStateBlock(
   config: PersonaConfig,
   affect: Affect,
@@ -93,22 +134,14 @@ export function buildStateBlock(
 ): string {
   const energy = energyAt(now, config.chronotype, config.chronotypeDrift);
 
-  const hh = String(now.getHours()).padStart(2, "0");
-  const mm = String(now.getMinutes()).padStart(2, "0");
-
   return [
     "## 当前状态",
     "",
     nowLine(now),
     "★ 这就是现在的时间，你**知道**它。他问时间/日期就直接答这一行，",
     "  或调 get_time；绝不要说「看不到」「不知道」—— 时间不是你看不到的东西。",
-    describeEnergy(energy),
     "",
-    describeAffect(affect),
-    "",
-    "注意：以上是**行为倾向**，不是让你说出来。",
-    "不要声称自己困了、累了、睡了 —— 用说话方式体现，不要描述。",
-    "情绪也一样：情绪差的时候话变少，而不是说'我心情不好'。",
+    `这一轮的你：${stateDirective(energy, affect)}`,
   ].join("\n");
 }
 

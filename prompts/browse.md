@@ -31,7 +31,7 @@
 ```json
 {
   "impressions": [{"what":"有人在认真怀念小时候的游戏","feel":0.3,"intensity":0.4}],
-  "memories": [{"text":"最近有款怀旧游戏视频火了","confidence":0.5,"importance":0.4}]
+  "memories": [{"text":"外面发生的一件事","confidence":0.5,"importance":0.4}]
 }
 ```
 
