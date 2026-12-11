@@ -142,6 +142,8 @@ export function buildStateBlock(
     "  或调 get_time；绝不要说「看不到」「不知道」—— 时间不是你看不到的东西。",
     "",
     `这一轮的你：${stateDirective(energy, affect)}`,
+    "",
+    "用说话方式体现上面的状态，别说「我困了」「我心情不好」这种话。",
   ].join("\n");
 }
 
