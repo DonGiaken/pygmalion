@@ -95,13 +95,11 @@ export function buildStateBlock(
 
   const hh = String(now.getHours()).padStart(2, "0");
   const mm = String(now.getMinutes()).padStart(2, "0");
-  const weekdays = ["日", "一", "二", "三", "四", "五", "六"];
-  const dateStr = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
 
   return [
     "## 当前状态",
     "",
-    `现在是 ${dateStr} 星期${weekdays[now.getDay()]} ${hh}:${mm}。`,
+    nowLine(now),
     "★ 这就是现在的时间，你**知道**它。他问时间/日期就直接答这一行，",
     "  或调 get_time；绝不要说「看不到」「不知道」—— 时间不是你看不到的东西。",
     describeEnergy(energy),
@@ -307,6 +305,49 @@ export function buildIdentityPrompt(context: PromptContext): string {
  * ★ 铁律（docs/agent-architecture.md）：与设定块、对话流分开发送。
  *   头一行固定标注「不是对话」，防止模型把资料当聊天内容接话。
  */
+const TIME_ASK = /几点|几号|星期几|周几|现在.*时间|现在.*日期|今天.*(号|星期|周|日期)|什么(日子|日期)|日期/;
+
+export function asksTime(text: string): boolean {
+  return TIME_ASK.test(text.trim());
+}
+
+/** 整条消息就是问时间（不含别的内容）——这种直接代码答，不走模型 */
+const PURE_TIME = /^(现在|今天|现在是|today|now)?[ ，。]*(几点(了|啊|呀|呢)?|几号(了)?|星期几|周几|什么时间|什么时候|日期)[？?！!。]?$/i;
+
+export function isPureTimeQuestion(text: string): boolean {
+  return PURE_TIME.test(text.trim());
+}
+
+/** 纯时间问题的确定性答案：代码直接答，不走模型 */
+export function pureTimeAnswer(text: string, now: Date): string | null {
+  if (!isPureTimeQuestion(text)) return null;
+  const t = text.trim();
+  const weekdays = ["日", "一", "二", "三", "四", "五", "六"];
+  if (/几点|时间|什么时候/.test(t)) return `${timeWords(now)}。`;
+  if (/星期|周几/.test(t)) return `星期${weekdays[now.getDay()]}。`;
+  return `${now.getMonth() + 1}月${now.getDate()}号。`;
+}
+
+/** 22:37 → 「晚上十点三十七」 */
+export function timeWords(now: Date): string {
+  const h = now.getHours();
+  const m = now.getMinutes();
+  const period = h >= 18 || h < 5 ? "晚上" : h >= 12 ? "下午" : h >= 6 ? "早上" : "凌晨";
+  const hh = h % 12 === 0 ? 12 : h % 12;
+  const num = ["零", "一", "二", "三", "四", "五", "六", "七", "八", "九", "十", "十一", "十二"];
+  const hourWord = num[hh];
+  const minuteWord = m === 0 ? "整" : m < 10 ? `零${num[m]}` : m < 20 ? `十${num[m - 10]}` : `${num[Math.floor(m / 10)]}十${m % 10 === 0 ? "" : num[m % 10]}`;
+  return `${period}${hourWord}点${minuteWord}`;
+}
+
+/** 精确到分钟的时间行，注入每一次调用（主对话/抽取/余念/自我描述） */
+export function nowLine(now: Date): string {
+  const weekdays = ["日", "一", "二", "三", "四", "五", "六"];
+  const d = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
+  const t = `${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")}`;
+  return `现在是 ${d} 星期${weekdays[now.getDay()]} ${t}。`;
+}
+
 export function buildContextPrompt(context: PromptContext): string {
   const { persona, memory, affect, query, now } = context;
 
@@ -328,13 +369,27 @@ export function buildContextPrompt(context: PromptContext): string {
   );
 
   const blocks: string[] = [
+    nowLine(now),
+    "",
     "# 本轮资料（这不是对话，是你这轮可以参考的东西）",
     "",
     "★ 这一轮你怎么说话，先由「当前状态」和「你们的关系」决定；",
     "  人格设定只是底色，记忆只在你觉得自然时才提。",
     "",
-    buildMemoryBlock(facts, conflicts, now, hints, related),
   ];
+
+  // ★ 时间问题：把要说的那句话原样写好，让她照抄。
+  //   只给时间戳她抄不对（实测：22:37 回成十点二十三/十点四十一）；
+  //   给一句完整的话让她原样说，才对。
+  if (asksTime(query)) {
+    blocks.push(
+      `他问的是时间。这一轮你的回复就写这一句，一个字都不改：`,
+      `${timeWords(now)}。`,
+      "",
+    );
+  }
+
+  blocks.push(buildMemoryBlock(facts, conflicts, now, hints, related));
 
   const browseBlock = buildBrowseBlock(browseFacts, now);
   if (browseBlock) {

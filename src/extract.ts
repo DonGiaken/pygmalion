@@ -13,6 +13,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { chat, type ChatMessage, type LlmConfig } from "./llm.ts";
+import { nowLine } from "./prompt.ts";
 import type { NewFactInput } from "./memory.ts";
 import { PROJECT_ROOT } from "./paths.ts";
 
@@ -97,9 +98,9 @@ export class Extractor {
    * 抽取一轮对话。
    * 失败时返回空结果 —— 抽不到不该打断聊天。
    */
-  async extract(userText: string, agentText: string): Promise<ExtractionResult> {
+  async extract(userText: string, agentText: string, now?: Date): Promise<ExtractionResult> {
     const messages: ChatMessage[] = [
-      { role: "system", content: this.prompt },
+      { role: "system", content: `${nowLine(now ?? new Date())}\n\n${this.prompt}` },
       {
         role: "user",
         content: `用户：${userText}\n\n她：${agentText}`,
@@ -137,12 +138,14 @@ export async function generateSelfNarrative(
     personaText: string;
     facts: readonly string[];
     affectText: string;
+    now?: Date;
   },
 ): Promise<string | null> {
   const prompt = readFileSync(
     join(PROJECT_ROOT, "prompts", "self-narrative.md"),
     "utf8",
   );
+  const withTime = `${nowLine(inputs.now ?? new Date())}\n\n${prompt}`;
 
   const payload = [
     "## 她的人格",
@@ -159,7 +162,7 @@ export async function generateSelfNarrative(
     const raw = await chat(
       llm,
       [
-        { role: "system", content: prompt },
+        { role: "system", content: withTime },
         { role: "user", content: payload },
       ],
       { temperature: 1.0 },

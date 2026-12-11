@@ -66,6 +66,8 @@ import {
   buildIdentityPrompt,
   loadExpressionBaseline,
   loadPersona,
+  nowLine,
+  pureTimeAnswer,
   type LoadedPersona,
 } from "./prompt.ts";
 import { rngFromEnv } from "./rng.ts";
@@ -491,7 +493,7 @@ export class Session {
         const raw = await chat(
           this.llm,
           [
-            { role: "system", content: prompt },
+            { role: "system", content: `${nowLine(this.clock())}\n\n${prompt}` },
             { role: "user", content: `他：${userText}\n\n她：${agentText}` },
           ],
           { temperature: 1.0 },
@@ -809,6 +811,26 @@ export class Session {
 
     // 允许测试锚定时间，否则同样的配置在白天和半夜测出来的长度差一倍
   const now = this.clock();
+
+    // ★ 纯时间问题：代码直接答，不走模型。
+    //   实测 deepseek-flash 在这个复杂提示词里抄不对注入的时间戳
+    //   （22:37 被答成十点二十三/十点四十一/十点三十一），
+    //   哪怕把要说的整句话写好让它照抄都不稳。时间必须精确到分钟，
+    //   那就别让模型经手。
+    const timeAnswer = pureTimeAnswer(userText, now);
+    if (timeAnswer) {
+      const answer = timeAnswer;
+      this.memory.appendTurn({ role: "user", content: userText, at: now.toISOString() });
+      this.memory.appendTurn({ role: "agent", content: answer, at: now.toISOString() });
+      this.logToChatLog(userText, true, options.messageId ?? null);
+      this.logToChatLog(answer, false);
+      this.messages.push(
+        { role: "user", content: userText },
+        { role: "assistant", content: answer },
+      );
+      void this.flush();
+      return [answer];
+    }
     // 时间流逝造成的回落，每轮都算一次
     this.affect = applyDecay(this.affect, now);
 
@@ -819,7 +841,7 @@ export class Session {
     const extractSource = options.extractInput === undefined ? userText : options.extractInput;
     if (extractSource.trim().length > 0) {
       try {
-        const extraction = await this.extractor.extract(extractSource, "");
+        const extraction = await this.extractor.extract(extractSource, "", this.clock());
         if (extraction.facts.length > 0) {
           this.memory.addFacts(extraction.facts);
           this.affect = applyFactStatus(this.affect, extraction.facts, now);
@@ -986,7 +1008,7 @@ export class Session {
     //   自然衰减）。失败静默，绝不阻塞回复；她没说话（沉默/空回复）就不抽。
     if (agentText.trim()) {
       void this.extractor
-        .extract(userText, agentText)
+        .extract(userText, agentText, this.clock())
         .then((shared) => {
           if (shared.facts.length === 0) return;
           this.memory.addFacts(
@@ -1033,6 +1055,7 @@ export class Session {
   /** 重算她的自我描述（由记忆涌现） */
   async refreshNarrative(): Promise<string | null> {
     const narrative = await generateSelfNarrative(this.llm, {
+      now: this.clock(),
       personaText: this.persona.personaText,
       facts: this.memory.topByImportance(10).map((f) => f.text),
       affectText: [
