@@ -41,16 +41,23 @@ pnpm web                 # 网页版 → http://127.0.0.1:8787
 
 ### 抓包：实时看她每次发给模型的请求
 
-**不用重启服务**。创建一个标志文件就开，删掉就停：
+`.env` 里加两行，然后重启（不用重建）：
 
 ```bash
-touch data/llm.trace.flag     # 开启监听
-tail -f data/llm.trace.log    # 实时看（一行一个 JSON 事件）
-rm data/llm.trace.flag        # 关掉
+# .env
+LLM_TRACE=1
+LLM_TRACE_LOG=/app/logs/llm.log
+
+mkdir -p logs
+docker compose restart pygmalion
+
+# 发一句话给她，然后宿主机上看
+tail -f logs/llm.log
 ```
 
-日志和标志文件都在数据目录 `data/` 下，宿主机和容器（整目录挂载）看到的是同一份，
-`tail` 哪边都行。
+- `LLM_TRACE_LOG` 不写的话默认落在 `data/llm.trace.log`。
+- 日志文件在**第一次 LLM 调用后才出现**，先发一句话再 tail。
+- 关掉：把 `LLM_TRACE` 删掉或改成 `0`，再 `docker compose restart`。
 
 每个请求 / 响应各一行，`event` 是 `req`（发出去）/ `res`（模型原文）/ `err`（报错）；
 `kind` 标明用途：`chat-main` 主对话、`extract` 记忆抽取、`afterthought` 余念、

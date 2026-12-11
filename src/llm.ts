@@ -63,24 +63,58 @@ export interface LlmConfig {
  *
  * ★ 日志永远不含 Authorization（API key 不落盘）。
  */
-import { appendFileSync, existsSync, mkdirSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 
 import { dataRoot } from "./paths.ts";
 
-/** 启动时就看一眼的常开开关 */
-const traceByEnv = ["1", "on", "true"].includes(
-  (process.env["LLM_TRACE"] ?? "").toLowerCase(),
-);
+/**
+ * 解析 .env 文件（KEY=VALUE，去掉注释和引号）。
+ *
+ * ★ 为什么要读文件而不是只读 process.env：
+ *   环境变量是容器**创建时**注入的，改 .env 还要重建容器。
+ *   .env 已经以只读方式挂进容器（/app/.env），启动时直接读它，
+ *   改 LLM_TRACE / LLM_TRACE_LOG 只要 docker compose restart，不用 rebuild。
+ */
+function readEnvFile(path: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  try {
+    if (!existsSync(path)) return out;
+    for (const line of readFileSync(path, "utf8").split("\n")) {
+      const t = line.trim();
+      if (!t || t.startsWith("#")) continue;
+      const eq = t.indexOf("=");
+      if (eq <= 0) continue;
+      let v = t.slice(eq + 1).trim();
+      if ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) {
+        v = v.slice(1, -1);
+      }
+      out[t.slice(0, eq).trim()] = v;
+    }
+  } catch {
+    /* 读不到就算了 */
+  }
+  return out;
+}
+
+/** 挂载的 .env（PYGMALION_ENV_FILE 可指到别处） */
+const ENV_FILE = process.env["PYGMALION_ENV_FILE"] ?? "/app/.env";
+const fileEnv = readEnvFile(ENV_FILE);
+
+function pickEnv(key: string): string {
+  return process.env[key] ?? fileEnv[key] ?? "";
+}
+
+/** 启动时就看一眼的常开开关：优先进程环境，其次挂载的 .env */
+const traceByEnv = ["1", "on", "true"].includes(pickEnv("LLM_TRACE").toLowerCase());
 
 /**
- * 日志与标志文件都放在数据目录下（默认 data/）：
- *   宿主机和容器通过同一个挂载看到同一份文件，tail 哪边都行。
+ * 日志路径：LLM_TRACE_LOG（进程环境 > .env）> 默认 data/llm.trace.log。
  */
 export const TRACE_LOG_PATH =
-  process.env["LLM_TRACE_LOG"] ?? join(dataRoot(), "llm.trace.log");
+  pickEnv("LLM_TRACE_LOG") || join(dataRoot(), "llm.trace.log");
 export const TRACE_FLAG_PATH =
-  process.env["LLM_TRACE_FLAG"] ?? join(dataRoot(), "llm.trace.flag");
+  pickEnv("LLM_TRACE_FLAG") || join(dataRoot(), "llm.trace.flag");
 
 let traceSeq = 0;
 let traceWarned = false;
