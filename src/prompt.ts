@@ -143,7 +143,7 @@ export function buildStateBlock(
     "",
     `这一轮的你：${stateDirective(energy, affect)}`,
     "",
-    "用说话方式体现上面的状态，别说「我困了」「我心情不好」这种话。",
+    "用说话方式体现上面的状态，不声称自己困了、累了、心情不好。",
   ].join("\n");
 }
 
