@@ -102,6 +102,8 @@ export function buildStateBlock(
     "## 当前状态",
     "",
     `现在是 ${dateStr} 星期${weekdays[now.getDay()]} ${hh}:${mm}。`,
+    "★ 这就是现在的时间，你**知道**它。他问时间/日期就直接答这一行，",
+    "  或调 get_time；绝不要说「看不到」「不知道」—— 时间不是你看不到的东西。",
     describeEnergy(energy),
     "",
     describeAffect(affect),
