@@ -23,6 +23,7 @@ import { addImpression } from "./impression.ts";
 import { chat, traceEvent, type LlmConfig } from "./llm.ts";
 import { BROWSE_CONF_RANGE, BROWSE_IMP_RANGE, type MemoryStore } from "./memory.ts";
 import { PROJECT_ROOT } from "./paths.ts";
+import { nowLine } from "./prompt.ts";
 import { fetchBilibili } from "./social.ts";
 import { energyAt } from "./state.ts";
 import type { PersonaConfig } from "./types.ts";
@@ -175,7 +176,7 @@ export async function browseOnce(
   const raw = await chat(
     llm,
     [
-      { role: "system", content: prompt },
+      { role: "system", content: `${nowLine(now)}\n\n${prompt}` },
       { role: "user", content: payload },
     ],
     { temperature: 0.7 },
