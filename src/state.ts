@@ -11,6 +11,7 @@
  */
 
 import type { Chronotype } from "./types.ts";
+import { tzParts } from "./tz.ts";
 
 export type { Chronotype };
 
@@ -49,8 +50,9 @@ export function energyAt(
 ): number {
   const curve = curveFor(chronotype);
 
-  const fractionalHour =
-    date.getHours() + date.getMinutes() / 60 + date.getSeconds() / 3600;
+  // ★ 时区（tz.ts）：精力曲线按她的 UTC+8 生活时区走，与服务器系统时区无关
+  const p = tzParts(date);
+  const fractionalHour = p.hour + p.minute / 60 + date.getSeconds() / 3600;
 
   // 在曲线上做线性插值，避免整点跳变
   const shifted = fractionalHour - driftHours;

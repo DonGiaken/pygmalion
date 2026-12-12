@@ -23,6 +23,7 @@ import { daysSince, type MemoryStore } from "./memory.ts";
 import { PROJECT_ROOT, personaDir } from "./paths.ts";
 import { getPersonaRecord, syncPersonaFromDisk } from "./registry.ts";
 import { describeEnergy, energyAt } from "./state.ts";
+import { tzParts } from "./tz.ts";
 import type { Affect, Fact, PersonaConfig } from "./types.ts";
 
 export { PROJECT_ROOT };
@@ -357,16 +358,16 @@ export function isPureTimeQuestion(text: string): boolean {
 export function pureTimeAnswer(text: string, now: Date): string | null {
   if (!isPureTimeQuestion(text)) return null;
   const t = text.trim();
+  const p = tzParts(now);
   const weekdays = ["日", "一", "二", "三", "四", "五", "六"];
   if (/几点|时间|什么时候/.test(t)) return `${timeWords(now)}。`;
-  if (/星期|周几/.test(t)) return `星期${weekdays[now.getDay()]}。`;
-  return `${now.getMonth() + 1}月${now.getDate()}号。`;
+  if (/星期|周几/.test(t)) return `星期${weekdays[p.weekday]}。`;
+  return `${p.month}月${p.day}号。`;
 }
 
-/** 22:37 → 「晚上十点三十七」 */
+/** 22:37 → 「晚上十点三十七」（时区按 tz.ts：UTC+8，与服务器系统时区无关） */
 export function timeWords(now: Date): string {
-  const h = now.getHours();
-  const m = now.getMinutes();
+  const { hour: h, minute: m } = tzParts(now);
   const period = h >= 18 || h < 5 ? "晚上" : h >= 12 ? "下午" : h >= 6 ? "早上" : "凌晨";
   const hh = h % 12 === 0 ? 12 : h % 12;
   const num = ["零", "一", "二", "三", "四", "五", "六", "七", "八", "九", "十", "十一", "十二"];
@@ -375,12 +376,13 @@ export function timeWords(now: Date): string {
   return `${period}${hourWord}点${minuteWord}`;
 }
 
-/** 精确到分钟的时间行，注入每一次调用（主对话/抽取/余念/自我描述） */
+/** 精确到分钟的时间行（UTC+8），注入每一次调用（主对话/抽取/余念/自我描述） */
 export function nowLine(now: Date): string {
+  const p = tzParts(now);
   const weekdays = ["日", "一", "二", "三", "四", "五", "六"];
-  const d = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
-  const t = `${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")}`;
-  return `现在是 ${d} 星期${weekdays[now.getDay()]} ${t}。`;
+  const d = `${p.year}-${String(p.month).padStart(2, "0")}-${String(p.day).padStart(2, "0")}`;
+  const t = `${String(p.hour).padStart(2, "0")}:${String(p.minute).padStart(2, "0")}`;
+  return `现在是 ${d} 星期${weekdays[p.weekday]} ${t}。`;
 }
 
 export function buildContextPrompt(context: PromptContext): string {
