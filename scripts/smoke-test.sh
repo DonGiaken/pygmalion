@@ -15,6 +15,9 @@ cd "$ROOT"
 
 export PYGMALION_TEST=1
 TEST_DATA_ROOT="${TMPDIR:-/tmp}/pygmalion-test-data"
+# ★ 整根重置：注册表（registry.sqlite3）会跨运行残留"当前像/active 人格"，
+#   上一次失败运行留下的状态会污染这一次（实测：回想接口查不到上一轮的图）。
+rm -rf "$TEST_DATA_ROOT"
 SMOKE_PERSONA="_smoke"
 SMOKE_DIR="$TEST_DATA_ROOT/personas/$SMOKE_PERSONA"
 MEM="$SMOKE_DIR/memory"
@@ -82,7 +85,9 @@ node --experimental-strip-types src/new-persona.ts "$SMOKE_PERSONA" --seed=1 --f
 echo "启动 mock 服务…"
 MOCK_DUMP_DIR="$DUMP" node scripts/mock-llm.mjs > /tmp/pygmalion-smoke-mock.log 2>&1 &
 MOCK_PID=$!
-trap 'kill $MOCK_PID ${WEB_PID:-} 2>/dev/null; rm -rf "$SMOKE_DIR"' EXIT
+# ★ 结束时整个测试根都删：注册表/新增的像/备用人格都不能残留，
+#   否则会污染下一次冒烟和共用同一测试根的单元测试（实测踩过）。
+trap 'kill $MOCK_PID ${WEB_PID:-} 2>/dev/null; rm -rf "$TEST_DATA_ROOT"' EXIT
 
 # ★ 等 mock 真正就绪，不要用固定 sleep。
 #   固定 sleep 1.2 在机器忙的时候会等不到 —— 头几轮的抽取请求打空，
@@ -443,6 +448,48 @@ import json,sys; print(len(json.load(sys.stdin)['memory']))")"
 else
   bad "拿不到事实 id，无法测试删除"
 fi
+
+# ★ 像（Avatar）：记忆容器 + 人格选择 —— 同一像内换人格，记忆连贯
+AVATARS_JSON="$(curl -s "http://127.0.0.1:$WEB_PORT/api/avatars")"
+echo "$AVATARS_JSON" | grep -q '"avatars"' && ok "像列表接口正常" || bad "像列表接口正常" "$(echo "$AVATARS_JSON" | head -c 120)"
+
+CODE="$(curl -s -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:$WEB_PORT/api/avatars/create" \
+  -H 'Content-Type: application/json' -d '{"name":"测试像"}')"
+check "新增像返回 200" "$CODE" "200"
+
+# 第二个备用人格（加进默认像，用来测"像内换人格"）
+ALT_PERSONA="_smoke_alt"
+ALT_DIR="$TEST_DATA_ROOT/personas/$ALT_PERSONA"
+rm -rf "$ALT_DIR"
+node --experimental-strip-types src/new-persona.ts "$ALT_PERSONA" --seed=9 --force > /dev/null 2>&1
+CODE="$(curl -s -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:$WEB_PORT/api/avatars/add-persona" \
+  -H 'Content-Type: application/json' -d "{\"personaId\":\"$ALT_PERSONA\"}")"
+check "把备用人格挂进当前像" "$CODE" "200"
+
+# 往当前像里留一条记忆（异步抽取，轮询等它落盘）
+curl -s -o /dev/null -X POST "http://127.0.0.1:$WEB_PORT/api/send" \
+  -H 'Content-Type: application/json' -d '{"text":"我叫Giaken，养了一只叫团子的猫"}'
+for _ in $(seq 1 60); do
+  curl -s "http://127.0.0.1:$WEB_PORT/api/state" | grep -q "团子" && break
+  sleep 0.25
+done
+curl -s "http://127.0.0.1:$WEB_PORT/api/state" | grep -q "团子" && ok "换人格前像里有记忆（团子）" || bad "换人格前像里有记忆" "state 里没有团子"
+
+# 切换人格（同像）：记忆必须还在
+CODE="$(curl -s -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:$WEB_PORT/api/avatars/switch" \
+  -H 'Content-Type: application/json' -d "{\"personaId\":\"$ALT_PERSONA\"}")"
+check "像内切换人格返回 200" "$CODE" "200"
+for _ in $(seq 1 60); do
+  curl -s "http://127.0.0.1:$WEB_PORT/api/avatars" | grep -q "\"personaId\":\"$ALT_PERSONA\"" && break
+  sleep 0.25
+done
+curl -s "http://127.0.0.1:$WEB_PORT/api/state" | grep -q "团子" && ok "换人格后记忆连贯（团子还在）" || bad "换人格后记忆连贯" "state 里没有团子"
+
+# 换人格后她还能正常跑
+CODE="$(curl -s -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:$WEB_PORT/api/send" \
+  -H 'Content-Type: application/json' -d '{"text":"在吗"}')"
+check "换人格后发消息仍 202" "$CODE" "202"
+rm -rf "$ALT_DIR"
 
 kill $WEB_PID 2>/dev/null
 wait $WEB_PID 2>/dev/null

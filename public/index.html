@@ -69,6 +69,19 @@
     border-radius: 6px; padding: 4px 8px; font-size: 11px; cursor: pointer;
   }
   header button:active { background: var(--bg-soft); }
+  /* ── 像下拉 ── */
+  #avatarSel {
+    background: var(--bg-soft);
+    border: 1px solid var(--line);
+    color: var(--text);
+    border-radius: 6px;
+    padding: 3px 4px;
+    font-size: 12px;
+    max-width: 38vw;
+    outline: none;
+  }
+  #avatarSel optgroup { font-size: 11px; color: var(--text-dim); font-style: normal; }
+  #newAvatar { font-size: 13px; padding: 3px 7px; }
 
   /* ── 消息区 ── */
   #log {
@@ -243,6 +256,8 @@
 <header>
   <i class="dot"></i>
   <span class="name" id="name">…</span>
+  <select id="avatarSel" title="像：记忆容器；像内可切换人格（记忆连贯）"></select>
+  <button id="newAvatar" title="新增一个像">＋</button>
   <span class="meta" id="meta"></span>
   <button id="toggle">状态</button>
 </header>
@@ -622,7 +637,7 @@ async function poll() {
     const r = await fetch(
       "api/since?after=" + lastSeenAt +
       "&afterSeq=" + lastSeenSeq +
-      "&conv=" + (mode === "mira" ? "mirror" : "main"),
+      (mode === "mira" ? "&conv=mirror" : ""),   // 主会话由服务端按当前像取
     );
     const d = await r.json();
     for (const m of d.messages || []) {
@@ -690,6 +705,78 @@ setInterval(poll, 1000);
       addSys("这里是镜子：她用你的方式说话。");
     }
 
+    // ── 像（Avatar）：记忆容器 + 人格选择 ──
+    //   一个像 = 一份连贯记忆；像内切换人格，记忆/记录都还在，
+    //   只是"她是谁"换了。镜子房间没有像的概念。
+    const avatarSel = document.getElementById("avatarSel");
+    const newAvatarBtn = document.getElementById("newAvatar");
+
+    async function loadAvatars() {
+      try {
+        const r = await fetch("api/avatars");
+        const d = await r.json();
+        if (!d || !Array.isArray(d.avatars)) return;
+        avatarSel.innerHTML = "";
+        for (const av of d.avatars) {
+          const og = document.createElement("optgroup");
+          og.label = "像 · " + av.name;
+          for (const p of av.personas) {
+            const opt = document.createElement("option");
+            opt.value = av.id + "/" + p.id;
+            opt.textContent = p.displayName + (av.currentPersona === p.id ? "（当前）" : "");
+            if (d.current && av.id === d.current.avatarId && p.id === d.current.personaId) {
+              opt.selected = true;
+            }
+            og.appendChild(opt);
+          }
+          avatarSel.appendChild(og);
+        }
+      } catch {
+        /* 旧服务端没有这个接口就静默 */
+      }
+    }
+
+    avatarSel.addEventListener("change", async () => {
+      const parts = String(avatarSel.value || "").split("/");
+      const avatarId = parts[0] ?? "";
+      const personaId = parts[1] ?? "";
+      if (!avatarId || !personaId) return;
+      const res = await fetch("api/avatars/switch", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ avatarId, personaId }),
+      }).catch(() => null);
+      if (res && res.ok) {
+        location.reload();   // 换人/换像：整页重来，历史按新像重取
+      } else {
+        const b = res ? await res.json().catch(() => ({})) : {};
+        addSys(b.error || "切换失败", true);
+      }
+    });
+
+    newAvatarBtn.addEventListener("click", async () => {
+      const name = prompt("新像的名字：");
+      if (!name || !name.trim()) return;
+      const res = await fetch("api/avatars/create", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name: name.trim() }),
+      }).catch(() => null);
+      if (res && res.ok) {
+        location.reload();
+      } else {
+        const b = res ? await res.json().catch(() => ({})) : {};
+        addSys(b.error || "创建失败", true);
+      }
+    });
+
+    if (mode === "mira") {
+      avatarSel.style.display = "none";
+      newAvatarBtn.style.display = "none";
+    } else {
+      void loadAvatars();
+    }
+
     // ★ 界面显示全部历史；她只看到窗口内的那些（这是两件事）
     async function loadHistory(before, beforeSeq) {
       let q = before ? `?before=${before}` : "";
@@ -698,7 +785,7 @@ setInterval(poll, 1000);
         q += (q ? "&" : "?") + "beforeSeq=" + beforeSeq;
       }
       q += (q ? "&" : "?") + "limit=50";
-      q += "&conv=" + (mode === "mira" ? "mirror" : "main");
+      q += mode === "mira" ? "&conv=mirror" : "";   // 主会话由服务端按当前像取
       let d;
       try {
         const r = await fetch("api/history" + q);

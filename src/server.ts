@@ -32,7 +32,7 @@ import { buildRecallPrompt, generateImage, readGenConfig } from "./gen.ts";
 import { cosine } from "./embed.ts";
 import { browseOnce, shouldBrowse } from "./life.ts";
 import { loadPersona } from "./prompt.ts";
-import { PROJECT_ROOT, dataRoot, personaMemoryDir } from "./paths.ts";
+import { PROJECT_ROOT, dataRoot, personaDir, personaMemoryDir } from "./paths.ts";
 import {
   getPersonaRecord,
   listPersonas,
@@ -40,7 +40,15 @@ import {
   setActive as setActivePersona,
   syncAllFromDisk,
   syncPersonaFromDisk,
+  addPersonaToAvatar,
+  createAvatarRow,
+  getAvatar,
+  listAvatars,
+  resolveCurrentAvatar,
+  setAvatarCurrent,
+  setCurrentAvatarId,
 } from "./registry.ts";
+import { generatePersona } from "./persona/index.ts";
 import {
   Session,
   interMessageDelayMs,
@@ -158,42 +166,63 @@ if (!chatlog.listConversations().some((c) => c.id === CHATLOG_MIRROR_CONV)) {
   chatlog.createConversation({ id: CHATLOG_MIRROR_CONV, title: "和镜子的对话", members: [chUser.id, chVirgo.id] });
 }
 
-// ★ 多个人格并存：每人一个 Session（各自的记忆/状态/行为），惰性创建。
-//   启动时的活跃人格沿用旧会话 id "main"（历史记录兼容），
-//   其他人格用 main:<id>，各自独立的对话记录，互不串味。
+// ★ 像（Avatar）= 记忆容器 + 人格选择。
+//   一个像一份连贯记忆（记忆目录 = personas/<像id>/memory，像 id 即
+//   记忆宿主人格的 id，老数据零迁移）；像下挂多个人格，切换人格只换
+//   "她是谁"，记忆/状态/聊天记录都留在像里。不同像之间完全分开。
+const currentAvatar = resolveCurrentAvatar(RESOLVED_PERSONA);
 const sessions = new Map<string, Session>();
+/** 每个像一个 bot 参与者（跨人格稳定）：默认像沿用老的 chVirgo */
+const botIds = new Map<string, string>([[PERSONA_ID, chVirgo.id]]);
 
-function convIdFor(personaId: string): string {
-  return personaId === PERSONA_ID ? CHATLOG_CONV : `main:${personaId}`;
+function botIdFor(avatarId: string): string {
+  const known = botIds.get(avatarId);
+  if (known) return known;
+  const bot = chatlog.upsertParticipant({ handle: avatarId, displayName: avatarId, kind: "bot" });
+  botIds.set(avatarId, bot.id);
+  return bot.id;
 }
 
-function sessionFor(personaId: string): Session {
-  const existing = sessions.get(personaId);
+/** 像的会话 id：默认像沿用 "main"（历史记录兼容），其它像各自独立 */
+function convIdFor(avatarId: string): string {
+  return avatarId === PERSONA_ID ? CHATLOG_CONV : `main:${avatarId}`;
+}
+
+function sessionFor(personaId: string, avatarId: string): Session {
+  const key = `${avatarId}:${personaId}`;
+  const existing = sessions.get(key);
   if (existing) return existing;
-  const bot = chatlog.upsertParticipant({ handle: personaId, displayName: personaId, kind: "bot" });
-  const convId = convIdFor(personaId);
+  const bot = botIdFor(avatarId);
+  const convId = convIdFor(avatarId);
   if (!chatlog.listConversations().some((c) => c.id === convId)) {
-    chatlog.createConversation({ id: convId, title: "和她的对话", members: [chUser.id, bot.id] });
+    chatlog.createConversation({ id: convId, title: "和她的对话", members: [chUser.id, bot] });
   }
-  const s = new Session(personaId, llm, {
-    chatlog,
-    conversationId: convId,
-    selfParticipantId: bot.id,
-    userParticipantId: chUser.id,
-    participantNames: new Map([
-      [chUser.id, "你"],
-      [bot.id, "她"],
-    ]),
-  });
+  const s = new Session(
+    personaId,
+    llm,
+    {
+      chatlog,
+      conversationId: convId,
+      selfParticipantId: bot,
+      userParticipantId: chUser.id,
+      participantNames: new Map([
+        [chUser.id, "你"],
+        [bot, "她"],
+      ]),
+    },
+    // ★ 像内记忆连贯：不管当前人格是谁，记忆目录都是像的
+    personaMemoryDir(avatarId),
+  );
   // 她开始翻记录时，让前端知道（显示"正在翻记录"）。
   // 翻记录动作由 /api/since 的 problem 通道外的普通轮询反映，
   // 不再单独推送。保留回调便于以后接别的通知方式。
   s.onRecall = () => {};
-  sessions.set(personaId, s);
+  sessions.set(key, s);
   return s;
 }
 
-const session = sessionFor(PERSONA_ID);
+/** 当前在用的 Session（换人格/换像时整体替换；记忆目录不变则记忆连贯） */
+let session = sessionFor(currentAvatar.currentPersona, currentAvatar.id);
 
 const INDEX_PATH = join(PROJECT_ROOT, "public", "index.html");
 
@@ -377,7 +406,11 @@ async function handleSend(req: IncomingMessage, res: ServerResponse): Promise<vo
     json(res, 400, { error: `没有这个人格：${persona}（可先 pnpm new-persona ${persona}）` });
     return;
   }
-  const s = sessionFor(persona);
+  // ★ 像内切换人格：人格已存在就自动挂到当前像下（记忆/记录保持连贯）
+  if (!currentAvatar.personas.includes(persona)) {
+    addPersonaToAvatar(currentAvatar.id, persona);
+  }
+  const s = sessionFor(persona, currentAvatar.id);
 
   // ── 图片消息：落盘 + 视觉转述，她"看"的是转述文字 ──
   if (image) {
@@ -390,7 +423,7 @@ async function handleSend(req: IncomingMessage, res: ServerResponse): Promise<vo
     // 聊天库记 type=image，内容是可访问路径 —— 文字描述只进她的上下文
     const logged = chatlog.appendMessage({
       ...(clientId ? { id: clientId } : {}),
-      conversationId: convIdFor(persona),
+      conversationId: convIdFor(currentAvatar.id),
       senderId: chUser.id,
       content: `uploads/${fileName}`,
       type: "image",
@@ -1128,8 +1161,12 @@ const server = createServer((req, res) => {
   if (req.method === "GET" && url.pathname === "/api/history") {
     // ★ 界面显示**全部**历史；但她只看到窗口内的那些（HISTORY_REPLAY）。
     //   这是两件事，不要混。
-    //   conv=mirror 时取镜子的会话 —— 两间房的记录完全分开。
-    const conv = url.searchParams.get("conv") === "mirror" ? CHATLOG_MIRROR_CONV : CHATLOG_CONV;
+    //   conv=mirror 时取镜子的会话；否则取**当前像**的会话 ——
+    //   像内换人格记录连贯，换像则记录也换。
+    const conv =
+      url.searchParams.get("conv") === "mirror"
+        ? CHATLOG_MIRROR_CONV
+        : convIdFor(currentAvatar.id);
     const limitRaw = Number(url.searchParams.get("limit") ?? 50);
     const beforeRaw = url.searchParams.get("before");
     // ★ 翻页游标用 (before, beforeSeq) 复合：同毫秒写进的多条消息，
@@ -1147,7 +1184,7 @@ const server = createServer((req, res) => {
         id: m.id,
         at: m.createdAt,
         seq: m.seq,
-        self: m.senderId === chVirgo.id,
+        self: m.senderId === botIdFor(currentAvatar.id),
         text: m.content,
         type: m.type,
       })),
@@ -1160,8 +1197,11 @@ const server = createServer((req, res) => {
     //   为什么不用 SSE：Cloudflare 隧道会把 text/event-stream 缓冲住，
     //   本地正常、公网一个字节都不流（实测）。轮询任何代理都能过。
     //   ★ 游标优先用 afterSeq（写入序，严格单调，同毫秒也不漏不重）；
-    //   after 是旧客户端的回退。conv=mirror 取镜子的会话。
-    const conv = url.searchParams.get("conv") === "mirror" ? CHATLOG_MIRROR_CONV : CHATLOG_CONV;
+    //   after 是旧客户端的回退。conv=mirror 取镜子的会话，否则取当前像。
+    const conv =
+      url.searchParams.get("conv") === "mirror"
+        ? CHATLOG_MIRROR_CONV
+        : convIdFor(currentAvatar.id);
     const after = Number(url.searchParams.get("after") ?? 0);
     const afterSeqRaw = url.searchParams.get("afterSeq");
     const afterSeq = afterSeqRaw === null ? 0 : Number(afterSeqRaw);
@@ -1175,7 +1215,7 @@ const server = createServer((req, res) => {
         id: m.id,
         at: m.createdAt,
         seq: m.seq,
-        self: m.senderId === chVirgo.id,
+        self: m.senderId === botIdFor(currentAvatar.id),
         text: m.content,
         type: m.type,
       })),
@@ -1187,9 +1227,9 @@ const server = createServer((req, res) => {
   }
 
   if (req.method === "GET" && url.pathname === "/api/state") {
-    // ?persona= 指定人格（默认活跃人格）—— 每个人格的状态各自独立
-    const pid = url.searchParams.get("persona") ?? PERSONA_ID;
-    const s = sessionFor(pid);
+    // ?persona= 指定人格（默认当前像的当前人格）—— 每个人格的状态各自独立
+    const pid = url.searchParams.get("persona") ?? currentAvatar.currentPersona;
+    const s = sessionFor(pid, currentAvatar.id);
     json(res, 200, {
       persona: pid,
       state: s.stateSummary(),
@@ -1226,7 +1266,7 @@ const server = createServer((req, res) => {
       }
       try {
         setActivePersona(id);
-        sessionFor(id); // 预热：不存在也会在这里报错之前把人格建起来
+        sessionFor(id, currentAvatar.id); // 预热：不存在也会在这里报错之前把人格建起来
         json(res, 200, { ok: true, active: id });
       } catch (error) {
         json(res, 404, { error: (error as Error).message });
@@ -1250,7 +1290,7 @@ const server = createServer((req, res) => {
         json(res, 400, { error: "请求体不是合法 JSON" });
         return;
       }
-      const s = sessionFor(url.searchParams.get("persona") ?? PERSONA_ID);
+      const s = sessionFor(url.searchParams.get("persona") ?? currentAvatar.currentPersona, currentAvatar.id);
       const removed = s.forget(id);
       json(res, removed ? 200 : 404, { ok: removed });
       // 删掉的事实会在下一次 /api/state 轮询里反映出来
@@ -1259,9 +1299,141 @@ const server = createServer((req, res) => {
   }
 
   if (req.method === "POST" && url.pathname === "/api/reset") {
-    const s = sessionFor(url.searchParams.get("persona") ?? PERSONA_ID);
+    const s = sessionFor(url.searchParams.get("persona") ?? currentAvatar.currentPersona, currentAvatar.id);
     s.resetContext();
     json(res, 200, { ok: true });
+    return;
+  }
+
+  // ── 像（Avatar）：记忆容器 + 人格选择 ──
+  if (req.method === "GET" && url.pathname === "/api/avatars") {
+    syncAllFromDisk();
+    json(res, 200, {
+      current: {
+        avatarId: currentAvatar.id,
+        name: currentAvatar.name,
+        personaId: currentAvatar.currentPersona,
+      },
+      avatars: listAvatars().map((av) => ({
+        id: av.id,
+        name: av.name,
+        currentPersona: av.currentPersona,
+        personas: av.personas,
+      })),
+    });
+    return;
+  }
+
+  if (req.method === "POST" && url.pathname === "/api/avatars/switch") {
+    void (async () => {
+      const raw = await readBody(req);
+      let avatarId = "";
+      let personaId = "";
+      try {
+        const body = JSON.parse(raw) as { avatarId?: unknown; personaId?: unknown };
+        avatarId = typeof body.avatarId === "string" ? body.avatarId.trim() : "";
+        personaId = typeof body.personaId === "string" ? body.personaId.trim() : "";
+      } catch {
+        json(res, 400, { error: "请求体不是合法 JSON" });
+        return;
+      }
+      try {
+        const targetAvatarId = avatarId || currentAvatar.id;
+        const av = getAvatar(targetAvatarId);
+        if (!av) throw new Error(`没有这个像：${targetAvatarId}`);
+        const targetPersona = personaId || av.currentPersona;
+        if (!getPersonaRecord(targetPersona)) {
+          throw new Error(`注册表里没有这个人格：${targetPersona}`);
+        }
+        if (!av.personas.includes(targetPersona)) {
+          addPersonaToAvatar(targetAvatarId, targetPersona);
+        }
+        // ★ 换人格/换像排在回合队列里：等当前这轮说完再悄悄换，
+        //   不会打断她正在说的话。
+        enqueueTurn(async () => {
+          const old = session;
+          await old.flush();
+          sessions.delete(`${currentAvatar.id}:${currentAvatar.currentPersona}`);
+          setAvatarCurrent(targetAvatarId, targetPersona);
+          setCurrentAvatarId(targetAvatarId);
+          currentAvatar.id = targetAvatarId;
+          currentAvatar.currentPersona = targetPersona;
+          const fresh = getAvatar(targetAvatarId)!;
+          currentAvatar.name = fresh.name;
+          session = sessionFor(targetPersona, targetAvatarId);
+          // 人格换了，情绪基线跟新人设走；记忆/亲密度等关系状态保持
+          session.rebaselineMood();
+          console.log(`[pygmalion] 切换到像「${fresh.name}」的人格 ${targetPersona}`);
+        });
+        json(res, 200, { ok: true, avatarId: targetAvatarId, personaId: targetPersona });
+      } catch (error) {
+        json(res, 404, { error: (error as Error).message });
+      }
+    })();
+    return;
+  }
+
+  if (req.method === "POST" && url.pathname === "/api/avatars/create") {
+    void (async () => {
+      const raw = await readBody(req);
+      let name = "";
+      try {
+        name = String((JSON.parse(raw) as { name?: unknown }).name ?? "").trim().slice(0, 32);
+      } catch {
+        json(res, 400, { error: "请求体不是合法 JSON" });
+        return;
+      }
+      if (!name) {
+        json(res, 400, { error: "要有个名字" });
+        return;
+      }
+      try {
+        // 新像 = 一个全新人格（含自己的记忆目录）+ 注册表行。
+        // id 从名字派生（ASCII 可用则用；中文名用随机后缀保证唯一）。
+        const slugBase = name
+          .toLowerCase()
+          .replace(/[^a-z0-9_-]+/g, "-")
+          .replace(/^-+|-+$/g, "");
+        const base = slugBase || "avatar";
+        let id = base;
+        let n = 2;
+        while (getPersonaRecord(id) || getAvatar(id)) {
+          id = `${base}-${n++}`;
+        }
+        const seed = Math.floor(Math.random() * 2 ** 31);
+        const { config, markdown } = generatePersona({ id, seed });
+        const dir = personaDir(id);
+        mkdirSync(dir, { recursive: true });
+        writeFileSync(join(dir, "config.json"), JSON.stringify(config, null, 2) + "\n", "utf8");
+        writeFileSync(join(dir, "persona.md"), markdown, "utf8");
+        syncPersonaFromDisk(id);
+        createAvatarRow(id, name, [id], id);
+        setCurrentAvatarId(id);
+        json(res, 200, { ok: true, avatarId: id, personaId: id, displayName: config.displayName ?? id });
+      } catch (error) {
+        json(res, 400, { error: (error as Error).message });
+      }
+    })();
+    return;
+  }
+
+  if (req.method === "POST" && url.pathname === "/api/avatars/add-persona") {
+    void (async () => {
+      const raw = await readBody(req);
+      let personaId = "";
+      try {
+        personaId = String((JSON.parse(raw) as { personaId?: unknown }).personaId ?? "").trim();
+      } catch {
+        json(res, 400, { error: "请求体不是合法 JSON" });
+        return;
+      }
+      if (!getPersonaRecord(personaId)) {
+        json(res, 404, { error: `注册表里没有这个人格：${personaId}` });
+        return;
+      }
+      addPersonaToAvatar(currentAvatar.id, personaId);
+      json(res, 200, { ok: true, avatarId: currentAvatar.id, personaId });
+    })();
     return;
   }
 

@@ -75,6 +75,8 @@ function boot(search = "") {
     typing: new El("div"),
     pic: new El("button"),
     picInput: new El("input"),
+    avatarSel: new El("select"),
+    newAvatar: new El("button"),
   };
   for (const [k, v] of Object.entries(inputs)) els.set(k, v);
 
@@ -102,7 +104,13 @@ function boot(search = "") {
   };
 
   // 服务器返回什么，由测试控制
-  const state = { history: [], since: { messages: [], typing: false, problem: null }, urls: [], created };
+  const state = {
+    history: [],
+    since: { messages: [], typing: false, problem: null },
+    urls: [],
+    created,
+    avatars: { current: null, avatars: [] },
+  };
   const posts = [];
 
   // 选图用的 FileReader 桩子：readAsDataURL 立刻回填结果并触发 onload
@@ -121,6 +129,13 @@ function boot(search = "") {
       posts.push(JSON.parse(opts.body || "{}"));
       return { ok: true, status: 202, clone: () => ({ json: async () => ({ ok: true }) }), json: async () => ({ ok: true }) };
     }
+    if (u.startsWith("api/avatars/switch") || u.startsWith("api/avatars/create") || u.startsWith("api/avatars/add-persona")) {
+      posts.push({ __avatarPost: u, ...JSON.parse(opts.body || "{}") });
+      return { ok: true, json: async () => ({ ok: true }) };
+    }
+    if (u.startsWith("api/avatars")) {
+      return { ok: true, json: async () => state.avatars };
+    }
     if (u.startsWith("api/history")) {
       return { ok: true, json: async () => ({ messages: state.history }) };
     }
@@ -138,7 +153,7 @@ function boot(search = "") {
 
   globalThis.document = doc;
   globalThis.window = globalThis;
-  globalThis.location = { href: "http://x/", search };
+  globalThis.location = { href: "http://x/", search, reload() {} };
   globalThis.localStorage = { getItem: () => null, setItem() {} };
   globalThis.EventSource = class { addEventListener() {} close() {} };
   globalThis.fetch = fetchStub;
@@ -339,7 +354,7 @@ console.log("\n── 镜子和她是两间房（URL 决定，无切换按钮）
   else bad("历史也取镜子的会话", JSON.stringify(historyUrl));
 }
 
-console.log("\n── 她的房间默认取主会话 ──");
+console.log("\n── 她的房间默认取当前像的会话 ──");
 {
   const b = boot();
   new Function(b.js)();
@@ -351,8 +366,46 @@ console.log("\n── 她的房间默认取主会话 ──");
   if (sent && sent.mode === "virgo") ok("默认房间发出的消息带 mode=virgo");
   else bad("默认房间发出的消息带 mode=virgo", JSON.stringify(sent));
   const sinceUrl = b.state.urls.find((u) => u.startsWith("api/since"));
-  if (sinceUrl && sinceUrl.includes("conv=main")) ok("轮询取主会话（conv=main）");
-  else bad("轮询取主会话", JSON.stringify(sinceUrl));
+  if (sinceUrl && !sinceUrl.includes("conv=mirror")) ok("轮询不带 conv（服务端按当前像取主会话）");
+  else bad("轮询不带 conv", JSON.stringify(sinceUrl));
+}
+
+console.log("\n── 像：下拉展示与切换 ──");
+{
+  const b = boot();
+  b.state.avatars = {
+    current: { avatarId: "virgo", name: "她", personaId: "virgo" },
+    avatars: [
+      {
+        id: "virgo",
+        name: "她",
+        currentPersona: "virgo",
+        personas: [
+          { id: "virgo", displayName: "Virgo", kind: "persona" },
+          { id: "cool", displayName: "冷面版", kind: "persona" },
+        ],
+      },
+      { id: "x", name: "另一个", currentPersona: "x", personas: [{ id: "x", displayName: "X", kind: "persona" }] },
+    ],
+  };
+  new Function(b.js)();
+  await new Promise((r) => setTimeout(r, 50));
+
+  const sel = b.inputs.avatarSel;
+  if (!sel) bad("页面有像下拉框", "没找到");
+  else {
+    const opts = sel.children.flatMap((g) => (g.children ?? []).map((o) => o.value));
+    if (opts.includes("virgo/cool") && opts.includes("x/x")) ok("下拉列出每个像下的人格");
+    else bad("下拉列出每个像下的人格", JSON.stringify(opts));
+
+    // 切换人格 → POST avatars/switch
+    sel.value = "virgo/cool";
+    for (const fn of sel.handlers["change"] || []) await fn();
+    await new Promise((r) => setTimeout(r, 20));
+    const sw = b.posts.find((p) => p.__avatarPost === "api/avatars/switch");
+    if (sw && sw.avatarId === "virgo" && sw.personaId === "cool") ok("切换发到 avatars/switch");
+    else bad("切换发到 avatars/switch", JSON.stringify(b.posts));
+  }
 }
 
 console.log("\n── 图片：选图立刻显示并上传 ──");

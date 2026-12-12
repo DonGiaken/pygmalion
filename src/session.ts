@@ -279,6 +279,12 @@ export class Session {
       userParticipantId: string;
       participantNames: Map<string, string>;
     },
+    /**
+     * 记忆目录覆盖 —— 「像」用：
+     * 同一个像里切换人格时，记忆目录指向像的记忆宿主（像 id），
+     * 于是记忆/状态/聊天历史连贯，只有"她是谁"换了。
+     */
+    memoryDirOverride?: string,
   ) {
     this.personaId = personaId;
     this.llm = llm;
@@ -302,7 +308,7 @@ export class Session {
     }
     this.baseline = loadExpressionBaseline();
 
-    this.memoryDir = personaMemoryDir(personaId);
+    this.memoryDir = memoryDirOverride ?? personaMemoryDir(personaId);
     mkdirSync(this.memoryDir, { recursive: true });
 
     this.memory = new MemoryStore(this.memoryDir);
@@ -535,6 +541,18 @@ export class Session {
 
   private save(): void {
     saveAffect(join(this.memoryDir, "affect.json"), this.affect);
+  }
+
+  /**
+   * 换人格后：情绪基线跟新人设走。
+   *
+   * ★ 「像」内切换人格时调用 —— 记忆/亲密度/退缩等关系状态保持
+   *   （记忆连贯），只有"她是谁"换了，所以情绪基线（人格自带属性）
+   *   要更新成新人设的基线，但当前情绪值不动。
+   */
+  rebaselineMood(): void {
+    this.affect.moodBaseline = this.persona.config.moodBaseline ?? this.affect.moodBaseline;
+    this.save();
   }
 
   // ------------------------------------------------------------ 主动搭话

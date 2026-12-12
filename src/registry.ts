@@ -54,6 +54,21 @@ function open(): DatabaseSync {
       created_at    TEXT NOT NULL,
       updated_at    TEXT NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS avatars (
+      id              TEXT PRIMARY KEY,
+      name            TEXT NOT NULL,
+      current_persona TEXT NOT NULL,
+      created_at      TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS avatar_personas (
+      avatar_id  TEXT NOT NULL,
+      persona_id TEXT NOT NULL,
+      PRIMARY KEY (avatar_id, persona_id)
+    );
+    CREATE TABLE IF NOT EXISTS avatar_meta (
+      key   TEXT PRIMARY KEY,
+      value TEXT NOT NULL
+    );
   `);
   return db;
 }
@@ -262,6 +277,8 @@ export function exportPersonaToDisk(id: string): void {
 export function resetRegistry(): void {
   if (db) {
     db.exec("DELETE FROM personas");
+    db.exec("DELETE FROM avatars");
+    db.exec("DELETE FROM avatar_personas");
     db.close();
     db = null;
     return;
@@ -271,4 +288,170 @@ export function resetRegistry(): void {
   } catch {
     /* 文件不存在就算了 */
   }
+}
+
+// ---------------------------------------------------------------- 像（Avatar）
+//
+// ★ 像 = 记忆容器 + 人格选择：
+//   - 一个像有一份**连贯的记忆**（记忆目录 = personas/<像id>/memory，
+//     像 id 就是"记忆宿主"人格的 id，老数据零迁移）；
+//   - 一个像下挂着多个人格（avatar_personas），切换人格只换"她是谁"，
+//     记忆/状态/聊天记录都留在像里；
+//   - 不同像之间记忆与记录完全分开（各自的会话 id）。
+
+export interface AvatarRecord {
+  id: string;
+  name: string;
+  currentPersona: string;
+  createdAt: string;
+  personas: string[];
+}
+
+export interface AvatarWithMeta {
+  id: string;
+  name: string;
+  currentPersona: string;
+  createdAt: string;
+  personas: Array<{ id: string; displayName: string; kind: string }>;
+}
+
+function rowToAvatar(row: Record<string, unknown>): AvatarRecord {
+  return {
+    id: String(row["id"]),
+    name: String(row["name"]),
+    currentPersona: String(row["current_persona"]),
+    createdAt: String(row["created_at"]),
+    personas: [],
+  };
+}
+
+export function getAvatar(id: string): AvatarRecord | null {
+  const row = open().prepare("SELECT * FROM avatars WHERE id = ?").get(id) as
+    | Record<string, unknown>
+    | undefined;
+  if (!row) return null;
+  const av = rowToAvatar(row);
+  av.personas = (
+    open().prepare("SELECT persona_id FROM avatar_personas WHERE avatar_id = ? ORDER BY rowid").all(id) as Array<{
+      persona_id: string;
+    }>
+  ).map((r) => r.persona_id);
+  return av;
+}
+
+export function listAvatars(): AvatarWithMeta[] {
+  const rows = open().prepare("SELECT * FROM avatars ORDER BY created_at").all() as Array<
+    Record<string, unknown>
+  >;
+  return rows.map((row) => {
+    const av = rowToAvatar(row);
+    const personas = (
+      open()
+        .prepare("SELECT persona_id FROM avatar_personas WHERE avatar_id = ? ORDER BY rowid")
+        .all(av.id) as Array<{ persona_id: string }>
+    ).map((r) => r.persona_id);
+    return {
+      id: av.id,
+      name: av.name,
+      currentPersona: av.currentPersona,
+      createdAt: av.createdAt,
+      personas: personas
+        .map((pid) => {
+          const rec = getPersonaRecord(pid);
+          return rec ? { id: rec.id, displayName: rec.displayName, kind: rec.kind } : null;
+        })
+        .filter((p): p is { id: string; displayName: string; kind: string } => p !== null),
+    };
+  });
+}
+
+function insertAvatar(id: string, name: string, currentPersona: string): void {
+  open()
+    .prepare("INSERT INTO avatars (id, name, current_persona, created_at) VALUES (?, ?, ?, ?)")
+    .run(id, name, currentPersona, new Date().toISOString());
+}
+
+export function createAvatarRow(
+  id: string,
+  name: string,
+  personas: string[],
+  currentPersona?: string,
+): AvatarRecord {
+  const d = open();
+  if (d.prepare("SELECT id FROM avatars WHERE id = ?").get(id)) {
+    throw new Error(`这个像已经存在：${id}`);
+  }
+  insertAvatar(id, name, currentPersona ?? personas[0] ?? id);
+  for (const pid of new Set(personas)) {
+    if (pid) addPersonaToAvatar(id, pid);
+  }
+  return getAvatar(id)!;
+}
+
+export function addPersonaToAvatar(avatarId: string, personaId: string): void {
+  open()
+    .prepare("INSERT OR IGNORE INTO avatar_personas (avatar_id, persona_id) VALUES (?, ?)")
+    .run(avatarId, personaId);
+}
+
+export function setAvatarCurrent(avatarId: string, personaId: string): void {
+  const av = getAvatar(avatarId);
+  if (!av) throw new Error(`没有这个像：${avatarId}`);
+  if (!av.personas.includes(personaId)) {
+    throw new Error(`像 ${avatarId} 里没有人格 ${personaId}`);
+  }
+  open()
+    .prepare("UPDATE avatars SET current_persona = ? WHERE id = ?")
+    .run(personaId, avatarId);
+}
+
+/**
+ * 解析"现在该用哪个像"：
+ *   没有像时，用活跃人格（resolveDefaultPersonaId）建默认像 —— 老数据零迁移；
+ *   像 id = 锚定人格 id，记忆目录沿用 personas/<id>/memory。
+ */
+export function resolveCurrentAvatar(anchorPersona: string | null): AvatarRecord {
+  // ★ 显式指定人格（env / 启动参数）时以它为准：
+  //   多个进程共用同一个注册表（网页服务 + 浏览服务 + CLI），
+  //   不能让别的进程写下的"当前像"覆盖本进程的选择。
+  if (anchorPersona) {
+    const byAnchor = listAvatars().find((a) => a.personas.some((p) => p.id === anchorPersona));
+    if (byAnchor) return getAvatar(byAnchor.id)!;
+    syncPersonaFromDisk(anchorPersona);
+    const rec = getPersonaRecord(anchorPersona);
+    const av = createAvatarRow(anchorPersona, rec?.displayName ?? anchorPersona, [anchorPersona], anchorPersona);
+    setCurrentAvatarId(av.id);
+    return av;
+  }
+  const remembered = getCurrentAvatarId();
+  if (remembered) {
+    const av = getAvatar(remembered);
+    if (av) return av;
+  }
+  const existing = listAvatars();
+  if (existing.length > 0) {
+    setCurrentAvatarId(existing[0]!.id);
+    return getAvatar(existing[0]!.id)!;
+  }
+  const anchor = resolveDefaultPersonaId() ?? "virgo";
+  syncPersonaFromDisk(anchor);
+  const rec = getPersonaRecord(anchor);
+  const av = createAvatarRow(anchor, rec?.displayName ?? anchor, [anchor], anchor);
+  setCurrentAvatarId(av.id);
+  return av;
+}
+
+export function getCurrentAvatarId(): string | null {
+  const row = open().prepare("SELECT value FROM avatar_meta WHERE key = 'current_avatar'").get() as
+    | { value: string }
+    | undefined;
+  return row?.value ?? null;
+}
+
+export function setCurrentAvatarId(id: string): void {
+  open()
+    .prepare(
+      "INSERT INTO avatar_meta (key, value) VALUES ('current_avatar', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+    )
+    .run(id);
 }
