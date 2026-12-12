@@ -508,6 +508,18 @@ curl -s "http://127.0.0.1:$WEB_PORT/api/state" | grep -q "团子" && ok "换人�
 CODE="$(curl -s -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:$WEB_PORT/api/send" \
   -H 'Content-Type: application/json' -d '{"text":"在吗"}')"
 check "换人格后发消息仍 202" "$CODE" "202"
+
+# 人设面板的「本像内新增人格」：生成 + 切换，记忆仍连贯
+CREATE_P_JSON="$(curl -s -X POST "http://127.0.0.1:$WEB_PORT/api/personas/create" \
+  -H 'Content-Type: application/json' -d '{"name":"新人格"}')"
+echo "$CREATE_P_JSON" | grep -q '"ok":true' && ok "本像内新增人格返回 ok" || bad "本像内新增人格返回 ok" "$(echo "$CREATE_P_JSON" | head -c 120)"
+NEW_P_ID="$(echo "$CREATE_P_JSON" | python3 -c "import json,sys;print(json.load(sys.stdin).get('persona',{}).get('id',''))")"
+for _ in $(seq 1 60); do
+  curl -s "http://127.0.0.1:$WEB_PORT/api/avatars" | grep -q "\"personaId\":\"$NEW_P_ID\"" && break
+  sleep 0.25
+done
+curl -s "http://127.0.0.1:$WEB_PORT/api/state" | grep -q "团子" && ok "新增人格后记忆连贯（团子还在）" || bad "新增人格后记忆连贯" "state 里没有团子"
+curl -s "http://127.0.0.1:$WEB_PORT/api/personas" | grep -q '"typeLabel"' && ok "人格列表带设定摘要（typeLabel）" || bad "人格列表带设定摘要" "没有 typeLabel"
 rm -rf "$ALT_DIR"
 
 kill $WEB_PID 2>/dev/null

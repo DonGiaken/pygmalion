@@ -76,7 +76,12 @@ function boot(search = "") {
     pic: new El("button"),
     picInput: new El("input"),
     avatarSel: new El("select"),
-    newAvatar: new El("button"),
+    personaBtn: new El("button"),
+    personaPanel: new El("div"),
+    personaList: new El("div"),
+    personaAvatarName: new El("span"),
+    newPersonaBtn: new El("button"),
+    newAvatarBtn: new El("button"),
   };
   for (const [k, v] of Object.entries(inputs)) els.set(k, v);
 
@@ -129,7 +134,7 @@ function boot(search = "") {
       posts.push(JSON.parse(opts.body || "{}"));
       return { ok: true, status: 202, clone: () => ({ json: async () => ({ ok: true }) }), json: async () => ({ ok: true }) };
     }
-    if (u.startsWith("api/avatars/switch") || u.startsWith("api/avatars/create") || u.startsWith("api/avatars/add-persona")) {
+    if (u.startsWith("api/avatars/switch") || u.startsWith("api/avatars/create") || u.startsWith("api/avatars/add-persona") || u.startsWith("api/personas/create")) {
       posts.push({ __avatarPost: u, ...JSON.parse(opts.body || "{}") });
       return { ok: true, json: async () => ({ ok: true }) };
     }
@@ -155,6 +160,7 @@ function boot(search = "") {
   globalThis.window = globalThis;
   globalThis.location = { href: "http://x/", search, reload() {} };
   globalThis.localStorage = { getItem: () => null, setItem() {} };
+  globalThis.prompt = () => "测试人格";
   globalThis.EventSource = class { addEventListener() {} close() {} };
   globalThis.fetch = fetchStub;
   globalThis.__intervals = [];
@@ -406,6 +412,59 @@ console.log("\n── 像：下拉展示与切换 ──");
     if (sw && sw.avatarId === "virgo" && sw.personaId === "cool") ok("切换发到 avatars/switch");
     else bad("切换发到 avatars/switch", JSON.stringify(b.posts));
   }
+}
+
+console.log("\n── 人设面板：看设定、切换、新增 ──");
+{
+  const b = boot();
+  b.state.avatars = {
+    current: { avatarId: "virgo", name: "她", personaId: "virgo" },
+    avatars: [
+      {
+        id: "virgo",
+        name: "她",
+        currentPersona: "virgo",
+        personas: [
+          {
+            id: "virgo", displayName: "Virgo", typeLabel: "细腻型", chronotype: "夜型",
+            moodBaseline: 0.1,
+            traits: { extraversion: 40, openness: 70, agreeableness: 80, conscientiousness: 60 },
+          },
+          {
+            id: "cool", displayName: "冷面版", typeLabel: "理智型", chronotype: "晨型",
+            moodBaseline: 0.0,
+            traits: { extraversion: 20, openness: 50, agreeableness: 30, conscientiousness: 90 },
+          },
+        ],
+      },
+    ],
+  };
+  new Function(b.js)();
+  await new Promise((r) => setTimeout(r, 50));
+
+  const rows = b.inputs.personaList.children;
+  if (rows.length === 2) ok("人设面板列出当前像的每个人格");
+  else bad("人设面板列出当前像的每个人格", String(rows.length));
+
+  const cool = rows.find((r) => String(r.children[0]?.textContent || "").includes("冷面版"));
+  if (cool && String(cool.children[1]?.textContent || "").includes("外向 20")) ok("人格设定可见（性格分/类型/作息）");
+  else bad("人格设定可见", JSON.stringify((cool?.children ?? []).map((c) => c.textContent)));
+
+  const switchBtn = cool?.children.find((c) => c.tag === "button");
+  if (!switchBtn) bad("非当前人格有切换按钮", "没找到");
+  else {
+    for (const fn of switchBtn.handlers["click"] || []) await fn();
+    await new Promise((r) => setTimeout(r, 20));
+    const sw = b.posts.find((p) => p.__avatarPost === "api/avatars/switch");
+    if (sw && sw.personaId === "cool") ok("面板切换发到 avatars/switch");
+    else bad("面板切换发到 avatars/switch", JSON.stringify(b.posts));
+  }
+
+  for (const fn of b.inputs.newPersonaBtn.handlers["click"] || []) await fn();
+  await new Promise((r) => setTimeout(r, 20));
+  const np = b.posts.find((p) => p.__avatarPost === "api/personas/create");
+  if (np && np.name === "测试人格") ok("新增人格发到 personas/create");
+  else bad("新增人格发到 personas/create", JSON.stringify(b.posts));
 }
 
 console.log("\n── 图片：选图立刻显示并上传 ──");

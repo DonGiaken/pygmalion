@@ -224,6 +224,56 @@ function sessionFor(personaId: string, avatarId: string): Session {
 /** 当前在用的 Session（换人格/换像时整体替换；记忆目录不变则记忆连贯） */
 let session = sessionFor(currentAvatar.currentPersona, currentAvatar.id);
 
+/** 人格的"设定摘要"——给人设面板看的（类型标签/作息/性格分/情绪基线） */
+function personaDetails(rec: {
+  id: string;
+  displayName: string;
+  kind: string;
+  configJson: string;
+}) {
+  let cfg: Record<string, unknown> = {};
+  try {
+    cfg = JSON.parse(rec.configJson) as Record<string, unknown>;
+  } catch {
+    /* 坏配置给空 */
+  }
+  const traits = (cfg.traits ?? {}) as Record<string, unknown>;
+  return {
+    id: rec.id,
+    displayName: rec.displayName,
+    kind: rec.kind,
+    typeLabel: typeof cfg.typeLabel === "string" ? cfg.typeLabel : "?",
+    chronotype: cfg.chronotype === "night" ? "夜型" : "晨型",
+    moodBaseline: typeof cfg.moodBaseline === "number" ? cfg.moodBaseline : null,
+    traits: {
+      extraversion: Number(traits.extraversion ?? 0),
+      openness: Number(traits.openness ?? 0),
+      agreeableness: Number(traits.agreeableness ?? 0),
+      conscientiousness: Number(traits.conscientiousness ?? 0),
+    },
+  };
+}
+
+/**
+ * 运行进程内的换人格/换像：排在回合队列里，等当前这轮说完再悄悄换，
+ * 不打断她正在说的话。注册表写入由调用方负责。
+ */
+function swapSessionTo(avatarId: string, personaId: string, avatarName: string): void {
+  enqueueTurn(async () => {
+    const old = session;
+    await old.flush();
+    sessions.delete(`${currentAvatar.id}:${currentAvatar.currentPersona}`);
+    currentAvatar.id = avatarId;
+    currentAvatar.name = avatarName;
+    currentAvatar.currentPersona = personaId;
+    currentAvatar.personas.length = 0;
+    currentAvatar.personas.push(...(getAvatar(avatarId)?.personas ?? [personaId]));
+    session = sessionFor(personaId, avatarId);
+    // 人格换了，情绪基线跟新人设走；记忆/亲密度等关系状态保持
+    session.rebaselineMood();
+  });
+}
+
 const INDEX_PATH = join(PROJECT_ROOT, "public", "index.html");
 
 /**
@@ -1239,18 +1289,54 @@ const server = createServer((req, res) => {
   }
 
   if (req.method === "GET" && url.pathname === "/api/personas") {
-    // ★ 人格是数据：前端从这里拿人格列表，不写死任何 id
+    // ★ 人格是数据：前端从这里拿人格列表（含"设定摘要"），不写死任何 id
     syncAllFromDisk();
     const active = listPersonas().find((r) => r.active === 1)?.id ?? null;
     json(res, 200, {
       active,
-      personas: listPersonas().map((r) => ({
-        id: r.id,
-        displayName: r.displayName,
-        kind: r.kind,
-        active: r.active === 1,
-      })),
+      personas: listPersonas().map((r) => personaDetails(r)),
     });
+    return;
+  }
+
+  if (req.method === "POST" && url.pathname === "/api/personas/create") {
+    // ★ 在本像内新增人格：随机生成，加入当前像并切换过去 ——
+    //   记忆/状态/聊天记录保持连贯，只有"她是谁"换成新人设。
+    void (async () => {
+      const raw = await readBody(req);
+      let name = "";
+      try {
+        name = String((JSON.parse(raw) as { name?: unknown }).name ?? "").trim().slice(0, 32);
+      } catch {
+        json(res, 400, { error: "请求体不是合法 JSON" });
+        return;
+      }
+      try {
+        const slugBase = name
+          .toLowerCase()
+          .replace(/[^a-z0-9_-]+/g, "-")
+          .replace(/^-+|-+$/g, "");
+        const base = slugBase || "p";
+        let id = base;
+        let n = 2;
+        while (getPersonaRecord(id)) id = `${base}-${n++}`;
+        const seed = Math.floor(Math.random() * 2 ** 31);
+        const { config, markdown } = generatePersona({ id, seed });
+        if (name) config.displayName = name;   // 用户给了名字就用它当人设名
+        const dir = personaDir(id);
+        mkdirSync(dir, { recursive: true });
+        writeFileSync(join(dir, "config.json"), JSON.stringify(config, null, 2) + "\n", "utf8");
+        writeFileSync(join(dir, "persona.md"), markdown, "utf8");
+        syncPersonaFromDisk(id);
+        addPersonaToAvatar(currentAvatar.id, id);
+        setAvatarCurrent(currentAvatar.id, id);
+        swapSessionTo(currentAvatar.id, id, currentAvatar.name);
+        console.log(`[pygmalion] 像「${currentAvatar.name}」新增人格 ${id}（记忆连贯）`);
+        json(res, 200, { ok: true, persona: personaDetails(getPersonaRecord(id)!) });
+      } catch (error) {
+        json(res, 400, { error: (error as Error).message });
+      }
+    })();
     return;
   }
 
@@ -1318,7 +1404,10 @@ const server = createServer((req, res) => {
         id: av.id,
         name: av.name,
         currentPersona: av.currentPersona,
-        personas: av.personas,
+        personas: av.personas
+          .map((p) => getPersonaRecord(p.id))
+          .filter((r): r is NonNullable<typeof r> => r !== null)
+          .map((r) => personaDetails(r)),
       })),
     });
     return;
@@ -1348,23 +1437,11 @@ const server = createServer((req, res) => {
         if (!av.personas.includes(targetPersona)) {
           addPersonaToAvatar(targetAvatarId, targetPersona);
         }
-        // ★ 换人格/换像排在回合队列里：等当前这轮说完再悄悄换，
-        //   不会打断她正在说的话。
-        enqueueTurn(async () => {
-          const old = session;
-          await old.flush();
-          sessions.delete(`${currentAvatar.id}:${currentAvatar.currentPersona}`);
-          setAvatarCurrent(targetAvatarId, targetPersona);
-          setCurrentAvatarId(targetAvatarId);
-          currentAvatar.id = targetAvatarId;
-          currentAvatar.currentPersona = targetPersona;
-          const fresh = getAvatar(targetAvatarId)!;
-          currentAvatar.name = fresh.name;
-          session = sessionFor(targetPersona, targetAvatarId);
-          // 人格换了，情绪基线跟新人设走；记忆/亲密度等关系状态保持
-          session.rebaselineMood();
-          console.log(`[pygmalion] 切换到像「${fresh.name}」的人格 ${targetPersona}`);
-        });
+        setAvatarCurrent(targetAvatarId, targetPersona);
+        setCurrentAvatarId(targetAvatarId);
+        const fresh = getAvatar(targetAvatarId)!;
+        swapSessionTo(targetAvatarId, targetPersona, fresh.name);
+        console.log(`[pygmalion] 切换到像「${fresh.name}」的人格 ${targetPersona}`);
         json(res, 200, { ok: true, avatarId: targetAvatarId, personaId: targetPersona });
       } catch (error) {
         json(res, 404, { error: (error as Error).message });
@@ -1411,19 +1488,8 @@ const server = createServer((req, res) => {
         setCurrentAvatarId(id);
         // ★ 关键：不能只写注册表 —— 必须把**运行中的进程**也切到新像，
         //   否则页面刷新后还在跟旧像说话（记忆、人格都是旧的）。
-        enqueueTurn(async () => {
-          const old = session;
-          await old.flush();
-          sessions.delete(`${currentAvatar.id}:${currentAvatar.currentPersona}`);
-          currentAvatar.id = id;
-          currentAvatar.name = name;
-          currentAvatar.currentPersona = id;
-          currentAvatar.personas.length = 0;
-          currentAvatar.personas.push(id);
-          session = sessionFor(id, id);
-          session.rebaselineMood();
-          console.log(`[pygmalion] 新建像「${name}」（${id}）：人格与记忆全新独立`);
-        });
+        swapSessionTo(id, id, name);
+        console.log(`[pygmalion] 新建像「${name}」（${id}）：人格与记忆全新独立`);
         json(res, 200, { ok: true, avatarId: id, personaId: id, displayName: config.displayName ?? id });
       } catch (error) {
         json(res, 400, { error: (error as Error).message });
