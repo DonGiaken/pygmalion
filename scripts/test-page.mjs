@@ -82,6 +82,20 @@ function boot(search = "") {
     personaAvatarName: new El("span"),
     newPersonaBtn: new El("button"),
     newAvatarBtn: new El("button"),
+    openCustomBtn: new El("button"),
+    customForm: new El("div"),
+    cfName: new El("input"),
+    cfType: new El("input"),
+    cfChrono: new El("select"),
+    cfEx: new El("input"),
+    cfOpen: new El("input"),
+    cfAgr: new El("input"),
+    cfCon: new El("input"),
+    cfMood: new El("input"),
+    cfDesc: new El("textarea"),
+    cfSave: new El("button"),
+    cfSaveAsAvatar: new El("button"),
+    cfCancel: new El("button"),
   };
   for (const [k, v] of Object.entries(inputs)) els.set(k, v);
 
@@ -134,7 +148,7 @@ function boot(search = "") {
       posts.push(JSON.parse(opts.body || "{}"));
       return { ok: true, status: 202, clone: () => ({ json: async () => ({ ok: true }) }), json: async () => ({ ok: true }) };
     }
-    if (u.startsWith("api/avatars/switch") || u.startsWith("api/avatars/create") || u.startsWith("api/avatars/add-persona") || u.startsWith("api/personas/create")) {
+    if (u.startsWith("api/avatars/switch") || u.startsWith("api/avatars/create") || u.startsWith("api/avatars/add-persona") || u.startsWith("api/personas/create") || u.startsWith("api/personas/custom") || u.startsWith("api/personas/update")) {
       posts.push({ __avatarPost: u, ...JSON.parse(opts.body || "{}") });
       return { ok: true, json: async () => ({ ok: true }) };
     }
@@ -465,6 +479,72 @@ console.log("\n── 人设面板：看设定、切换、新增 ──");
   const np = b.posts.find((p) => p.__avatarPost === "api/personas/create");
   if (np && np.name === "测试人格") ok("新增人格发到 personas/create");
   else bad("新增人格发到 personas/create", JSON.stringify(b.posts));
+}
+
+console.log("\n── 自定义人设：自己选设定并保存 ──");
+{
+  const b = boot();
+  b.state.avatars = {
+    current: { avatarId: "virgo", name: "她", personaId: "virgo" },
+    avatars: [
+      {
+        id: "virgo",
+        name: "她",
+        currentPersona: "virgo",
+        personas: [
+          {
+            id: "virgo", displayName: "Virgo", typeLabel: "细腻型", chronotype: "夜型",
+            moodBaseline: 0.1,
+            traits: { extraversion: 40, openness: 70, agreeableness: 80, conscientiousness: 60 },
+          },
+        ],
+      },
+    ],
+  };
+  new Function(b.js)();
+  await new Promise((r) => setTimeout(r, 50));
+
+  // 打开表单，自己填设定
+  for (const fn of b.inputs.openCustomBtn.handlers["click"] || []) await fn();
+  b.inputs.cfName.value = "冷面版";
+  b.inputs.cfType.value = "理智型";
+  b.inputs.cfChrono.value = "night";
+  b.inputs.cfEx.value = 20;
+  b.inputs.cfOpen.value = 50;
+  b.inputs.cfAgr.value = 30;
+  b.inputs.cfCon.value = 90;
+  b.inputs.cfMood.value = 0;
+  for (const fn of b.inputs.cfSave.handlers["click"] || []) await fn();
+  await new Promise((r) => setTimeout(r, 20));
+  const cu = b.posts.find((p) => p.__avatarPost === "api/personas/custom");
+  if (
+    cu && cu.name === "冷面版" && cu.chronotype === "night" &&
+    cu.traits.extraversion === 20 && cu.traits.conscientiousness === 90 && cu.moodBaseline === 0
+  ) ok("自定义设定全部送达（名字/作息/性格分/情绪基线）");
+  else bad("自定义设定全部送达", JSON.stringify(cu));
+
+  // 存为新像 → asAvatar:true
+  for (const fn of b.inputs.cfSaveAsAvatar.handlers["click"] || []) await fn();
+  await new Promise((r) => setTimeout(r, 20));
+  const ca = b.posts.filter((p) => p.__avatarPost === "api/personas/custom").at(-1);
+  if (ca && ca.asAvatar === true) ok("「存为新像」带 asAvatar 标记");
+  else bad("「存为新像」带 asAvatar 标记", JSON.stringify(ca));
+
+  // 改现有人格：点「设定」→ 表单预填 → 保存发 update
+  const row = b.inputs.personaList.children[0];
+  const editBtn = row && row.children.find((c) => c.tag === "button" && c._text === "设定");
+  if (!editBtn) bad("人格行有「设定」按钮", "没找到");
+  else {
+    for (const fn of editBtn.handlers["click"] || []) await fn();
+    if (b.inputs.cfName.value === "Virgo") ok("「设定」预填现有人格");
+    else bad("「设定」预填现有人格", String(b.inputs.cfName.value));
+    b.inputs.cfName.value = "Virgo 2.0";
+    for (const fn of b.inputs.cfSave.handlers["click"] || []) await fn();
+    await new Promise((r) => setTimeout(r, 20));
+    const up = b.posts.find((p) => p.__avatarPost === "api/personas/update");
+    if (up && up.id === "virgo" && up.name === "Virgo 2.0") ok("改设定发到 personas/update");
+    else bad("改设定发到 personas/update", JSON.stringify(up));
+  }
 }
 
 console.log("\n── 图片：选图立刻显示并上传 ──");

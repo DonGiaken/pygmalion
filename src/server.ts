@@ -48,7 +48,8 @@ import {
   setAvatarCurrent,
   setCurrentAvatarId,
 } from "./registry.ts";
-import { generatePersona } from "./persona/index.ts";
+import { generatePersona, renderPersonaMarkdown } from "./persona/index.ts";
+import type { PersonaConfig } from "./persona/types.ts";
 import {
   Session,
   interMessageDelayMs,
@@ -1332,6 +1333,158 @@ const server = createServer((req, res) => {
         setAvatarCurrent(currentAvatar.id, id);
         swapSessionTo(currentAvatar.id, id, currentAvatar.name);
         console.log(`[pygmalion] 像「${currentAvatar.name}」新增人格 ${id}（记忆连贯）`);
+        json(res, 200, { ok: true, persona: personaDetails(getPersonaRecord(id)!) });
+      } catch (error) {
+        json(res, 400, { error: (error as Error).message });
+      }
+    })();
+    return;
+  }
+
+  if (req.method === "POST" && url.pathname === "/api/personas/custom") {
+    // ★ 自定义人设：用户自己选名字/标签/作息/性格分/情绪基线/描述。
+    void (async () => {
+      const raw = await readBody(req);
+      let body: Record<string, unknown> = {};
+      try {
+        body = JSON.parse(raw) as Record<string, unknown>;
+      } catch {
+        json(res, 400, { error: "请求体不是合法 JSON" });
+        return;
+      }
+      const name = String(body.name ?? "").trim().slice(0, 32);
+      if (!name) {
+        json(res, 400, { error: "要有个名字" });
+        return;
+      }
+      try {
+        const slugBase = name.toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "");
+        const base = slugBase || "p";
+        let id = base;
+        let n = 2;
+        while (getPersonaRecord(id) || getAvatar(id)) id = `${base}-${n++}`;
+
+        const clampT = (v: unknown, d: number) => {
+          const num = Number(v);
+          return Number.isFinite(num) ? Math.max(0, Math.min(100, Math.round(num))) : d;
+        };
+        const rawTraits = (body.traits ?? {}) as Record<string, unknown>;
+        const traits = {
+          extraversion: clampT(rawTraits.extraversion, 50),
+          openness: clampT(rawTraits.openness, 50),
+          agreeableness: clampT(rawTraits.agreeableness, 50),
+          conscientiousness: clampT(rawTraits.conscientiousness, 50),
+        };
+        const chronotype =
+          body.chronotype === "night" ? ("night" as const) : ("morning" as const);
+        const moodRaw = Number(body.moodBaseline);
+        const moodBaseline = Number.isFinite(moodRaw)
+          ? Math.max(-1, Math.min(1, moodRaw))
+          : 0.1;
+        const typeLabel = String(body.typeLabel ?? "").trim().slice(0, 16) || undefined;
+
+        const config = {
+          id,
+          displayName: name,
+          traits,
+          typeLabel,
+          chronotype,
+          chronotypeDrift: 0,
+          moodBaseline,
+          createdAt: new Date().toISOString(),
+          generatedBy: "custom",
+        };
+        const description = String(body.description ?? "").trim();
+        const markdown = description || renderPersonaMarkdown(config);
+
+        const dir = personaDir(id);
+        mkdirSync(dir, { recursive: true });
+        writeFileSync(join(dir, "config.json"), JSON.stringify(config, null, 2) + "\n", "utf8");
+        writeFileSync(join(dir, "persona.md"), markdown, "utf8");
+        syncPersonaFromDisk(id);
+
+        if (body.asAvatar === true) {
+          // 存为全新像：独立人格 + 独立记忆
+          createAvatarRow(id, name, [id], id);
+          setCurrentAvatarId(id);
+          swapSessionTo(id, id, name);
+          console.log(`[pygmalion] 自定义新像「${name}」（${id}）`);
+        } else {
+          // 加进当前像：记忆保持连贯
+          addPersonaToAvatar(currentAvatar.id, id);
+          setAvatarCurrent(currentAvatar.id, id);
+          swapSessionTo(currentAvatar.id, id, currentAvatar.name);
+          console.log(`[pygmalion] 像「${currentAvatar.name}」新增自定义人格 ${id}`);
+        }
+        json(res, 200, { ok: true, persona: personaDetails(getPersonaRecord(id)!) });
+      } catch (error) {
+        json(res, 400, { error: (error as Error).message });
+      }
+    })();
+    return;
+  }
+
+  if (req.method === "POST" && url.pathname === "/api/personas/update") {
+    // ★ 改现有人格的设定：名字/标签/作息/性格分/情绪基线/描述。
+    //   人格改了，像与记忆不变（当前人格被改时重新加载会话）。
+    void (async () => {
+      const raw = await readBody(req);
+      let body: Record<string, unknown> = {};
+      try {
+        body = JSON.parse(raw) as Record<string, unknown>;
+      } catch {
+        json(res, 400, { error: "请求体不是合法 JSON" });
+        return;
+      }
+      const id = String(body.id ?? "").trim();
+      const rec = getPersonaRecord(id);
+      if (!id || !rec) {
+        json(res, 404, { error: `没有这个人格：${id}` });
+        return;
+      }
+      try {
+        const cfg = JSON.parse(rec.configJson) as Record<string, any>;
+        if (typeof body.name === "string" && body.name.trim()) {
+          cfg.displayName = body.name.trim().slice(0, 32);
+        }
+        if (body.typeLabel !== undefined) {
+          const t = String(body.typeLabel ?? "").trim().slice(0, 16);
+          if (t) cfg.typeLabel = t;
+          else delete cfg.typeLabel;
+        }
+        if (body.chronotype === "night" || body.chronotype === "morning") {
+          cfg.chronotype = body.chronotype;
+        }
+        const rawTraits = (body.traits ?? {}) as Record<string, unknown>;
+        const clampT = (v: unknown, d: number) => {
+          const num = Number(v);
+          return Number.isFinite(num) ? Math.max(0, Math.min(100, Math.round(num))) : d;
+        };
+        cfg.traits = {
+          extraversion: clampT(rawTraits.extraversion, Number(cfg.traits?.extraversion ?? 50)),
+          openness: clampT(rawTraits.openness, Number(cfg.traits?.openness ?? 50)),
+          agreeableness: clampT(rawTraits.agreeableness, Number(cfg.traits?.agreeableness ?? 50)),
+          conscientiousness: clampT(rawTraits.conscientiousness, Number(cfg.traits?.conscientiousness ?? 50)),
+        };
+        const moodRaw = Number(body.moodBaseline);
+        if (Number.isFinite(moodRaw)) cfg.moodBaseline = Math.max(-1, Math.min(1, moodRaw));
+        // 性格变了，旧的分档/大五推导全部作废，让 renderPersonaMarkdown 重算
+        delete cfg.bands;
+        delete cfg.bigFive;
+
+        const description = String(body.description ?? "").trim();
+        const markdown = description || renderPersonaMarkdown(cfg as PersonaConfig);
+
+        const dir = personaDir(id);
+        mkdirSync(dir, { recursive: true });
+        writeFileSync(join(dir, "config.json"), JSON.stringify(cfg, null, 2) + "\n", "utf8");
+        writeFileSync(join(dir, "persona.md"), markdown, "utf8");
+        syncPersonaFromDisk(id);
+
+        if (id === currentAvatar.currentPersona) {
+          // 当前人格被改：重新加载会话（像与记忆不变），情绪基线跟新设定走
+          swapSessionTo(currentAvatar.id, id, currentAvatar.name);
+        }
         json(res, 200, { ok: true, persona: personaDetails(getPersonaRecord(id)!) });
       } catch (error) {
         json(res, 400, { error: (error as Error).message });

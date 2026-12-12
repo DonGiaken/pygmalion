@@ -287,6 +287,19 @@
   }
   .persona-row button:active { background: #2b2b30; }
   .persona-row .cur-tag { color: var(--accent); font-size: 11px; }
+
+  /* ── 自定义人设表单 ── */
+  #customForm { margin-top: 12px; border-top: 1px solid var(--line); padding-top: 10px; }
+  #customForm .form-row { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
+  #customForm .form-row label { flex: 0 0 64px; font-size: 12px; color: var(--text-dim); }
+  #customForm input[type="text"], #customForm input:not([type]), #customForm select, #customForm textarea {
+    flex: 1 1 auto; min-width: 0;
+    background: var(--bubble); border: 1px solid var(--line); color: var(--text);
+    border-radius: 6px; padding: 6px 8px; font-size: 13px; outline: none;
+  }
+  #customForm input[type="range"] { flex: 1 1 auto; }
+  #customForm .v { flex: 0 0 34px; font-size: 11px; color: var(--text-dim); font-variant-numeric: tabular-nums; text-align: right; }
+  #customForm textarea { resize: vertical; font: inherit; }
 </style>
 </head>
 <body>
@@ -304,8 +317,57 @@
   <h3>当前像 · <span id="personaAvatarName">…</span></h3>
   <div id="personaList"></div>
   <div class="actions">
-    <button id="newPersonaBtn">＋ 新人格（本像内，记忆保持）</button>
+    <button id="newPersonaBtn">＋ 随机人格（本像内，记忆保持）</button>
+    <button id="openCustomBtn">＋ 自定义人格…</button>
     <button id="newAvatarBtn">＋ 新像（独立人格与记忆）</button>
+  </div>
+
+  <div id="customForm" style="display:none">
+    <h3>自定义人设</h3>
+    <div class="form-row">
+      <label>名字</label>
+      <input id="cfName" placeholder="她的名字" maxlength="32">
+    </div>
+    <div class="form-row">
+      <label>类型标签</label>
+      <input id="cfType" placeholder="如：细腻型 / 理智型（可留空）" maxlength="16">
+    </div>
+    <div class="form-row">
+      <label>作息</label>
+      <select id="cfChrono">
+        <option value="morning">晨型</option>
+        <option value="night">夜型</option>
+      </select>
+    </div>
+    <div class="form-row">
+      <label>外向</label>
+      <input type="range" id="cfEx" min="0" max="100" value="50"><span class="v" id="cfExV">50</span>
+    </div>
+    <div class="form-row">
+      <label>开放</label>
+      <input type="range" id="cfOpen" min="0" max="100" value="50"><span class="v" id="cfOpenV">50</span>
+    </div>
+    <div class="form-row">
+      <label>宜人</label>
+      <input type="range" id="cfAgr" min="0" max="100" value="50"><span class="v" id="cfAgrV">50</span>
+    </div>
+    <div class="form-row">
+      <label>尽责</label>
+      <input type="range" id="cfCon" min="0" max="100" value="50"><span class="v" id="cfConV">50</span>
+    </div>
+    <div class="form-row">
+      <label>情绪基线</label>
+      <input type="range" id="cfMood" min="-100" max="100" value="10"><span class="v" id="cfMoodV">0.10</span>
+    </div>
+    <div class="form-row">
+      <label>人设描述</label>
+      <textarea id="cfDesc" rows="4" placeholder="留空自动按上面的设定生成"></textarea>
+    </div>
+    <div class="actions">
+      <button id="cfSave">保存并切换（本像内，记忆保持）</button>
+      <button id="cfSaveAsAvatar">存为新像（独立记忆）</button>
+      <button id="cfCancel">取消</button>
+    </div>
   </div>
 </div>
 
@@ -787,7 +849,7 @@ setInterval(poll, 1000);
       }
     }
 
-    /** 人设面板：当前像的每个人格都能看到设定，一键切换 */
+    /** 人设面板：当前像的每个人格都能看到设定，一键切换，还能改设定 */
     function renderPersonaPanel(d) {
       const av = (d.avatars || []).find((a) => d.current && a.id === d.current.avatarId);
       if (!av) return;
@@ -833,9 +895,101 @@ setInterval(poll, 1000);
           });
           row.appendChild(btn);
         }
+        // ★ 每个人格都能改设定（当前人格也能）
+        const edit = document.createElement("button");
+        edit.textContent = "设定";
+        edit.addEventListener("click", () => openCustomForm(p));
+        row.appendChild(edit);
         personaList.appendChild(row);
       }
     }
+
+    // ── 自定义人设表单 ──
+    const customForm = document.getElementById("customForm");
+    const cf = (id) => document.getElementById(id);
+    let editingId = null;   // null = 新建；有值 = 改这个人格
+
+    function openCustomForm(p) {
+      editingId = p ? p.id : null;
+      cf("cfName").value = p ? p.displayName : "";
+      cf("cfType").value = p ? (p.typeLabel || "") : "";
+      cf("cfChrono").value = p && p.chronotype === "夜型" ? "night" : "morning";
+      const setRange = (rid, vid, v) => {
+        cf(rid).value = v ?? 50;
+        cf(vid).textContent = v ?? 50;
+      };
+      setRange("cfEx", "cfExV", p?.traits?.extraversion);
+      setRange("cfOpen", "cfOpenV", p?.traits?.openness);
+      setRange("cfAgr", "cfAgrV", p?.traits?.agreeableness);
+      setRange("cfCon", "cfConV", p?.traits?.conscientiousness);
+      const mood = p && p.moodBaseline !== null && p.moodBaseline !== undefined
+        ? Math.round(p.moodBaseline * 100) : 10;
+      cf("cfMood").value = mood;
+      cf("cfMoodV").textContent = (mood / 100).toFixed(2);
+      cf("cfDesc").value = "";
+      cf("cfSaveAsAvatar").style.display = editingId ? "none" : "";
+      customForm.style.display = "block";
+      personaList.scrollIntoView?.();
+    }
+
+    for (const [rid, vid, scale] of [
+      ["cfEx", "cfExV", 1],
+      ["cfOpen", "cfOpenV", 1],
+      ["cfAgr", "cfAgrV", 1],
+      ["cfCon", "cfConV", 1],
+      ["cfMood", "cfMoodV", 0.01],
+    ]) {
+      cf(rid).addEventListener("input", () => {
+        cf(vid).textContent = scale === 0.01
+          ? (Number(cf(rid).value) / 100).toFixed(2)
+          : String(cf(rid).value);
+      });
+    }
+
+    function collectForm() {
+      return {
+        name: cf("cfName").value.trim(),
+        typeLabel: cf("cfType").value.trim(),
+        chronotype: cf("cfChrono").value === "night" ? "night" : "morning",
+        traits: {
+          extraversion: Number(cf("cfEx").value),
+          openness: Number(cf("cfOpen").value),
+          agreeableness: Number(cf("cfAgr").value),
+          conscientiousness: Number(cf("cfCon").value),
+        },
+        moodBaseline: Number(cf("cfMood").value) / 100,
+        description: cf("cfDesc").value.trim(),
+      };
+    }
+
+    async function saveCustom(asAvatar) {
+      const data = collectForm();
+      if (!data.name) {
+        addSys("名字不能为空", true);
+        return;
+      }
+      const res = await fetch(
+        editingId ? "api/personas/update" : "api/personas/custom",
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(editingId ? { id: editingId, ...data } : { ...data, asAvatar }),
+        },
+      ).catch(() => null);
+      if (res && res.ok) location.reload();
+      else {
+        const b = res ? await res.json().catch(() => ({})) : {};
+        addSys(b.error || "保存失败", true);
+      }
+    }
+
+    document.getElementById("openCustomBtn").addEventListener("click", () => openCustomForm(null));
+    document.getElementById("cfSave").addEventListener("click", () => void saveCustom(false));
+    document.getElementById("cfSaveAsAvatar").addEventListener("click", () => void saveCustom(true));
+    document.getElementById("cfCancel").addEventListener("click", () => {
+      customForm.style.display = "none";
+      editingId = null;
+    });
 
     document.getElementById("personaBtn").addEventListener("click", () => {
       personaPanel.classList.toggle("on");

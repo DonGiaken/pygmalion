@@ -520,6 +520,23 @@ for _ in $(seq 1 60); do
 done
 curl -s "http://127.0.0.1:$WEB_PORT/api/state" | grep -q "团子" && ok "新增人格后记忆连贯（团子还在）" || bad "新增人格后记忆连贯" "state 里没有团子"
 curl -s "http://127.0.0.1:$WEB_PORT/api/personas" | grep -q '"typeLabel"' && ok "人格列表带设定摘要（typeLabel）" || bad "人格列表带设定摘要" "没有 typeLabel"
+
+# 自定义人设：自己选设定（名字/标签/作息/性格分/情绪基线）
+CUSTOM_JSON="$(curl -s -X POST "http://127.0.0.1:$WEB_PORT/api/personas/custom" \
+  -H 'Content-Type: application/json' \
+  -d '{"name":"自定义","typeLabel":"理智型","chronotype":"night","traits":{"extraversion":20,"openness":50,"agreeableness":30,"conscientiousness":90},"moodBaseline":0.2}')"
+echo "$CUSTOM_JSON" | grep -q '"ok":true' && ok "自定义人设返回 ok" || bad "自定义人设返回 ok" "$(echo "$CUSTOM_JSON" | head -c 120)"
+echo "$CUSTOM_JSON" | grep -q '"extraversion":20' && ok "自定义的性格分生效" || bad "自定义的性格分生效" "$(echo "$CUSTOM_JSON" | head -c 200)"
+echo "$CUSTOM_JSON" | grep -q '"chronotype":"夜型"' && ok "自定义的作息生效" || bad "自定义的作息生效" "$(echo "$CUSTOM_JSON" | head -c 200)"
+CUSTOM_ID="$(echo "$CUSTOM_JSON" | python3 -c "import json,sys;print(json.load(sys.stdin).get('persona',{}).get('id',''))")"
+curl -s "http://127.0.0.1:$WEB_PORT/api/state" | grep -q "团子" && ok "自定义人格后记忆连贯（团子还在）" || bad "自定义人格后记忆连贯" "state 里没有团子"
+
+# 改现有人格的设定
+UPDATE_JSON="$(curl -s -X POST "http://127.0.0.1:$WEB_PORT/api/personas/update" \
+  -H 'Content-Type: application/json' \
+  -d "{\"id\":\"$CUSTOM_ID\",\"name\":\"自定义2\",\"chronotype\":\"morning\"}")"
+echo "$UPDATE_JSON" | grep -q '"displayName":"自定义2"' && ok "改设定生效（改名）" || bad "改设定生效（改名）" "$(echo "$UPDATE_JSON" | head -c 200)"
+echo "$UPDATE_JSON" | grep -q '"chronotype":"晨型"' && ok "改设定生效（作息）" || bad "改设定生效（作息）" "$(echo "$UPDATE_JSON" | head -c 200)"
 rm -rf "$ALT_DIR"
 
 kill $WEB_PID 2>/dev/null
