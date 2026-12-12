@@ -708,7 +708,7 @@ pnpm mira build mira/corpus.jsonl --yes --id=mira
 
 | 文件 | 来源 |
 |---|---|
-| `config.json` | 五维分数由 LLM 从语料反推（`prompts/mira-persona.md`）；作息由消息时间戳实测；情绪基线沿用 persona-gen 公式 |
+| `config.json` | 五维分数由 LLM 从语料反推（`prompts/mira-persona.md`）；作息由消息时间戳实测；情绪基线沿用人格模块（`src/persona/`）公式 |
 | `behavior.json` | 可测量参数全部由 L3 特征直接换算（条数分布网格拟合、长度分位数、无标点率、提问率、emoji 率、词表），不靠提示词 |
 | `persona.md` | LLM 反推，第三人称"他"，附**真实原句**；结尾固定"身份与边界"块 |
 | `memory/memories.sqlite3` | 语料逐批抽取事实（`prompts/mira-facts.md`），**带原始时间戳**——衰减按真实过去算 |
@@ -726,7 +726,7 @@ pnpm mira build mira/corpus.jsonl --yes --id=mira
    单边语料测不出来，留 defaultBehavior 默认值，不假装测得出来。
 3. **每轮条数 max=1 是诚实的**。这份语料里他每轮只发一条，拟合结果就是
    幂律退化到 max=1。残像回消息也因此一条一条地回——那是他的节奏。
-4. **人格反推失败会回退 persona-gen 随机人格**，并明确打印警告——宁可给一个
+4. **人格反推失败会回退人格模块的随机人格**，并明确打印警告——宁可给一个
    声明过的随机人，不给一个半残的推断结果。
 
 ### 实测（147 条 / 147 轮，12 次 LLM 调用）
@@ -739,7 +739,7 @@ pnpm mira build mira/corpus.jsonl --yes --id=mira
 ### 已知的错位
 
 1. **类型标签 INTJ vs 自述 INTP**。分数映射出的标签和他自己测出来的不一致——
-   这恰好说明类型标签只是调试用（persona-gen 文档原话），真正的判断依据是
+   这恰好说明类型标签只是调试用（人格模块文档原话），真正的判断依据是
    分数与行为，而 persona.md 里用的是他自己的话。
 2. **引擎提示词里的"她"**。expression / afterthought 等提示词按女她写的，
    残像 persona.md 用"他"。身份块已纠偏事实归属，其余代词错位靠模型自己

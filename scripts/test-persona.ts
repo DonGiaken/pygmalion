@@ -1,20 +1,27 @@
 /**
- * 人格生成器的单元测试。
+ * 人格模块（src/persona/）的单元测试。
  *
  * ★ 为什么补：
- *   persona-gen.ts 有 365 行，决定"她是谁" —— 类型、分数、分档、作息、
- *   情绪基线、以及那份 persona.md 的全部内容。
+ *   人格模块决定"她是谁" —— 类型、分数、分档、作息、情绪基线、
+ *   以及那份 persona.md 的全部内容。
  *   但此前它在测试里从没出现过（`pnpm mira coverage` 报出来的）。
  *   冒烟测试只间接验证"人格块存在"，不验证生成得对不对。
+ *
+ * ★ 2026-12 重构后额外验证三件事：
+ *   1. persona.md 只含**固定**的人格底色文案（同分数同分档 → 同文字）
+ *   2. 渲染是纯函数，与 generatedBy / seed 字段无关
+ *   3. 语言风格不进 persona.md（风格属于表达层）
  *
  * 全部纯函数，不需要 API key。
  */
 
 import {
+  bandsOf,
   generatePersonaConfig,
   renderPersonaMarkdown,
   typeLabelOf,
-} from "../src/persona-gen.ts";
+} from "../src/persona/index.ts";
+import type { PersonaConfig, Traits } from "../src/types.ts";
 
 let pass = 0;
 let fail = 0;
@@ -102,10 +109,10 @@ console.log("\n── 神经质越高，情绪基线越低 ──");
 
 console.log("\n── 类型标签 ──");
 {
-  const hi = { extraversion: 80, openness: 80, agreeableness: 80, conscientiousness: 80 };
-  const lo = { extraversion: 20, openness: 20, agreeableness: 20, conscientiousness: 20 };
-  eq("高分 → ENFJ", typeLabelOf(hi as never), "ENFJ");
-  eq("低分 → ISTP", typeLabelOf(lo as never), "ISTP");
+  const hi: Traits = { extraversion: 80, openness: 80, agreeableness: 80, conscientiousness: 80 };
+  const lo: Traits = { extraversion: 20, openness: 20, agreeableness: 20, conscientiousness: 20 };
+  eq("高分 → ENFJ", typeLabelOf(hi), "ENFJ");
+  eq("低分 → ISTP", typeLabelOf(lo), "ISTP");
   // 标签必须是四个字母、取值合法
   const valid = /^[EI][SN][TF][JP]$/;
   let invalid = 0;
@@ -151,6 +158,87 @@ console.log("\n── 边界种子 ──");
     if (p.typeLabel && Number.isFinite(p.traits.extraversion)) ok(`seed=${seed} 正常生成`);
     else bad(`seed=${seed} 正常生成`, JSON.stringify(p.traits));
   }
+}
+
+// ---------------------------------------------------------------- 重构后的性质
+
+console.log("\n── 分档可反查：bandsOf(config.traits) 必须等于生成时的分档 ──");
+{
+  let mismatch = 0;
+  for (let seed = 1; seed <= 100; seed++) {
+    const p = generatePersonaConfig({ id: "t", seed });
+    if (JSON.stringify(bandsOf(p.traits)) !== JSON.stringify(p.bands)) mismatch++;
+  }
+  if (mismatch === 0) ok("100 个种子的分档都可反查");
+  else bad("分档可反查", `${mismatch} 个不一致`);
+}
+
+console.log("\n── 人格底色固定：同分数同分档 → 同文字（无随机散文） ──");
+{
+  const a = generatePersonaConfig({ id: "甲", seed: 7 });
+  const b: PersonaConfig = {
+    ...a,
+    id: "乙",
+    displayName: "乙",
+    generatedBy: "手改的、完全不相关",
+    seed: undefined,
+    createdAt: "2020-01-01",
+  };
+  const sectionOf = (md: string): string => {
+    const from = md.indexOf("## 人格底色");
+    const to = md.indexOf("## 边界");
+    return md.slice(from, to);
+  };
+  if (sectionOf(renderPersonaMarkdown(a)) === sectionOf(renderPersonaMarkdown(b))) {
+    ok("底色段落只由分数与分档决定");
+  } else {
+    bad("底色段落只由分数与分档决定", "同分数却渲染出不同底色");
+  }
+
+  // 不同分档必须渲染出不同底色（否则文案表没生效）
+  const c: PersonaConfig = {
+    ...a,
+    bands: { extraversion: "strong", openness: "strong", agreeableness: "strong", conscientiousness: "strong" },
+  };
+  if (sectionOf(renderPersonaMarkdown(a)) !== sectionOf(renderPersonaMarkdown(c))) {
+    ok("不同分档渲染出不同底色");
+  } else {
+    bad("不同分档渲染出不同底色", "strong 与 mild/moderate 底色相同");
+  }
+}
+
+console.log("\n── 渲染与 generatedBy 无关（不再从字符串抠 seed） ──");
+{
+  const p = generatePersonaConfig({ id: "t", seed: 7 });
+  const md1 = renderPersonaMarkdown(p);
+  const md2 = renderPersonaMarkdown({ ...p, generatedBy: "mira-build(corpus=x)" });
+  const md3 = renderPersonaMarkdown({ ...p, generatedBy: undefined });
+  if (md1 === md2 && md2 === md3) ok("generatedBy 怎么改，渲染都一样");
+  else bad("渲染与 generatedBy 无关", "渲染结果被 generatedBy 影响了");
+}
+
+console.log("\n── seed 落进 config ──");
+{
+  const p = generatePersonaConfig({ id: "t", seed: 42 });
+  eq("显式种子被记录", p.seed, 42);
+  const q = generatePersonaConfig({ id: "t" });
+  if (typeof q.seed === "number" && Number.isFinite(q.seed)) ok("未给种子时也记录实际种子");
+  else bad("未给种子时也记录实际种子", JSON.stringify(q.seed));
+}
+
+console.log("\n── 语言风格不进 persona.md ──");
+{
+  const p = generatePersonaConfig({ id: "t", seed: 7 });
+  const md = renderPersonaMarkdown(p);
+  const forbidden = ["她怎么说话", "她自己的事", "遇到严肃话题", "情绪基线："];
+  const leaks = forbidden.filter((s) => md.includes(s));
+  if (leaks.length === 0) ok("旧风格章节全部移除（风格属表达层）");
+  else bad("风格与人格分离", `仍然出现：${leaks.join(" / ")}`);
+
+  const sections = ["## 分数", "## 人格底色", "## 边界"];
+  const missing = sections.filter((s) => !md.includes(s));
+  if (missing.length === 0) ok("只含 分数 / 人格底色 / 边界 三节");
+  else bad("只含固定三节", `缺少：${missing.join(" / ")}`);
 }
 
 console.log(`\n════════════════════════════`);

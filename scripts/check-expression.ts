@@ -16,7 +16,7 @@
  */
 
 import { sampleTurnExpression } from "../src/expression.ts";
-import { generatePersonaConfig } from "../src/persona-gen.ts";
+import { generatePersonaConfig } from "../src/persona/index.ts";
 import { makeRng } from "../src/rng.ts";
 import type { Affect } from "../src/types.ts";
 

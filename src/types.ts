@@ -7,54 +7,17 @@
  */
 
 /**
- * 四维分数（0-100）。
- *
- * ★ 字段名用**高分那一极**命名，避免歧义：
- *   extraversion 高 = E，低 = I
- *   openness     高 = N，低 = S
- *   agreeableness 高 = F，低 = T
- *   conscientiousness 高 = J，低 = P
- *
- * 底层由大五映射而来，见 docs/feature-personality-init.md §1.3
+ * 人格领域类型已迁入独立模块 src/persona/，这里只做 re-export 保持旧引用可用。
  */
-export interface Traits {
-  extraversion: number;
-  openness: number;
-  agreeableness: number;
-  conscientiousness: number;
-}
-
-export type TraitKey = keyof Traits;
-
-/** 每个维度的典型程度分档。见 docs/feature-personality-init.md §4.2 */
-export type Band = "mild" | "moderate" | "strong";
-
-export type TraitBands = Record<TraitKey, Band>;
-
-export type Chronotype = "morning" | "night";
-
-export interface PersonaConfig {
-  id: string;
-  displayName: string;
-  /** 生成用：大五原始分 0-100 */
-  bigFive?: {
-    openness: number;
-    conscientiousness: number;
-    extraversion: number;
-    agreeableness: number;
-    neuroticism: number;
-  };
-  traits: Traits;
-  bands?: TraitBands;
-  /** 由 traits 推出的四字母标签，仅用于展示与调试 */
-  typeLabel?: string;
-  chronotype: Chronotype;
-  chronotypeDrift: number;
-  /** 情绪基线，由神经质维度决定：神经质高 → 基线偏低 */
-  moodBaseline?: number;
-  createdAt?: string;
-  generatedBy?: string;
-}
+export type {
+  Band,
+  BigFive,
+  Chronotype,
+  PersonaConfig,
+  TraitBands,
+  TraitKey,
+  Traits,
+} from "./persona/types.ts";
 
 /**
  * 关于用户的事实。

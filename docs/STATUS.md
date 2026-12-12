@@ -26,7 +26,7 @@ pnpm mira test             # 43 项端到端冒烟
 pnpm mira unit             # 43 项 Mira 单元
 pnpm mira memory           # 20 项 记忆单元
 pnpm mira prompt           # 18 项 上下文组装
-pnpm mira persona          # 21 项 人格生成
+pnpm mira persona          # 29 项 人格模块
 pnpm mira longrun          # 28 项 长跑边界
 pnpm mira coverage         # 哪些源文件从没被测试碰过
 pnpm mira latency          # 端到端延迟（调用 vs 模拟延迟）

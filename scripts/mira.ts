@@ -177,8 +177,8 @@ const COMMANDS: Record<string, Command> = {
   },
   persona: {
     script: "test-persona.ts",
-    summary: "人格生成器单元测试（21 项）：确定性 / 分布 / 取值范围 / 渲染",
-    note: "365 行决定「她是谁」，此前零测试",
+    summary: "人格模块单元测试（29 项）：确定性 / 分布 / 取值范围 / 底色固定 / 风格分离",
+    note: "2026-12 重构为 src/persona/：底色固定文案 + 渲染纯函数",
   },
   memory: {
     script: "test-memory.ts",

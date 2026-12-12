@@ -12,7 +12,7 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
-import { generatePersona } from "./persona-gen.ts";
+import { generatePersona } from "./persona/index.ts";
 import { PROJECT_ROOT, personaDir } from "./paths.ts";
 import { syncPersonaFromDisk } from "./registry.ts";
 import type { PersonaConfig } from "./types.ts";

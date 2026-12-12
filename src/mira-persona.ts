@@ -10,9 +10,9 @@
  */
 
 import { defaultBehavior, type BehaviorSpec, type CountModel, type LengthSpec } from "./behavior.ts";
-import { BANDS, typeLabelOf } from "./persona-gen.ts";
+import { bandsOf, moodBaselineOf, typeLabelOf } from "./persona/index.ts";
 import { bigrams, type StyleFeatures } from "./style.ts";
-import type { Band, Chronotype, PersonaConfig, TraitBands, TraitKey, Traits } from "./types.ts";
+import type { Chronotype, PersonaConfig, Traits } from "./types.ts";
 
 const clamp = (x: number, lo: number, hi: number): number => Math.min(hi, Math.max(lo, x));
 
@@ -259,7 +259,7 @@ export function chronotypeFromTimes(atMs: readonly number[]): Chronotype {
   return night / total > 0.5 ? "night" : "morning";
 }
 
-/** 五维分数 → 完整 PersonaConfig（情绪基线沿用 persona-gen 的公式） */
+/** 五维分数 → 完整 PersonaConfig（情绪基线/分档/类型标签都取人格模块的共享公式） */
 export function personaConfigFromTraits(
   id: string,
   traits: MiraTraits,
@@ -271,7 +271,6 @@ export function personaConfigFromTraits(
     agreeableness: traits.agreeableness,
     conscientiousness: traits.conscientiousness,
   };
-  const moodBaseline = Number((0.25 - (traits.neuroticism / 100) * 0.5).toFixed(3));
   return {
     id,
     displayName: id,
@@ -281,32 +280,8 @@ export function personaConfigFromTraits(
     typeLabel: typeLabelOf(four),
     chronotype: options.chronotype ?? "night",
     chronotypeDrift: 0,
-    moodBaseline,
+    moodBaseline: moodBaselineOf(traits.neuroticism),
     createdAt: options.createdAt ?? new Date().toISOString(),
     generatedBy: options.corpusLabel ? `mira-build(corpus=${options.corpusLabel})` : "mira-build",
   };
-}
-
-// ---------------------------------------------------------------- 分档
-
-/**
- * 分数 → 分档（mild / moderate / strong）。
- * 区间表直接用 persona-gen.ts 导出的 BANDS，与随机人格同一张表。
- */
-export function bandsOf(traits: Traits): TraitBands {
-  const out = {} as TraitBands;
-  for (const key of Object.keys(BANDS) as TraitKey[]) {
-    const polarity = traits[key] >= 50 ? "high" : "low";
-    const ranges = BANDS[key][polarity];
-    let band: Band = "moderate";
-    for (const b of ["mild", "moderate", "strong"] as const) {
-      const [lo, hi] = ranges[b];
-      if (traits[key] >= lo && traits[key] <= hi) {
-        band = b;
-        break;
-      }
-    }
-    out[key] = band;
-  }
-  return out;
 }

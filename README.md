@@ -176,7 +176,7 @@ public/
 
 virgo/                         默认人格
   config.json                  四维分数、分档、作息、情绪基线
-  persona.md                   行为化的人格描述（由生成器产出，勿手改）
+  persona.md                   人格底色描述（由生成器产出，勿手改）
   memory/                      ★ 她的记忆（已 gitignore，私人数据）
     facts.jsonl                关于用户的事实
     facts.archive.jsonl        被遗忘（归档）的事实
@@ -200,7 +200,11 @@ src/
   expression.ts                ★ 表达层模糊控制（每轮概率采样）
   memory.ts                    记忆存储、检索、去重、遗忘
   extract.ts                   记忆写回管线
-  persona-gen.ts               L2 人格生成器
+  persona/                     ★ 人格模块（独立：类型 / 内容 / 生成 / 渲染）
+    types.ts                   人格领域类型（src/types.ts 从这里 re-export）
+    content.ts                 分数区间与人格底色固定文案（内容层）
+    core.ts                    生成与渲染逻辑、共享公式（bandsOf / moodBaselineOf）
+    index.ts                   公共出口
   new-persona.ts               生成人格的 CLI
   rng.ts                       可复现随机
   types.ts                     共享类型
@@ -256,7 +260,7 @@ src/
 - [x] 情绪与关系状态（惯性、衰减、修复期）
 - [x] 退缩机制与主动性（三次没回就不再主动）
 - [x] **记忆层**：抽取、检索、去重、冲突检测、遗忘、持久化
-- [x] **L2 人格生成器**（16 型 × 分档随机 → 行为化描述）
+- [x] **人格生成器**（独立模块 `src/persona/`：16 型 × 分档随机 → 固定人格底色描述）
 - [x] **表达层模糊控制**：概率采样 + 情境调节 + 防连珠炮
 - [x] **长度漂移模型**：会话级话量潜变量 + 长尾（单句 p50=12，偶发 40–90 字）
 - [x] **网页界面**（HTTP + SSE，零依赖，手机可用）

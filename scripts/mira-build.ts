@@ -44,7 +44,7 @@ import {
   personaConfigFromTraits,
   type MiraTraits,
 } from "../src/mira-persona.ts";
-import { generatePersona } from "../src/persona-gen.ts";
+import { generatePersona } from "../src/persona/index.ts";
 import { personaDir, personaMemoryDir, PROJECT_ROOT } from "../src/paths.ts";
 import { syncPersonaFromDisk } from "../src/registry.ts";
 import { extractStyle, formatStyleReport, type StyledMessage } from "../src/style.ts";
@@ -194,7 +194,7 @@ async function main(): Promise<void> {
     const fallback = generatePersona({ id: ID });
     config = fallback.config;
     personaMd = fallback.markdown;
-    console.log(`  ✗ 人格反推失败（${(error as Error).message.slice(0, 80)}）—— 回退 persona-gen 随机人格。`);
+    console.log(`  ✗ 人格反推失败（${(error as Error).message.slice(0, 80)}）—— 回退人格模块的随机人格。`);
   }
 
   // ── 2. behavior（纯测量，不调 LLM）
