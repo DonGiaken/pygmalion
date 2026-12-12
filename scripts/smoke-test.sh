@@ -449,33 +449,52 @@ else
   bad "拿不到事实 id，无法测试删除"
 fi
 
-# ★ 像（Avatar）：记忆容器 + 人格选择 —— 同一像内换人格，记忆连贯
+# ★ 像（Avatar）两条要求：
+#   1. 同一个像内切换人格 → 记忆不换（连贯）
+#   2. 新建像 → 人格和记忆都独立
 AVATARS_JSON="$(curl -s "http://127.0.0.1:$WEB_PORT/api/avatars")"
 echo "$AVATARS_JSON" | grep -q '"avatars"' && ok "像列表接口正常" || bad "像列表接口正常" "$(echo "$AVATARS_JSON" | head -c 120)"
 
-CODE="$(curl -s -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:$WEB_PORT/api/avatars/create" \
-  -H 'Content-Type: application/json' -d '{"name":"测试像"}')"
-check "新增像返回 200" "$CODE" "200"
-
-# 第二个备用人格（加进默认像，用来测"像内换人格"）
-ALT_PERSONA="_smoke_alt"
-ALT_DIR="$TEST_DATA_ROOT/personas/$ALT_PERSONA"
-rm -rf "$ALT_DIR"
-node --experimental-strip-types src/new-persona.ts "$ALT_PERSONA" --seed=9 --force > /dev/null 2>&1
-CODE="$(curl -s -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:$WEB_PORT/api/avatars/add-persona" \
-  -H 'Content-Type: application/json' -d "{\"personaId\":\"$ALT_PERSONA\"}")"
-check "把备用人格挂进当前像" "$CODE" "200"
-
-# 往当前像里留一条记忆（异步抽取，轮询等它落盘）
+# 先往默认像里留一条记忆（异步抽取，轮询等它落盘）
 curl -s -o /dev/null -X POST "http://127.0.0.1:$WEB_PORT/api/send" \
   -H 'Content-Type: application/json' -d '{"text":"我叫Giaken，养了一只叫团子的猫"}'
 for _ in $(seq 1 60); do
   curl -s "http://127.0.0.1:$WEB_PORT/api/state" | grep -q "团子" && break
   sleep 0.25
 done
-curl -s "http://127.0.0.1:$WEB_PORT/api/state" | grep -q "团子" && ok "换人格前像里有记忆（团子）" || bad "换人格前像里有记忆" "state 里没有团子"
+curl -s "http://127.0.0.1:$WEB_PORT/api/state" | grep -q "团子" && ok "默认像里有记忆（团子）" || bad "默认像里有记忆" "state 里没有团子"
 
-# 切换人格（同像）：记忆必须还在
+# 要求 2：新增像 —— 运行进程必须真切换过去，记忆是全新的（没有旧像的团子）
+CREATE_JSON="$(curl -s -X POST "http://127.0.0.1:$WEB_PORT/api/avatars/create" \
+  -H 'Content-Type: application/json' -d '{"name":"测试像"}')"
+echo "$CREATE_JSON" | grep -q '"ok":true' && ok "新增像返回 ok" || bad "新增像返回 ok" "$(echo "$CREATE_JSON" | head -c 120)"
+NEW_AVATAR_ID="$(echo "$CREATE_JSON" | python3 -c "import json,sys;print(json.load(sys.stdin).get('avatarId',''))")"
+for _ in $(seq 1 60); do
+  ST="$(curl -s "http://127.0.0.1:$WEB_PORT/api/state")"
+  echo "$ST" | grep -q "团子" || break
+  sleep 0.25
+done
+echo "$ST" | grep -q "团子" && bad "新像记忆独立（旧像的团子不该在）" "state 里有团子" || ok "新像记忆独立（旧像的团子不在）"
+
+# 切回默认像：旧像的记忆必须还在（两个像互不污染）
+CODE="$(curl -s -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:$WEB_PORT/api/avatars/switch" \
+  -H 'Content-Type: application/json' -d "{\"avatarId\":\"$SMOKE_PERSONA\",\"personaId\":\"$SMOKE_PERSONA\"}")"
+check "切回默认像返回 200" "$CODE" "200"
+for _ in $(seq 1 60); do
+  curl -s "http://127.0.0.1:$WEB_PORT/api/state" | grep -q "团子" && break
+  sleep 0.25
+done
+curl -s "http://127.0.0.1:$WEB_PORT/api/state" | grep -q "团子" && ok "切回后旧像记忆还在（像间独立）" || bad "切回后旧像记忆还在" "state 里没有团子"
+
+# 要求 1：同一个像内切换人格 —— 记忆必须连贯
+ALT_PERSONA="_smoke_alt"
+ALT_DIR="$TEST_DATA_ROOT/personas/$ALT_PERSONA"
+rm -rf "$ALT_DIR"
+node --experimental-strip-types src/new-persona.ts "$ALT_PERSONA" --seed=9 --force > /dev/null 2>&1
+CODE="$(curl -s -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:$WEB_PORT/api/avatars/add-persona" \
+  -H 'Content-Type: application/json' -d "{\"personaId\":\"$ALT_PERSONA\"}")"
+check "把备用人格挂进默认像" "$CODE" "200"
+
 CODE="$(curl -s -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:$WEB_PORT/api/avatars/switch" \
   -H 'Content-Type: application/json' -d "{\"personaId\":\"$ALT_PERSONA\"}")"
 check "像内切换人格返回 200" "$CODE" "200"

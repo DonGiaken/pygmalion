@@ -1409,6 +1409,21 @@ const server = createServer((req, res) => {
         syncPersonaFromDisk(id);
         createAvatarRow(id, name, [id], id);
         setCurrentAvatarId(id);
+        // ★ 关键：不能只写注册表 —— 必须把**运行中的进程**也切到新像，
+        //   否则页面刷新后还在跟旧像说话（记忆、人格都是旧的）。
+        enqueueTurn(async () => {
+          const old = session;
+          await old.flush();
+          sessions.delete(`${currentAvatar.id}:${currentAvatar.currentPersona}`);
+          currentAvatar.id = id;
+          currentAvatar.name = name;
+          currentAvatar.currentPersona = id;
+          currentAvatar.personas.length = 0;
+          currentAvatar.personas.push(id);
+          session = sessionFor(id, id);
+          session.rebaselineMood();
+          console.log(`[pygmalion] 新建像「${name}」（${id}）：人格与记忆全新独立`);
+        });
         json(res, 200, { ok: true, avatarId: id, personaId: id, displayName: config.displayName ?? id });
       } catch (error) {
         json(res, 400, { error: (error as Error).message });
