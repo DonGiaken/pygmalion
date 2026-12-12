@@ -959,7 +959,7 @@ export class Session {
     //   提示词里写长度没用，必须在生成后检查并补救。只重试一次，避免拖长延迟。
     if (sample.sentenceChars >= 40 && reply.trim().length < sample.sentenceChars * 0.6) {
       try {
-        reply = await chat(this.llm, [
+        const retry = await chat(this.llm, [
           { role: "system", content: identityBlock },
           {
             role: "system",
@@ -970,6 +970,15 @@ export class Session {
           },
           ...this.messages,
         ]);
+        // ★ 重试只准"换得更好"：空回复/比原来更短 = 重试失败，保留原来的。
+        //   实测事故：目标 90 字、首答 41 字，重试返回空 → 原回复被丢弃、
+        //   这一轮什么都没发出去（用户看到的是"她没回"）。
+        if (retry.trim().length > reply.trim().length) {
+          traceEvent("retry-replaced", { from: reply.trim().length, to: retry.trim().length });
+          reply = retry;
+        } else {
+          traceEvent("retry-kept", { kept: reply.trim().length, retry: retry.trim().length });
+        }
       } catch {
         /* 重试失败就用原来的 */
       }
