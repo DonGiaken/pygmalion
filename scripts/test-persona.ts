@@ -18,6 +18,7 @@
 import {
   bandsOf,
   generatePersonaConfig,
+  mbtiToTraits,
   renderPersonaMarkdown,
   typeLabelOf,
 } from "../src/persona/index.ts";
@@ -113,6 +114,19 @@ console.log("\n── 类型标签 ──");
   const lo: Traits = { extraversion: 20, openness: 20, agreeableness: 20, conscientiousness: 20 };
   eq("高分 → ENFJ", typeLabelOf(hi), "ENFJ");
   eq("低分 → ISTP", typeLabelOf(lo), "ISTP");
+
+  // ★ MBTI ↔ 大五联动：字母给典型分，两者不能打架
+  eq("ENFJ → 四个维度都是高分典型值", mbtiToTraits("ENFJ"), {
+    extraversion: 67, openness: 67, agreeableness: 67, conscientiousness: 67,
+  });
+  eq("小写也认，ISTP → 低分典型值", mbtiToTraits("istp"), {
+    extraversion: 33, openness: 33, agreeableness: 33, conscientiousness: 33,
+  });
+  eq("维度错位拒绝（E 不能出现在开放位）", mbtiToTraits("EEEE"), null);
+  eq("长度不对拒绝", mbtiToTraits("ENF"), null);
+  eq("非法字符拒绝", mbtiToTraits("ENFX"), null);
+  // 关键守卫：外向性几乎为 0 的人不可能是 E
+  eq("外向 1 分 → I", typeLabelOf({ ...hi, extraversion: 1 })[0], "I");
   // 标签必须是四个字母、取值合法
   const valid = /^[EI][SN][TF][JP]$/;
   let invalid = 0;

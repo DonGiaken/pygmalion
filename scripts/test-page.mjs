@@ -118,6 +118,12 @@ function boot(search = "") {
     },
     createDocumentFragment: () => new El("fragment"),
     querySelector: () => new El("div"),
+    // 按 data-k 属性过滤，模拟真实 DOM 的选择器行为
+    querySelectorAll: (sel) => {
+      const m = /data-k="([^"]+)"/.exec(String(sel));
+      const k = m ? m[1] : null;
+      return (state.qsa ?? []).filter((el) => !k || el.dataset?.k === k);
+    },
     body: new El("body"),
     addEventListener() {},
   };
@@ -128,6 +134,7 @@ function boot(search = "") {
     since: { messages: [], typing: false, problem: null },
     urls: [],
     created,
+    qsa: [],
     avatars: { current: null, avatars: [] },
   };
   const posts = [];
@@ -545,6 +552,52 @@ console.log("\n── 自定义人设：自己选设定并保存 ──");
     if (up && up.id === "virgo" && up.name === "Virgo 2.0") ok("改设定发到 personas/update");
     else bad("改设定发到 personas/update", JSON.stringify(up));
   }
+}
+
+console.log("\n── MBTI 与大五联动 ──");
+{
+  const b = boot();
+  // 8 个字母按钮（4 维 × 2 字母），桩子 querySelectorAll 返回它们
+  const dims = [
+    ["extraversion", "E", "I"],
+    ["openness", "N", "S"],
+    ["agreeableness", "F", "T"],
+    ["conscientiousness", "J", "P"],
+  ];
+  const letterBtns = [];
+  for (const [k, hi, lo] of dims) {
+    for (const l of [hi, lo]) {
+      const btn = new El("button");
+      btn.dataset = { k, l };
+      letterBtns.push(btn);
+    }
+  }
+  b.state.qsa = letterBtns;
+  new Function(b.js)();
+  await new Promise((r) => setTimeout(r, 50));
+
+  for (const fn of b.inputs.openCustomBtn.handlers["click"] || []) await fn();
+
+  // 滑杆拉到 20（外向性几乎为 0）→ 字母必须是 I，不可能是 E
+  b.inputs.cfEx.value = 20;
+  for (const fn of b.inputs.cfEx.handlers["input"] || []) await fn();
+  const eBtn = letterBtns.find((x) => x.dataset.l === "E");
+  const iBtn = letterBtns.find((x) => x.dataset.l === "I");
+  if (iBtn.classList.contains("on") && !eBtn.classList.contains("on")) ok("外向 0 分 → I 人（E 不可能）");
+  else bad("外向 0 分 → I 人", "高亮错了");
+
+  // 点 E → 滑杆落到典型分 67
+  for (const fn of eBtn.handlers["click"] || []) await fn();
+  if (Number(b.inputs.cfEx.value) === 67 && eBtn.classList.contains("on")) ok("选 E → 外向典型分 67");
+  else bad("选 E → 外向典型分 67", `value=${b.inputs.cfEx.value}`);
+
+  // 保存时带 mbti 四字母
+  b.inputs.cfName.value = "联动测试";
+  for (const fn of b.inputs.cfSave.handlers["click"] || []) await fn();
+  await new Promise((r) => setTimeout(r, 20));
+  const cu = b.posts.find((p) => p.__avatarPost === "api/personas/custom");
+  if (cu && cu.mbti && cu.mbti[0] === "E" && cu.traits.extraversion === 67) ok("保存带 mbti 且与分数一致");
+  else bad("保存带 mbti 且与分数一致", JSON.stringify(cu));
 }
 
 console.log("\n── 图片：选图立刻显示并上传 ──");

@@ -12,6 +12,7 @@ export {
   bandsOf,
   generatePersona,
   generatePersonaConfig,
+  mbtiToTraits,
   moodBaselineOf,
   renderPersonaMarkdown,
   typeLabelOf,

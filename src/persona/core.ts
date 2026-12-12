@@ -56,6 +56,62 @@ export function typeLabelOf(traits: Traits): string {
   ).join("");
 }
 
+// ---------------------------------------------------------------- MBTI ↔ 大五
+
+/**
+ * MBTI 四字母 ↔ 大五的对应（与 DIMENSIONS 同一张表）：
+ *   E/I ↔ 外向性，N/S ↔ 开放性，F/T ↔ 宜人性，J/P ↔ 尽责性。
+ *
+ * ★ 两者不能独立：E 人外向性一定高，I 人一定低。
+ *   字母给的是"该维度的典型分"（高=67，落在 moderate 档 60-75；
+ *   低=33，落在 moderate 档 25-40），而大五滑杆 ↔ 字母的边界
+ *   与 typeLabelOf 一致（≥50 取高字母）。
+ */
+const LETTER_DIMS: Array<[string, string, TraitKey]> = [
+  ["E", "I", "extraversion"],
+  ["N", "S", "openness"],
+  ["F", "T", "agreeableness"],
+  ["J", "P", "conscientiousness"],
+];
+const LETTER_SCORE: Record<string, number> = {
+  E: 67, I: 33, N: 67, S: 33, F: 67, T: 33, J: 67, P: 33,
+};
+
+/** 四字母（如 "ENFJ"）→ 大五典型分。字母不属于该维度时返回 null。 */
+export function mbtiToTraits(label: string): Traits | null {
+  const t = label.trim().toUpperCase();
+  if (t.length !== 4) return null;
+  const traits: Partial<Traits> = {};
+  for (let i = 0; i < 4; i++) {
+    const [hi, lo, key] = LETTER_DIMS[i]!;
+    const ch = t[i]!;
+    if (ch !== hi && ch !== lo) return null;
+    traits[key] = LETTER_SCORE[ch]!;
+  }
+  return traits as Traits;
+}
+
+/** 大五分 → 该维度的 MBTI 字母（与 typeLabelOf 同一条 50 分界线） */
+export function letterOf(key: TraitKey, score: number): string {
+  const dim = LETTER_DIMS.find(([, , k]) => k === key)!;
+  return score >= 50 ? dim[0] : dim[1];
+}
+
+/** 供前端渲染：每个维度的两个字母与中文名（顺序 = MBTI 顺序） */
+export function mbtiDimensions(): Array<{
+  key: TraitKey;
+  label: string;
+  high: string;
+  low: string;
+}> {
+  return LETTER_DIMS.map(([high, low, key]) => ({
+    key,
+    label: DIMENSIONS.find((d) => d.key === key)?.label ?? key,
+    high,
+    low,
+  }));
+}
+
 // ---------------------------------------------------------------- 共享公式
 
 /**

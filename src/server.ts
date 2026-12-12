@@ -48,7 +48,7 @@ import {
   setAvatarCurrent,
   setCurrentAvatarId,
 } from "./registry.ts";
-import { generatePersona, renderPersonaMarkdown } from "./persona/index.ts";
+import { generatePersona, mbtiToTraits, renderPersonaMarkdown, typeLabelOf } from "./persona/index.ts";
 import type { PersonaConfig } from "./persona/types.ts";
 import {
   Session,
@@ -1369,7 +1369,7 @@ const server = createServer((req, res) => {
           return Number.isFinite(num) ? Math.max(0, Math.min(100, Math.round(num))) : d;
         };
         const rawTraits = (body.traits ?? {}) as Record<string, unknown>;
-        const traits = {
+        let traits = {
           extraversion: clampT(rawTraits.extraversion, 50),
           openness: clampT(rawTraits.openness, 50),
           agreeableness: clampT(rawTraits.agreeableness, 50),
@@ -1381,7 +1381,25 @@ const server = createServer((req, res) => {
         const moodBaseline = Number.isFinite(moodRaw)
           ? Math.max(-1, Math.min(1, moodRaw))
           : 0.1;
-        const typeLabel = String(body.typeLabel ?? "").trim().slice(0, 16) || undefined;
+        let typeLabel = String(body.typeLabel ?? "").trim().slice(0, 16) || undefined;
+
+        // ★ MBTI 与大五联动：给了四字母就按对应关系定分数，不允许两者打架
+        //   （E 人外向性不可能为 0 —— 字母 → 典型分 67/33，标签固定为该字母）。
+        const mbti = typeof body.mbti === "string" ? body.mbti.trim().toUpperCase() : "";
+        if (mbti) {
+          const fromLetters = mbtiToTraits(mbti);
+          if (!fromLetters) {
+            json(res, 400, {
+              error: `不是合法的四字母：${mbti}（每位只能是对应维度的字母：E/I、N/S、F/T、J/P）`,
+            });
+            return;
+          }
+          traits = fromLetters;
+          typeLabel = mbti;
+        } else if (!typeLabel) {
+          // 没点 MBTI 也没写标签：按滑杆分数推四字母（同一张对应表）
+          typeLabel = typeLabelOf(traits);
+        }
 
         const config = {
           id,
@@ -1466,6 +1484,24 @@ const server = createServer((req, res) => {
           agreeableness: clampT(rawTraits.agreeableness, Number(cfg.traits?.agreeableness ?? 50)),
           conscientiousness: clampT(rawTraits.conscientiousness, Number(cfg.traits?.conscientiousness ?? 50)),
         };
+        // ★ MBTI 与大五联动：给了四字母就按对应关系定分数与标签
+        const mbti = typeof body.mbti === "string" ? body.mbti.trim().toUpperCase() : "";
+        if (mbti) {
+          const fromLetters = mbtiToTraits(mbti);
+          if (!fromLetters) {
+            json(res, 400, {
+              error: `不是合法的四字母：${mbti}（每位只能是对应维度的字母：E/I、N/S、F/T、J/P）`,
+            });
+            return;
+          }
+          cfg.traits = fromLetters;
+          cfg.typeLabel = mbti;
+        } else if (typeof body.typeLabel === "string" && body.typeLabel.trim()) {
+          cfg.typeLabel = body.typeLabel.trim().slice(0, 16);
+        } else {
+          // 没点 MBTI 也没写标签：按新滑杆分数推四字母
+          cfg.typeLabel = typeLabelOf(cfg.traits as PersonaConfig["traits"]);
+        }
         const moodRaw = Number(body.moodBaseline);
         if (Number.isFinite(moodRaw)) cfg.moodBaseline = Math.max(-1, Math.min(1, moodRaw));
         // 性格变了，旧的分档/大五推导全部作废，让 renderPersonaMarkdown 重算

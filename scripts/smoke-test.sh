@@ -537,6 +537,15 @@ UPDATE_JSON="$(curl -s -X POST "http://127.0.0.1:$WEB_PORT/api/personas/update" 
   -d "{\"id\":\"$CUSTOM_ID\",\"name\":\"自定义2\",\"chronotype\":\"morning\"}")"
 echo "$UPDATE_JSON" | grep -q '"displayName":"自定义2"' && ok "改设定生效（改名）" || bad "改设定生效（改名）" "$(echo "$UPDATE_JSON" | head -c 200)"
 echo "$UPDATE_JSON" | grep -q '"chronotype":"晨型"' && ok "改设定生效（作息）" || bad "改设定生效（作息）" "$(echo "$UPDATE_JSON" | head -c 200)"
+
+# MBTI 与大五联动：字母 → 典型分；两者不可能打架
+MBTI_JSON="$(curl -s -X POST "http://127.0.0.1:$WEB_PORT/api/personas/custom" \
+  -H 'Content-Type: application/json' -d '{"name":"MBTI型","mbti":"ENFJ"}')"
+echo "$MBTI_JSON" | grep -q '"typeLabel":"ENFJ"' && ok "MBTI 字母成为类型标签" || bad "MBTI 字母成为类型标签" "$(echo "$MBTI_JSON" | head -c 200)"
+echo "$MBTI_JSON" | grep -q '"extraversion":67' && ok "E → 外向典型分 67" || bad "E → 外向典型分 67" "$(echo "$MBTI_JSON" | head -c 200)"
+CODE="$(curl -s -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:$WEB_PORT/api/personas/custom" \
+  -H 'Content-Type: application/json' -d '{"name":"坏字母","mbti":"EEEE"}')"
+check "维度错位的四字母被拒绝" "$CODE" "400"
 rm -rf "$ALT_DIR"
 
 kill $WEB_PID 2>/dev/null

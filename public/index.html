@@ -300,6 +300,14 @@
   #customForm input[type="range"] { flex: 1 1 auto; }
   #customForm .v { flex: 0 0 34px; font-size: 11px; color: var(--text-dim); font-variant-numeric: tabular-nums; text-align: right; }
   #customForm textarea { resize: vertical; font: inherit; }
+  /* ── MBTI 四字母开关（与大五滑杆联动）── */
+  .mbti-toggles { display: flex; gap: 6px; flex: 1 1 auto; }
+  .mbti-toggles .pair { display: flex; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; }
+  .mbti-toggles .pair button {
+    background: var(--bubble); border: none; color: var(--text);
+    padding: 5px 9px; font-size: 12px; cursor: pointer;
+  }
+  .mbti-toggles .pair button.on { background: var(--accent); color: #14121a; font-weight: 700; }
 </style>
 </head>
 <body>
@@ -330,7 +338,16 @@
     </div>
     <div class="form-row">
       <label>类型标签</label>
-      <input id="cfType" placeholder="如：细腻型 / 理智型（可留空）" maxlength="16">
+      <input id="cfType" placeholder="留空 = 用 MBTI 四字母" maxlength="16">
+    </div>
+    <div class="form-row">
+      <label>MBTI</label>
+      <div class="mbti-toggles">
+        <div class="pair"><button data-k="extraversion" data-l="E">E</button><button data-k="extraversion" data-l="I">I</button></div>
+        <div class="pair"><button data-k="openness" data-l="N">N</button><button data-k="openness" data-l="S">S</button></div>
+        <div class="pair"><button data-k="agreeableness" data-l="F">F</button><button data-k="agreeableness" data-l="T">T</button></div>
+        <div class="pair"><button data-k="conscientiousness" data-l="J">J</button><button data-k="conscientiousness" data-l="P">P</button></div>
+      </div>
     </div>
     <div class="form-row">
       <label>作息</label>
@@ -908,11 +925,53 @@ setInterval(poll, 1000);
     const customForm = document.getElementById("customForm");
     const cf = (id) => document.getElementById(id);
     let editingId = null;   // null = 新建；有值 = 改这个人格
+    let mbtiTouched = false; // 用户点过字母 → mbti 作为权威；否则只按滑杆
+
+    // MBTI 四字母 ↔ 大五滑杆联动：
+    //   E/I=外向 N/S=开放 F/T=宜人 J/P=尽责；字母给典型分（高 67 / 低 33），
+    //   滑杆动则字母按 50 分界线跟着变 —— 两者不可能打架。
+    const DIMS = [
+      { key: "extraversion", high: "E", low: "I", el: "cfEx", vel: "cfExV" },
+      { key: "openness", high: "N", low: "S", el: "cfOpen", vel: "cfOpenV" },
+      { key: "agreeableness", high: "F", low: "T", el: "cfAgr", vel: "cfAgrV" },
+      { key: "conscientiousness", high: "J", low: "P", el: "cfCon", vel: "cfConV" },
+    ];
+
+    function refreshMbtiLetters() {
+      for (const d of DIMS) {
+        const score = Number(cf(d.el).value);
+        const letter = score >= 50 ? d.high : d.low;
+        for (const btn of document.querySelectorAll(`.mbti-toggles button[data-k="${d.key}"]`)) {
+          btn.classList.toggle("on", btn.dataset.l === letter);
+        }
+      }
+    }
+
+    function setDim(key, score) {
+      const d = DIMS.find((x) => x.key === key);
+      if (!d) return;
+      cf(d.el).value = score;
+      cf(d.vel).textContent = score;
+      refreshMbtiLetters();
+    }
+
+    for (const btn of document.querySelectorAll(".mbti-toggles button")) {
+      btn.addEventListener("click", () => {
+        // 点字母 = 选 MBTI：该维度滑杆落到典型分（高 67 / 低 33）
+        const d = DIMS.find((x) => x.key === btn.dataset.k);
+        if (!d) return;
+        mbtiTouched = true;
+        setDim(d.key, btn.dataset.l === d.high ? 67 : 33);
+      });
+    }
 
     function openCustomForm(p) {
       editingId = p ? p.id : null;
+      mbtiTouched = false;
       cf("cfName").value = p ? p.displayName : "";
-      cf("cfType").value = p ? (p.typeLabel || "") : "";
+      // 类型标签：有现成四字母就用它，否则留空（保存时按滑杆重推）
+      const label = p ? (p.typeLabel || "") : "";
+      cf("cfType").value = /^[EINSTFJP]{4}$/.test(label.trim()) ? "" : label;
       cf("cfChrono").value = p && p.chronotype === "夜型" ? "night" : "morning";
       const setRange = (rid, vid, v) => {
         cf(rid).value = v ?? 50;
@@ -929,7 +988,7 @@ setInterval(poll, 1000);
       cf("cfDesc").value = "";
       cf("cfSaveAsAvatar").style.display = editingId ? "none" : "";
       customForm.style.display = "block";
-      personaList.scrollIntoView?.();
+      refreshMbtiLetters();
     }
 
     for (const [rid, vid, scale] of [
@@ -943,11 +1002,15 @@ setInterval(poll, 1000);
         cf(vid).textContent = scale === 0.01
           ? (Number(cf(rid).value) / 100).toFixed(2)
           : String(cf(rid).value);
+        refreshMbtiLetters();
       });
     }
 
     function collectForm() {
-      return {
+      const letters = DIMS.map((d) =>
+        Number(cf(d.el).value) >= 50 ? d.high : d.low,
+      ).join("");
+      const data = {
         name: cf("cfName").value.trim(),
         typeLabel: cf("cfType").value.trim(),
         chronotype: cf("cfChrono").value === "night" ? "night" : "morning",
@@ -960,6 +1023,10 @@ setInterval(poll, 1000);
         moodBaseline: Number(cf("cfMood").value) / 100,
         description: cf("cfDesc").value.trim(),
       };
+      // ★ 只有用户明确点过字母才把 mbti 当权威提交；
+      //   否则只交滑杆分数，由服务端按同一分界线推字母。
+      if (mbtiTouched) data.mbti = letters;
+      return data;
     }
 
     async function saveCustom(asAvatar) {
