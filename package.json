@@ -22,7 +22,7 @@
     "calibrate": "node --no-warnings --env-file-if-exists=.env --experimental-strip-types scripts/calibrate-thresholds.ts",
     "data:backup": "node --no-warnings --env-file-if-exists=.env --experimental-strip-types scripts/data-backup.ts",
     "data:audit": "node --no-warnings --env-file-if-exists=.env --experimental-strip-types scripts/data-audit.ts",
-    "data:rebuild": "node --no-warnings --env-file=.env --experimental-strip-types scripts/data-rebuild.ts"
+    "data:rebuild": "node --no-warnings --experimental-strip-types scripts/data-rebuild.ts"
   },
   "devDependencies": {
     "@types/node": "^22.10.2",

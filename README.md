@@ -4,7 +4,7 @@
 
 情感陪伴型机器人。**长期关系型**，单用户。记忆以 SurrealDB 为唯一主库，默认 Docker 部署在自己的服务器上、显式绑定宿主机 `./data/surrealdb/` 目录，不需云账号或手动 token；聊天记录/人格注册表仍使用 SQLite。
 
-> **记忆存储已切换**：不再提供 SQLite 记忆回退或可选投影。已有数据必须显式迁移，见[部署与迁移指南](<docs/memory-surreal-migration.md>)。本次开发没有读取或迁移真实数据。
+> **记忆存储已切换**：已有记忆从聊天记录重新生成，不再要求导入旧记忆 SQLite。每条聊天消息先保存，模型只评定初始 `strength`，不决定是否记住；原 Qwen embedding 配置继续使用。见[部署与聊天重建指南](<docs/memory-surreal-migration.md>)。开发测试不读取真实聊天或调用真实模型。
 
 > 想先看现状？读 [docs/STATUS.md](docs/STATUS.md) —— 一页读完，数字、边界、已知缺陷。
 > 想知道卡在哪？读 [docs/DECISIONS.md](docs/DECISIONS.md) —— 需要你拍板的事。
@@ -36,13 +36,13 @@
 ```bash
 cp .env.example .env     # 首次配置；已有 .env 不要覆盖。填写 LLM、Web 登录和 NGINX_NETWORK
 sh deploy/init-memory.sh # 自动生成本机数据库密码，无需 token
-# 已有记忆先按下面的迁移指南停写、备份、预检、显式导入；不要直接启动空目标
-# 全新部署，或完成迁移后：
+# 已有聊天记录先按下面指南停写、备份并重建记忆；不需要找旧记忆 SQLite
+# 全新部署，或完成聊天重建后：
 docker compose up -d --build
 # 网页版 → http://127.0.0.1:8791（nginx 仍反代 pygmalion:8787）
 ```
 
-[完整部署](<docs/deploy.md>) · [已有 SQLite 记忆的一组迁移命令](<docs/memory-surreal-migration.md#0-本机-docker服务器上直接用这一套>)。数据库在同机 Docker 私有网络中，不发布端口。存储挂载为 `./data/surrealdb:/data`，实际文件在宿主机 `data/surrealdb/memory/`；删除/重建容器、`down -v` 都不删除这个绑定目录，但不能手动删除它。停库后连同凭据一起备份，不能热拷数据库文件。已运行上一版命名卷部署的，先按[转移说明](<docs/memory-surreal-migration.md#从上一版命名卷转移仅已运行过旧-compose-时需要>)复制旧数据，不要直接启动空目录。
+[完整部署](<docs/deploy.md>) · [已有聊天记录的一组重建命令](<docs/memory-surreal-migration.md#0-本机-docker服务器上直接用这一套>)。数据库在同机 Docker 私有网络中，不发布端口。存储挂载为 `./data/surrealdb:/data`，实际文件在宿主机 `data/surrealdb/memory/`；删除/重建容器、`down -v` 都不删除这个绑定目录，但不能手动删除它。停库后连同凭据一起备份，不能热拷数据库文件。已运行上一版命名卷部署的，先按[转移说明](<docs/memory-surreal-migration.md#从上一版命名卷转移仅已运行过旧-compose-时需要>)复制旧数据，不要直接启动空目录。
 
 自行部署数据库并在宿主机配置连接的开发模式仍可使用 `pnpm install && pnpm web` 或命令行版 `pnpm chat`；USER/PASSWORD 与 TOKEN 二选一。它不会自动连接未发布端口的 Compose 数据库。
 
@@ -69,7 +69,7 @@ tail -f logs/llm.log
 - 关掉：把 `LLM_TRACE` 删掉或改成 `0`，再 `docker compose restart`。
 
 每个请求 / 响应各一行，`event` 是 `req`（发出去）/ `res`（模型原文）/ `err`（报错）；
-`kind` 标明用途：`chat-main` 主对话、`extract` 记忆抽取、`afterthought` 余念、
+`kind` 标明用途：`chat-main` 主对话、`extract` 记忆评分（兼容旧抽取）、`afterthought` 余念、
 `narrative` 自我描述重算。
 
 - **永远不含 `Authorization`**——API key 不会落盘。
@@ -112,7 +112,7 @@ PYGMALION_PORT=8788 pnpm web
 
 ```bash
 pnpm typecheck
-pnpm test:memory                # 9 个隔离套件，无真实凭证/服务
+pnpm test:memory                # 隔离套件，无真实凭证/服务，含全消息记忆与聊天重建
 pnpm test:memory:integration    # 显式可选：一次性 Docker SurrealDB 4.0.2 协议验证
 pnpm test:memory:local-integration # 显式可选：隔离 Compose、本机账号/迁移/宿主机目录持久性
 ```
@@ -175,7 +175,7 @@ docs/                          设计文档（讨论结论的封存）
 
 prompts/                       提示词（数据，不是代码）
   expression.md                表达基准：频率规格 + 硬约束
-  extract.md                   记忆抽取器
+  extract.md                   消息记忆初始强度评分器
   self-narrative.md            自我描述
 
 public/

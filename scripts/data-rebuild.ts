@@ -1,208 +1,159 @@
 /**
- * 从只读 chatlog 重放抽取到新的 SurrealDB staging owner；绝不清空现有记忆。
+ * Replay visible chatlog messages into the SAME owner the application uses.
+ * No legacy memory import, backup subprocess, clearing, staging, or owner switch.
  *
- * 用法：
- *   data-rebuild.ts --persona=virgo --target=virgo_rebuild_2026       # dry-run
- *   data-rebuild.ts --persona=virgo --target=virgo_rebuild_2026 --yes # 先备份源，再抽取
- *   data-rebuild.ts --persona=virgo --target=virgo_rebuild_2026 --yes --resume
- * 可选 --noise=off、--limit=N。--fresh 不再支持：从头重放请换新的 --target。
+ * Offline, read-only default (does not load .env or inspect the memory target):
+ *   node --experimental-strip-types scripts/data-rebuild.ts --persona=virgo
+ * Writes require the operator to stop all chatlog/owner writers first:
+ *   node --env-file=.env --experimental-strip-types scripts/data-rebuild.ts --persona=virgo --yes --source-stopped
  *
- * target 是 data/personas/<target>/memory 对应的独立仓库 owner，不自动注册/切换人格。
- * 初次运行要求本地与远端目标均为空；--resume 只接受匹配的源、owner、输入及仓库 revision。
- * 本脚本不自动导入旧 SQLite、不重嵌入原始旧库、不执行远端删除。
- * 重建完成后人工审计 staging，再用显式 owner 迁移/导入工具安排切换。
+ * --avatar=ID is only needed when the app's selected persona uses another avatar
+ * as its owner/source bot. Default owner/source handle is --persona; observer and
+ * memory scope always remain persona / persona:conversationId, as in Session.
+ *
+ * --limit=N bounds eligible source messages, NOT newly inserted records. After a
+ * limited run, use a larger limit or omit it. --resume is an optional explanatory
+ * alias: every rerun starts the read cursor at zero and the shared message API
+ * deduplicates authoritative chatlog message IDs. There is no fragile local
+ * checkpoint, and no second strength rating after persisted pending/failure.
+ * Existing old semantic memories are neither removed nor converted.
+ *
+ * The reader is paged; MemoryStore still loads the full owner's cache. This is
+ * NOT a claim of constant-memory rebuild overall. No content is printed.
  */
-import { spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import { resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+import { ChatRebuildReader, MIRROR_CONVERSATION_ID, type RebuildMessage } from "../src/chatlog/rebuild-reader.ts";
+import { chatlogPath, personaMemoryDir } from "../src/paths.ts";
 
-import { caresFromFacts, loadAffect, saveAffect } from "../src/affect.ts";
-import { Extractor } from "../src/extract.ts";
-import { readLlmConfig } from "../src/llm.ts";
-import { MemoryStore, type NewFactInput } from "../src/memory.ts";
-import { createMemoryRepository } from "../src/memory/surreal.ts";
-import type { MemoryRepository, MemorySnapshot } from "../src/memory/repository.ts";
-import { chatlogPath, dataRoot, personaMemoryDir, PROJECT_ROOT } from "../src/paths.ts";
-import { resolveDefaultPersonaId } from "../src/registry.ts";
-
-const NOISE = /排队测试|连发测试|立即显示测试|隧道测试|本地测试|冒烟|mock|测试-/;
-interface Turn { seq: number; userText: string; agentText: string; atMs: number; }
-interface RebuildState {
-  version: 1;
-  sourcePersona: string;
-  targetOwner: string;
-  inputHash: string;
-  revision: number;
-  lastSeq: number;
-  turns: number;
-  updatedAt: string;
+export class RebuildCliError extends Error {}
+export interface RebuildOptions {
+  persona: string;
+  avatar: string;
+  yes: boolean;
+  sourceStopped: boolean;
+  resume: boolean;
+  limit: number;
 }
 
-/** 只读完整聊天快照，不通过 ChatLog.open 建库，也不只取最后 1000 条。 */
-function collectTurns(persona: string): Turn[] {
-  const db = new DatabaseSync(chatlogPath(), { readOnly: true });
-  try {
-    db.exec("BEGIN");
-    const people = db.prepare("SELECT id, handle FROM participants").all() as Array<{ id: string; handle: string }>;
-    const userId = people.find((p) => p.handle === "chen")?.id;
-    const botId = people.find((p) => p.handle === persona)?.id;
-    if (!userId || !botId) throw new Error(`聊天记录中缺少 chen 或 ${persona}，请确认源人格`);
-    const messages = db.prepare(
-      "SELECT rowid seq, sender_id, content, created_at FROM messages " +
-      "WHERE conversation_id='main' AND deleted_at IS NULL ORDER BY rowid",
-    ).all() as Array<{ seq: number; sender_id: string; content: string; created_at: number }>;
-    const turns: Turn[] = [];
-    let current: Turn | null = null;
-    for (const message of messages) {
-      if (message.sender_id === userId) {
-        if (current) turns.push(current);
-        current = { seq: message.seq, userText: message.content, agentText: "", atMs: message.created_at };
-      } else if (message.sender_id === botId && current) {
-        current.agentText += (current.agentText ? "\n" : "") + message.content;
-      }
+export function parseRebuildArgs(args: readonly string[]): RebuildOptions {
+  const values = new Map<string, string>();
+  const flags = new Set<string>();
+  for (const arg of args) {
+    const match = /^--(persona|avatar|limit)=(.*)$/.exec(arg);
+    if (match) {
+      if (values.has(match[1]!)) throw new RebuildCliError("参数不能重复。");
+      values.set(match[1]!, match[2]!);
+    } else if (["--yes", "--source-stopped", "--resume"].includes(arg)) {
+      if (flags.has(arg)) throw new RebuildCliError("参数不能重复。");
+      flags.add(arg);
+    } else {
+      throw new RebuildCliError("不支持的参数。使用 --persona=ID [--avatar=ID] [--limit=N] [--yes --source-stopped] [--resume]；不再支持 staging/清空/噪音过滤参数。");
     }
-    if (current) turns.push(current);
-    return turns;
-  } finally { db.close(); }
+  }
+  const persona = values.get("persona");
+  const avatar = values.get("avatar") ?? persona;
+  if (!persona || !avatar || !/^[A-Za-z0-9_-]+$/.test(persona) || !/^[A-Za-z0-9_-]+$/.test(avatar)) {
+    throw new RebuildCliError("必须显式指定合法的 --persona=ID；可选 --avatar=ID 使用相同 id 格式。");
+  }
+  const rawLimit = values.get("limit");
+  const limit = rawLimit === undefined ? Infinity : Number(rawLimit);
+  if (rawLimit !== undefined && (!/^\d+$/.test(rawLimit) || !Number.isSafeInteger(limit) || limit < 1)) {
+    throw new RebuildCliError("--limit 必须是正整数。");
+  }
+  const yes = flags.has("--yes");
+  const sourceStopped = flags.has("--source-stopped");
+  if (yes && !sourceStopped) throw new RebuildCliError("写入必须同时提供 --yes --source-stopped；先停止应用和其它源/owner 写入者。");
+  return { persona, avatar, yes, sourceStopped, resume: flags.has("--resume"), limit };
 }
 
-async function main(): Promise<void> {
-  const arg = (name: string) => process.argv.find((a) => a.startsWith(`--${name}=`))?.slice(name.length + 3);
-  const yes = process.argv.includes("--yes");
-  const resume = process.argv.includes("--resume");
-  const noiseOn = !process.argv.includes("--noise=off");
-  const persona = arg("persona") ?? resolveDefaultPersonaId() ?? "virgo";
-  const target = arg("target");
-  if (!/^[A-Za-z0-9_-]+$/.test(persona) || (target !== undefined && !/^[A-Za-z0-9_-]+$/.test(target))) {
-    throw new Error("--persona / --target 必须是合法的人格 id");
-  }
-  if (process.argv.includes("--fresh")) throw new Error("--fresh 不会重置 SurrealDB；请指定新的 --target=ID 从头重建");
-  if (target === persona) throw new Error("--target 必须是新的 staging id，不能指向源人格");
-  if (yes && !target) throw new Error("写入必须显式指定 --target=新ID；禁止原地覆盖权威记忆");
-  const limit = arg("limit") === undefined ? Infinity : Number(arg("limit"));
-  if (limit !== Infinity && (!Number.isSafeInteger(limit) || limit < 1)) throw new Error("--limit 必须是正整数");
+export interface ReplaySummary {
+  completed: number;
+  created: number;
+  deduplicated: number;
+  ratingFallbacks: number;
+}
 
-  const turns = collectTurns(persona);
-  const inputHash = createHash("sha256").update(JSON.stringify({ turns, noiseOn, chatlog: resolve(chatlogPath()) })).digest("hex");
-  let state: RebuildState | null = null;
-  let memoryDir: string | null = null;
-  let statePath: string | null = null;
-  let repository: ReturnType<typeof createMemoryRepository> | null = null;
-  let stagingSnapshot: MemorySnapshot | null = null;
-  if (target) {
-    memoryDir = resolve(personaMemoryDir(target));
-    const targetPersonaDir = dirname(memoryDir);
-    const root = resolve(dataRoot());
-    // 同时排除路径穿越和已有父目录的符号链接，避免 staging 指回真实人格。
-    if (memoryDir !== resolve(root, "personas", target, "memory")) throw new Error("目标路径未通过验证");
-    for (const path of [join(root, "personas"), targetPersonaDir, memoryDir]) {
-      if (existsSync(path) && (lstatSync(path).isSymbolicLink() || realpathSync(path) !== resolve(path))) {
-        throw new Error(`拒绝使用符号链接/重定向目标：${path}`);
+/** Injectable boundary for offline interruption/resume tests; no local checkpoint. */
+export async function replayMessages(
+  messages: Iterable<RebuildMessage>,
+  planned: number,
+  remember: (message: RebuildMessage) => Promise<unknown>,
+  flush: () => Promise<void>,
+  log: (line: string) => void = console.log,
+): Promise<ReplaySummary> {
+  const summary: ReplaySummary = { completed: 0, created: 0, deduplicated: 0, ratingFallbacks: 0 };
+  for (const message of messages) {
+    // Always show progress BEFORE persistence/model work, not only afterwards.
+    log(`  #${message.seq} 开始 ${summary.completed + 1}/${planned} · ${message.role}`);
+    try {
+      const result = await remember(message);
+      // Serial backpressure: do not accumulate an unbounded embedding queue.
+      await flush();
+      const status = result !== null && typeof result === "object"
+        ? result as { created?: boolean; ratingFailed?: boolean } : {};
+      if (status.created === true) summary.created++;
+      if (status.created === false) summary.deduplicated++;
+      if (status.ratingFailed) {
+        summary.ratingFallbacks++;
+        log(`  #${message.seq} 警告：初始评分不可用；原文已保存，保留默认强度，不自动重复评分。`);
       }
+      summary.completed++;
+      log(`  #${message.seq} 完成 ${summary.completed}/${planned} · 新增 ${summary.created} · 已有 ${summary.deduplicated} · 评分回退 ${summary.ratingFallbacks}`);
+    } catch {
+      // Upstream exceptions may contain message text, HTTP bodies or credentials.
+      throw new RebuildCliError(`#${message.seq} 持久化/处理失败，立即停止，未跳过后续消息。修复后原命令重跑；已持久化消息按同一 ID 去重。`);
     }
-    statePath = join(memoryDir, ".data-rebuild.json");
-    repository = createMemoryRepository(memoryDir);
-    const snapshot = await repository.load();
-    stagingSnapshot = snapshot;
-    if (resume) {
-      if (!existsSync(statePath)) throw new Error("没有 staging 断点；不能对非空目标隐式续跑，请换新的 --target");
-      state = JSON.parse(readFileSync(statePath, "utf8")) as RebuildState;
-      if (state.version !== 1 || state.sourcePersona !== persona || state.targetOwner !== repository.storeId
-        || state.inputHash !== inputHash || state.revision !== snapshot.revision
-        || !Number.isSafeInteger(state.lastSeq) || state.lastSeq < 0 || !Number.isSafeInteger(state.turns) || state.turns < 0) {
-        throw new Error("断点与源/owner/输入/远端 revision 不一致；拒绝覆盖，请审计后选择新的 --target");
-      }
-    } else if (snapshot.records.length > 0 || snapshot.revision !== 0
-      || (existsSync(targetPersonaDir) && readdirSync(targetPersonaDir).length > 0)) {
-      throw new Error("目标本地目录或 SurrealDB owner 非空。选择新的 --target；仅匹配断点可用 --resume。删除目录不能重置远端记忆。");
-    }
-  } else if (resume) {
-    throw new Error("--resume 需要 --target=ID");
   }
-  let plan = turns.filter((turn) => turn.seq > (state?.lastSeq ?? 0));
-  const skipped = noiseOn ? plan.filter((turn) => NOISE.test(turn.userText)).length : 0;
-  if (noiseOn) plan = plan.filter((turn) => !NOISE.test(turn.userText));
-  plan = plan.slice(0, limit);
-  console.log(`\n记忆重建：${persona} → ${target ?? "（请指定新 --target）"}（${yes ? "写入 staging" : "DRY-RUN"}）`);
-  console.log(`  共 ${turns.length} 轮；过滤噪音 ${skipped} 轮；本次 ${plan.length} 轮`);
-  if (!yes) {
-    for (const turn of plan.slice(0, 10)) console.log(`  #${turn.seq} ${new Date(turn.atMs).toISOString()} ${turn.userText.slice(0, 40)}`);
-    console.log("确认后加 --yes --target=新ID；备份源后仅写 staging。不会自动切换 owner 或删除远端记忆。");
+  return summary;
+}
+
+export async function main(args = process.argv.slice(2)): Promise<void> {
+  if (args.length === 1 && args[0] === "--help") {
+    console.log("data-rebuild --persona=ID [--avatar=ID] [--limit=N] [--yes --source-stopped] [--resume]\n默认离线只读 dry-run。写入同一人格/像 owner；重跑按消息 ID 去重，不清空，不迁移旧记忆。\n--limit 限制从头扫描的合格消息数；继续有限重放请增大或去掉 limit。写入所需 .env 请仅在写入命令使用 Node --env-file=.env 加载。");
     return;
   }
-  if (!plan.length) { console.log("没有需要处理的轮次。"); return; }
-  if (!memoryDir || !statePath || !repository || !stagingSnapshot) throw new Error("缺少 staging 目标");
-
-  const backup = spawnSync(process.execPath, ["--experimental-strip-types", join(PROJECT_ROOT, "scripts/data-backup.ts"), `--persona=${persona}`], {
-    stdio: "inherit", env: process.env,
-  });
-  if (backup.status !== 0) throw new Error(`源备份失败，中止重建${backup.error ? `：${backup.error.message}` : ""}`);
-  const extractor = new Extractor(readLlmConfig());
-  mkdirSync(memoryDir, { recursive: true });
-  const targetRepository = repository;
-  const validatedSnapshot = stagingSnapshot;
-  let revision = validatedSnapshot.revision;
-  let firstLoad = true;
-  // 首次加载使用刚通过空目标/断点验证的快照，后续提交以其 revision 做 CAS。
-  // 预检与备份之间若有人写目标，不允许 load 悄悄接纳他人的新记忆再混入重建。
-  const stagingRepository: MemoryRepository = {
-    storeId: targetRepository.storeId,
-    async load() {
-      if (firstLoad) { firstLoad = false; return structuredClone(validatedSnapshot); }
-      const current = await targetRepository.load();
-      if (current.revision !== revision) throw new Error("staging 被其他写入者修改；停止，不自动混合记忆");
-      return current;
-    },
-    async commit(operation) {
-      revision = await targetRepository.commit(operation);
-      return revision;
-    },
-  };
-  const memory = new MemoryStore(memoryDir, undefined, undefined, stagingRepository);
-  await memory.load();
-  let completed = state?.turns ?? 0;
-  let lastSeq = state?.lastSeq ?? 0;
-  let added = 0;
-  let merged = 0;
-  const saveState = async (): Promise<void> => {
-    await memory.flushEmbeddings();
-    await stagingRepository.load(); // revision 与本进程最后确认的提交必须一致。
-    const next: RebuildState = {
-      version: 1, sourcePersona: persona, targetOwner: stagingRepository.storeId, inputHash,
-      revision, lastSeq, turns: completed, updatedAt: new Date().toISOString(),
-    };
-    writeFileSync(statePath!, JSON.stringify(next, null, 2) + "\n", "utf8");
-  };
-  await saveState();
-  for (const turn of plan) {
-    try {
-      const result = await extractor.extract(turn.userText, turn.agentText);
-      const sec = Math.floor(turn.atMs / 1000);
-      const inputs: NewFactInput[] = result.facts.map((fact) => ({ ...fact, createdAt: sec, updatedAt: sec }));
-      if (inputs.length) {
-        const result = await memory.addFacts(inputs);
-        added += result.added;
-        merged += result.merged;
-      }
-      completed++;
-      lastSeq = turn.seq;
-      await saveState();
-      console.log(`  #${turn.seq} · 累计 ${completed} 轮 · 新增 ${added} · 合并 ${merged}`);
-    } catch (error: unknown) {
-      throw new Error(`#${turn.seq} 失败，停止且不跳过此轮：${error instanceof Error ? error.message : String(error)}。检查断点后 --resume；revision 不匹配时请换新 target。`);
+  const options = parseRebuildArgs(args);
+  console.log(`记忆重建 ${options.yes ? "WRITE" : "DRY-RUN（离线只读）"} · persona=${options.persona} · owner=${options.avatar}`);
+  console.log("正在只读打开 chatlog 并固定 rowid 上界；尚未读取目标记忆或调用模型。");
+  let reader: ChatRebuildReader;
+  try { reader = new ChatRebuildReader(chatlogPath(), options.persona, options.avatar, 128, [MIRROR_CONVERSATION_ID]); }
+  catch { throw new RebuildCliError("无法只读打开源 chatlog 或找不到指定 persona/avatar 的 bot 参与者；未写入目标。"); }
+  try {
+    console.log(`源快照已固定 · rowid <= ${reader.upperWatermark}；正在统计可见消息。`);
+    const counts = reader.counts();
+    const planned = Math.min(counts.eligible, options.limit);
+    console.log(`总消息 ${counts.total} · 合格 ${counts.eligible} · 排除 ${counts.excluded} · 会话 ${counts.conversations} · 本次 ${planned}`);
+    console.log("范围：成员/实际参与会话；保留归档、问候、主动/仅助手消息及媒体文字；排除删除、system/event、系统发送者、空白内容及镜像功能会话。不读取媒体文件。");
+    if (options.resume) console.log("--resume：从头扫描，依赖权威消息 ID 幂等去重；不依赖本地断点，不重复评分。");
+    if (!options.yes) {
+      console.log("DRY-RUN 完成：未加载环境配置、未读取目标 owner、未发出网络请求、未写入任何数据。确认后停止源/目标写入者并加 --yes --source-stopped。");
+      return;
     }
+    if (planned === 0) { console.log("没有需要处理的可见消息；未打开目标。"); return; }
+
+    // Keep all env/config/network-capable modules strictly behind write consent.
+    console.log("正在加载应用同一 owner；只追加/去重，不清空、不导入旧 SQLite。目标缓存会加载完整 owner，非全流程常量内存。");
+    const [{ MemoryStore }, { Extractor }, { readLlmConfig }, { rememberChatMessage }] = await Promise.all([
+      import("../src/memory.ts"), import("../src/extract.ts"), import("../src/llm.ts"),
+      import("../src/conversation-memory.ts"),
+    ]);
+    const memory = new MemoryStore(personaMemoryDir(options.avatar));
+    const extractor = new Extractor(readLlmConfig());
+    await memory.load();
+    await memory.flushEmbeddings();
+    const summary = await replayMessages(reader.messages(options.limit), planned,
+      (message) => rememberChatMessage(memory, extractor, message),
+      () => memory.flushEmbeddings());
+    console.log(`重建完成 · 处理 ${summary.completed} · 新增 ${summary.created} · 已有 ${summary.deduplicated} · 评分回退 ${summary.ratingFallbacks}。应用继续使用同一 owner；无需切换。`);
+  } finally {
+    reader.close();
   }
-  const affectPath = join(memoryDir, "affect.json");
-  const affect = loadAffect(affectPath, 0.1);
-  affect.cares = caresFromFacts(memory.topByImportance(100));
-  saveAffect(affectPath, affect);
-  console.log(`\nstaging 完成：owner=${repository.storeId}，新增 ${added} · 合并 ${merged}。源记忆未改动。`);
-  console.log("请先用 data:audit / vectorcheck --persona=目标ID 审计，再显式安排 owner 导入/切换；仅复制目录不能切换 SurrealDB 记忆。");
 }
 
-main().catch((error: unknown) => {
-  console.error(`[重建失败] ${error instanceof Error ? error.message : String(error)}`);
-  process.exitCode = 1;
-});
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+  main().catch((error: unknown) => {
+    console.error(`[重建失败] ${error instanceof RebuildCliError ? error.message : "源读取或目标操作失败，已停止；未跳过消息。检查配置/数据库后重跑，详细异常不输出以避免泄露内容或凭据。"}`);
+    process.exitCode = 1;
+  });
+}

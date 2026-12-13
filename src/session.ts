@@ -7,7 +7,7 @@
  * 这里集中了：
  *   - 人格 / 记忆 / 情绪状态的加载与保存
  *   - 每轮的表达采样与 prompt 组装
- *   - 记忆抽取的后台调度
+ *   - 原始对话记忆及可选强度评分的后台调度
  *   - 主动搭话的判断
  */
 
@@ -61,7 +61,7 @@ import {
   type Mind,
 } from "./mind.ts";
 import { MemoryStore } from "./memory.ts";
-import type { MemoryWriteContext } from "./memory/model.ts";
+import { conversationMemoryContext, rememberChatMessage, type ChatMemoryInput } from "./conversation-memory.ts";
 import { PROJECT_ROOT, personaDir, personaMemoryDir } from "./paths.ts";
 import {
   buildContextPrompt,
@@ -124,8 +124,8 @@ interface RespondOptions {
   /** 这一条用户消息入聊天库的时间戳；recall 只翻比它更早的记录 */
   recallBeforeAt?: number;
   /**
-   * 记忆抽取的输入（发图轮用）：caption 已作为图像记忆落库，这里只抽用户附带的话。
-   * 空字符串 = 没有要抽的文字；不传 = 沿用 userText。
+   * Legacy image caller compatibility. Raw chat persistence always uses the durable
+   * message content; this field cannot suppress a greeting, question or image message.
    */
   extractInput?: string;
 }
@@ -285,6 +285,8 @@ export class Session {
   private userParticipantId: string | null = null;
   /** 发送层已保存、尚未轮到 respond 的消息；按真实记录 id 复用，不再双写。 */
   private pendingUserMessages = new Map<string, Message>();
+  /** Source identity when chat logging is disabled/unavailable; reused by the matching respond. */
+  private pendingLocalUserInputs = new Map<string, ChatMemoryInput>();
   /** 后台记忆抽取等写回必须被 flush/shutdown 等到。 */
   private pendingTasks = new Set<Promise<void>>();
   private initialization: Promise<void> | null = null;
@@ -492,12 +494,20 @@ export class Session {
     return `${this.personaId}:${this.chatlogConversationId ?? "local"}`;
   }
 
-  /** 在抽取前保存/复用原始消息，所有重试共享同一 evidence / episode。 */
-  private userMemoryContext(
+  /** 保存/复用原始消息身份，所有重试共享同一 evidence / episode。 */
+  private userMemoryInput(
     text: string,
     options: { messageId?: string | null; logUserMessage?: boolean; recallBeforeAt?: number },
     now: Date,
-  ): MemoryWriteContext {
+  ): ChatMemoryInput {
+    const localInputs = this.pendingLocalUserInputs ??= new Map();
+    const localInput = options.messageId ? localInputs.get(options.messageId) :
+      [...localInputs.values()].find((input) => input.text === text &&
+        (options.recallBeforeAt === undefined || input.createdAt === options.recallBeforeAt));
+    if (localInput) {
+      localInputs.delete(localInput.id);
+      return localInput;
+    }
     let message: Message | null = null;
     if (options.messageId) {
       message = this.pendingUserMessages.get(options.messageId) ?? null;
@@ -522,26 +532,34 @@ export class Session {
     }
     if (message) this.pendingUserMessages.delete(message.id);
     const messageId = message?.id ?? options.messageId ?? randomUUID();
-    const scopeId = this.memoryScopeId;
-    const participantIds = [...new Set([this.selfParticipantId, this.userParticipantId]
-      .filter((id): id is string => id !== null))];
     return {
-      evidence: {
-        id: `${scopeId}:message:${messageId}:user`,
-        scopeId,
-        observerId: this.personaId,
-        participantIds,
-        modality: "text",
-        source: "user",
-        sourceRef: message?.id ?? null,
-        occurredAt: (message?.createdAt ?? now.getTime()) / 1000,
-      },
-      episodeId: `${scopeId}:turn:${messageId}`,
-      // 对方可能说的是第三人；不能把整轮事实盲目认领给发送者。
-      subjectIds: [],
-      representation: "semantic",
-      epistemic: "reported",
+      id: messageId, conversationId: message?.conversationId ?? this.chatlogConversationId ?? "local",
+      senderId: message?.senderId ?? this.userParticipantId ?? "local-user",
+      observerId: this.personaId, role: "user", text: message?.content ?? text,
+      createdAt: message?.createdAt ?? options.recallBeforeAt ?? now.getTime(),
     };
+  }
+
+  private async rememberInput(input: ChatMemoryInput): Promise<void> {
+    await this.ready();
+    await this.memory.refresh();
+    const result = await rememberChatMessage(this.memory, this.extractor, input);
+    if (result.ratingFailed) traceEvent("memory-rating-failed", { messageId: input.id });
+    if (result.created && input.role === "user") {
+      this.affect = applyFactStatus(this.affect, [result.fact], new Date(input.createdAt));
+      if (result.moodDelta !== 0) this.affect = applyMoodDelta(this.affect, result.moodDelta);
+      this.save();
+    }
+  }
+
+  /** Ingest an already durable arrival (also image messages before optional vision processing). */
+  rememberLoggedMessage(message: Message): void {
+    if (message.conversationId !== this.chatlogConversationId) throw new Error("Chat message conversation mismatch");
+    const role = message.senderId === this.selfParticipantId ? "assistant" : "user";
+    this.trackTask(this.rememberInput({
+      id: message.id, conversationId: message.conversationId, senderId: message.senderId,
+      observerId: this.personaId, role, text: message.content, createdAt: message.createdAt,
+    }));
   }
 
   private trackTask(task: Promise<unknown>): void {
@@ -749,18 +767,7 @@ export class Session {
       await this.activateMemory(memorySelection, turnId, reachNow, scopeId);
 
       this.proactiveSent = true;
-      const agentText = messages.join("\n");
-      this.memory.appendTurn({
-        role: "agent",
-        content: agentText,
-        at: new Date().toISOString(),
-      });
-      this.memory.saveHistory();
-      // ★ 她主动说过的话也必须进自己的上下文 —— 否则下次接话时
-      //   她不记得自己开过这个头（和余念溢出是同一类 bug）。
-      this.messages.push({ role: "assistant", content: agentText });
-      this.affect = applyAgentTurn(this.affect, new Date());
-      this.save();
+      // Generation is not delivery. logAgentMessage records each actually sent utterance.
 
       return messages;
     } finally {
@@ -829,8 +836,22 @@ export class Session {
    *   所以记录点挪到真正"发出去"的那一刻 ——
    *   由发送层（网页 / 命令行）在每条的延迟之后调用。
    */
-  logAgentMessage(text: string): void {
-    this.logToChatLog(text, false);
+  logAgentMessage(text: string, id?: string): void {
+    const message = this.logToChatLog(text, false, id);
+    const at = message?.createdAt ?? this.clock().getTime();
+    // The sender calls this only after delivery, including proactive/time shortcut paths.
+    this.messages.push({ role: "assistant", content: text });
+    this.messages = trimWindow(this.messages, CONTEXT_WINDOW_ROUNDS);
+    this.memory.appendTurn({ role: "agent", content: text, at: new Date(at).toISOString() });
+    this.memory.saveHistory();
+    this.affect = applyAgentTurn(this.affect, new Date(at));
+    this.save();
+    if (message) this.rememberLoggedMessage(message);
+    else this.trackTask(this.rememberInput({
+      id: id ?? randomUUID(), conversationId: this.chatlogConversationId ?? "local",
+      senderId: this.selfParticipantId ?? this.personaId, observerId: this.personaId,
+      role: "assistant", text, createdAt: at,
+    }));
   }
 
   /**
@@ -844,7 +865,18 @@ export class Session {
    */
   logUserMessage(text: string, id?: string | null): Message | null {
     const message = this.logToChatLog(text, true, id ?? null);
-    if (message) this.pendingUserMessages.set(message.id, message);
+    if (message) {
+      this.pendingUserMessages.set(message.id, message);
+      this.rememberLoggedMessage(message);
+    } else {
+      const input: ChatMemoryInput = {
+        id: id ?? randomUUID(), conversationId: this.chatlogConversationId ?? "local",
+        senderId: this.userParticipantId ?? "local-user", observerId: this.personaId,
+        role: "user", text, createdAt: this.clock().getTime(),
+      };
+      (this.pendingLocalUserInputs ??= new Map()).set(input.id, input);
+      this.trackTask(this.rememberInput(input));
+    }
     return message;
   }
 
@@ -962,14 +994,18 @@ export class Session {
   private async respondTurn(userText: string, options: RespondOptions): Promise<string[]> {
     this.lastTurnSilent = false;
     await this.flush();
-    // 同一像的其它会话可能已写入；抽取写回与行为取材前先刷新，不能等到构建 prompt 才刷新。
+    // 同一像的其它会话可能已写入；原文写回与行为取材前先刷新，不能等到构建 prompt 才刷新。
     await this.memory.refresh();
 
     // 允许测试锚定时间，否则同样的配置在白天和半夜测出来的长度差一倍
     const now = this.clock();
-    const writeContext = this.userMemoryContext(userText, options, now);
+    const memoryInput = this.userMemoryInput(userText, options, now);
+    const writeContext = conversationMemoryContext(memoryInput);
     const turnId = writeContext.episodeId;
     const scopeId = writeContext.evidence.scopeId;
+    // Persist every arrival before shortcuts, silence, or reply generation. extractInput
+    // affects image processing only; the durable raw message is never filtered by it.
+    await this.rememberInput(memoryInput);
 
     // ★ 纯时间问题：代码直接答，不走模型。
     //   实测 deepseek-flash 在这个复杂提示词里抄不对注入的时间戳
@@ -980,12 +1016,7 @@ export class Session {
     if (timeAnswer) {
       const answer = timeAnswer;
       this.memory.appendTurn({ role: "user", content: userText, at: now.toISOString() });
-      this.memory.appendTurn({ role: "agent", content: answer, at: now.toISOString() });
-      this.logToChatLog(answer, false);
-      this.messages.push(
-        { role: "user", content: userText },
-        { role: "assistant", content: answer },
-      );
+      this.messages.push({ role: "user", content: userText });
       this.messages = trimWindow(this.messages, CONTEXT_WINDOW_ROUNDS);
       this.memory.saveHistory();
       return [answer];
@@ -993,28 +1024,7 @@ export class Session {
     // 时间流逝造成的回落，每轮都算一次
     this.affect = applyDecay(this.affect, now);
 
-    // ★ ① 两阶段流水线第一步：先更新记忆与状态（独立 LLM 调用）。
-    //   回复必须基于"刚记住的事"——你刚说考驾照，她回的时候就知道。
-    //   （docs/agent-architecture.md §4）
-    //   抽取器失败可以退化；权威数据库写失败必须报错，不能声称已经记住。
-    const extractSource = options.extractInput === undefined ? userText : options.extractInput;
-    if (extractSource.trim().length > 0) {
-      const extraction = await this.extractor.extract(extractSource, "", now).catch(() => {
-        traceEvent("extract-failed", {});
-        return null;
-      });
-      if (extraction) {
-        if (extraction.facts.length > 0) {
-          // 预提取只表示用户这样说过，不是观察或核实，更不能认领第三人。
-          await this.memory.addFacts(extraction.facts.map((fact) => ({ ...fact, source: "user" as const })), writeContext);
-          this.affect = applyFactStatus(this.affect, extraction.facts, now);
-        }
-        if (extraction.moodDelta !== 0) {
-          this.affect = applyMoodDelta(this.affect, extraction.moodDelta);
-        }
-        this.save();
-      }
-    }
+    // No model-selected fact gate or second extraction: the raw event above is authoritative.
 
     const config = this.persona.config;
     const energy = energyAt(now, config.chronotype, config.chronotypeDrift);
@@ -1176,50 +1186,9 @@ export class Session {
     // 长度重试只复用同一份 selection / turnId，最终非空回复才提交一次。
     await this.activateMemory(memorySelection, turnId, now, scopeId);
 
-    // 回复中的“共同时刻”只是模型生成材料，绝不能升级成用户事实。
-    // source 的 Fact 枚举仍使用 inference；证据另行标记推断来源。
-    const generatedContext: MemoryWriteContext = {
-      ...writeContext,
-      evidence: {
-        ...writeContext.evidence,
-        id: `${turnId}:generated`,
-        source: "inference",
-        // 这是源消息事件的生成派生：同一消息重放必须保持不可变证据的时间。
-        occurredAt: writeContext.evidence.occurredAt,
-      },
-      epistemic: "generated",
-    };
-    this.trackTask(this.extractor
-      .extract(extractSource, agentText, now)
-      .catch(() => {
-        traceEvent("shared-extract-failed", {});
-        return null;
-      })
-      .then(async (shared) => {
-        if (!shared || shared.facts.length === 0) return;
-        await this.memory.addFacts(
-          shared.facts.map((f) => ({
-            ...f,
-            source: "inference" as const,
-            importance: Math.min(0.35, f.importance ?? 0.4),
-          })),
-          generatedContext,
-        );
-        this.save();
-        traceEvent("shared-saved", { n: shared.facts.length });
-      }));
-    // ★ 上下文里存她**实际发出去的内容**（含拼在前面的溢出句、去标点后的样子），
-    //   不能是生成前的原文 —— 否则她看到的自己和人看到的不一样。
-    // 激活提交失败时不能把未发送的回复放进后续上下文。
-    this.messages.push({ role: "assistant", content: agentText });
-    this.memory.appendTurn({
-      role: "agent",
-      content: agentText,
-      at: new Date().toISOString(),
-    });
+    // Replies may still be cancelled/partially delivered. Only logAgentMessage adds
+    // actual assistant utterances to history, context and generated episodic memory.
     this.memory.saveHistory();
-    this.affect = applyAgentTurn(this.affect, new Date());
-    this.save();
 
     // 余念生成放到后台（只产出"资料"，绝不强制发送）
     this.scheduleAfterthought(userText, agentText);

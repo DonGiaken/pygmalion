@@ -320,10 +320,8 @@ export class MemoryStore {
 
   private async reload(): Promise<void> {
     const snapshot = await this.repository.load();
-    if (snapshot.revision === 0 && snapshot.records.length === 0 &&
-        ["memories.sqlite3", "facts.jsonl"].some((name) => existsSync(this.path(name)))) {
-      throw new Error("Legacy memory exists; explicit memory migration is required before opening an empty SurrealDB store.");
-    }
+    // Legacy files are neither consulted nor migrated here. An empty authoritative
+    // store can be rebuilt from chat evidence without reading/deleting old memory.
     this.install(snapshot);
     this.writeBlocked = false;
   }
@@ -504,6 +502,61 @@ export class MemoryStore {
       added++;
     }
     return { added, merged };
+  }
+
+  /** Raw utterances have event identity, never semantic/text identity. Commit before any model call. */
+  async addConversationMessage(input: { text: string; rawText: string; role: "user" | "assistant" },
+    context: MemoryWriteContext): Promise<{ id: string; created: boolean; fact: Fact }> {
+    const args = structuredClone({ input, context });
+    return this.mutate((draft) => {
+      const { input, context } = args;
+      draft.graph.register(context);
+      const id = memoryIdentity(["conversation-message", context.evidence.id]);
+      const old = draft.rows.find((row) => row.id === id);
+      if (old) {
+        if (old.text !== input.text.trim() || JSON.parse(old.meta ?? "{}").rawText !== input.rawText ||
+            !draft.sameIdentity(id, context)) {
+          throw new Error("Chat message evidence is immutable; use a new message ID");
+        }
+        return { id, created: false, fact: draft.rowToFact(old) };
+      }
+      const row = draft.insertRow({
+        id, text: input.text, source: input.role === "user" ? "user" : "inference",
+        // Confidence concerns the occurrence of an utterance, not the truth of its content.
+        confidence: 1, strength: 0.3, importance: 0.3,
+        keywords: tokenize(input.rawText).slice(0, 6),
+        createdAt: context.evidence.occurredAt, updatedAt: context.evidence.occurredAt,
+        meta: JSON.stringify({ chatMessageId: context.evidence.sourceRef, rawText: input.rawText,
+          role: input.role, initialStrengthRating: "pending" }),
+      });
+      draft.graph.bind(id, context);
+      const vector = draft.syncEmbed(row.text);
+      if (vector) draft.setVector(row, vector);
+      else draft.draftEmbeddings.push(id);
+      draft.linkFactToImagesDraft(id);
+      return { id, created: true, fact: draft.rowToFact(row) };
+    });
+  }
+
+  /** Optional one-time annotation: never refresh occurrence/decay clocks or rerate a replay. */
+  async rateConversationMessage(id: string, strength: number, failed = false): Promise<Fact> {
+    return this.mutate((draft) => {
+      const row = draft.rows.find((candidate) => candidate.id === id);
+      if (!row?.meta) throw new Error("Missing conversation message");
+      const meta = JSON.parse(row.meta) as Record<string, unknown>;
+      if (meta["initialStrengthRating"] === "pending") {
+        const initial = Math.max(0.05, Math.min(1, Number.isFinite(strength) ? strength : 0.3));
+        // If an explicit activation already occurred, do not overwrite its newer dynamics.
+        if (row.accessCount === 0 && row.strengthAt === null) {
+          row.strength = initial;
+          row.importance = initial; // compatibility: chooses half-life; not another decay multiplier
+          row.stability = halfLifeDays(initial);
+        }
+        row.meta = JSON.stringify({ ...meta, initialStrength: initial,
+          initialStrengthRating: failed ? "failed" : "rated" });
+      }
+      return draft.rowToFact(row);
+    });
   }
 
   private sameIdentity(id: string, context?: MemoryWriteContext): boolean {

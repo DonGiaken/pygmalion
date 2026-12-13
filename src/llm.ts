@@ -164,7 +164,7 @@ function classifyTrace(messages: ChatMessage[]): string {
     .filter((m) => m.role === "system")
     .map((m) => m.content)
     .join("\n");
-  if (system.includes("记忆抽取器")) return "extract";
+  if (system.includes("记忆抽取器") || system.includes("对话记忆初始强度评分")) return "extract";
   if (system.includes("你在回忆刚才的对话")) return "afterthought";
   if (system.includes("你在外面看了一圈")) return "browse";
   if (system.includes("自我描述")) return "narrative";

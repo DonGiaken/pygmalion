@@ -497,6 +497,8 @@ async function handleSend(req: IncomingMessage, res: ServerResponse): Promise<vo
       content: `uploads/${fileName}`,
       type: "image",
     });
+    // Persist the received attachment reference even if vision processing later fails.
+    s.rememberLoggedMessage(logged);
 
     lastUserTypingAt = 0;
     json(res, 202, { ok: true });

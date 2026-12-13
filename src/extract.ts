@@ -1,18 +1,13 @@
 /**
- * 记忆写回管线。
- *
- * 见 docs/spec-subject.md §1.4 与 docs/feature-social-browsing.md §3.2：
- *   ★ 不让主对话模型直接写记忆 —— 那会把闲聊里的无关内容也记成事实。
- *     用一个**独立的、低频的抽取步骤**（同模型、不同 prompt）。
- *
- * 见 docs/spec-subject.md：
- *   - 抽取**不得**写入人格（外部/对话只影响状态与记忆）
+ * Optional initial-strength annotation. Conversation persistence is deterministic
+ * and happens before this model is called; the model has no save/no-save decision.
+ * Legacy extraction parsing remains available for offline semantic corpus tools.
  */
 
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
-import { chat, type ChatMessage, type LlmConfig } from "./llm.ts";
+import { chat, type LlmConfig } from "./llm.ts";
 import { nowLine } from "./prompt.ts";
 import type { NewFactInput } from "./memory.ts";
 import { PROJECT_ROOT } from "./paths.ts";
@@ -82,8 +77,31 @@ export function coerceExtraction(parsed: unknown): ExtractionResult {
   };
 }
 
+export const MIN_INITIAL_STRENGTH = 0.05;
+export const DEFAULT_INITIAL_STRENGTH = 0.3;
+
+export interface InitialStrengthRating {
+  initialStrength: number;
+  moodDelta: number;
+  failed?: boolean;
+}
+
+/** Malformed output is a default annotation, never an instruction to omit a message. */
+export function coerceInitialStrength(parsed: unknown): InitialStrengthRating {
+  const root = typeof parsed === "object" && parsed !== null ? parsed as Record<string, unknown> : {};
+  const valid = typeof root["initialStrength"] === "number" && Number.isFinite(root["initialStrength"]);
+  return {
+    initialStrength: valid
+      ? Math.max(MIN_INITIAL_STRENGTH, Math.min(1, root["initialStrength"] as number))
+      : DEFAULT_INITIAL_STRENGTH,
+    moodDelta: valid && typeof root["moodDelta"] === "number" && Number.isFinite(root["moodDelta"])
+      ? Math.max(-0.3, Math.min(0.3, root["moodDelta"] as number)) : 0,
+    ...(!valid ? { failed: true } : {}),
+  };
+}
+
 export class Extractor {
-  /** 两次都失败才计数（诊断用） */
+  /** Failed or malformed optional annotations (diagnostic only). */
   failures = 0;
 
   llm: LlmConfig;
@@ -94,36 +112,22 @@ export class Extractor {
     this.prompt = readFileSync(join(PROJECT_ROOT, "prompts", "extract.md"), "utf8");
   }
 
-  /**
-   * 抽取一轮对话。
-   * 失败时返回空结果 —— 抽不到不该打断聊天。
-   */
-  async extract(userText: string, agentText: string, now?: Date): Promise<ExtractionResult> {
-    const messages: ChatMessage[] = [
-      { role: "system", content: `${nowLine(now ?? new Date())}\n\n${this.prompt}` },
-      {
-        role: "user",
-        content: `用户：${userText}\n\n她：${agentText}`,
-      },
-    ];
-
-    // ★ 重试一次再放弃。
-    //   原来一次失败就返回 EMPTY，等于永久丢掉这段记忆 ——
-    //   对陪伴产品来说，丢一次记忆比多花一次请求贵得多。
-    //   实测冒烟测试偶发「抽取到 3 条事实，实际 2 条」就是这里吞掉的。
-    for (let attempt = 0; attempt < 2; attempt++) {
-      try {
-        const raw = await chat(this.llm, messages, { temperature: 0 });
-        return coerceExtraction(parseJsonLoose(raw));
-      } catch {
-        if (attempt === 1) {
-          this.failures += 1;
-          return EMPTY;
-        }
-      }
+  /** One optional model annotation per newly persisted utterance, no duplicate generation. */
+  async rateInitialStrength(text: string, role: "user" | "assistant", now?: Date): Promise<InitialStrengthRating> {
+    try {
+      const raw = await chat(this.llm, [
+        { role: "system", content: `${nowLine(now ?? new Date())}\n\n${this.prompt}` },
+        { role: "user", content: JSON.stringify({ role, text }) },
+      ], { temperature: 0 });
+      const rating = coerceInitialStrength(parseJsonLoose(raw));
+      if (rating.failed) this.failures++;
+      return rating;
+    } catch {
+      this.failures++;
+      return { initialStrength: DEFAULT_INITIAL_STRENGTH, moodDelta: 0, failed: true };
     }
-    return EMPTY;
   }
+
 }
 
 /**

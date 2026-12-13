@@ -8,7 +8,8 @@ import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import type { AppendMessageInput, Message } from "../src/chatlog/index.ts";
-import type { MemoryStore, NewFactInput } from "../src/memory.ts";
+import type { MemoryStore } from "../src/memory.ts";
+import type { ChatMemoryInput } from "../src/conversation-memory.ts";
 import type { MemoryActivation, MemoryWriteContext, RecallOptions } from "../src/memory/model.ts";
 import type { LoadedPersona, MemorySelection } from "../src/prompt.ts";
 import type { Fact, Turn } from "../src/types.ts";
@@ -67,7 +68,7 @@ try {
   function makeMemory() {
     const state = {
       activations: [] as MemoryActivation[],
-      writes: [] as Array<{ facts: readonly NewFactInput[]; context: MemoryWriteContext }>,
+      writes: [] as Array<{ facts: readonly Fact[]; context: MemoryWriteContext }>,
       flushes: 0,
       history: [] as Turn[],
       reads: [] as RecallOptions[],
@@ -105,9 +106,20 @@ try {
         state.activations.push(activation);
         return activation.ids.length;
       },
-      async addFacts(facts: readonly NewFactInput[], context: MemoryWriteContext) {
-        state.writes.push({ facts, context });
-        return { added: facts.length, merged: 0 };
+      async addConversationMessage(input: { text: string; rawText: string; role: "user" | "assistant" }, context: MemoryWriteContext) {
+        const old = state.writes.find((write) => write.context.evidence.id === context.evidence.id);
+        const stored = { ...fact(context.evidence.id, input.text, context.epistemic, input.role === "user" ? "user" : "inference"),
+          binding: { scopeId: context.evidence.scopeId, observerId: context.evidence.observerId,
+            subjectIds: context.subjectIds ?? [], evidenceIds: [context.evidence.id], episodeId: context.episodeId,
+            representation: context.representation!, epistemic: context.epistemic! } };
+        if (!old) state.writes.push({ facts: [stored], context });
+        return { id: context.evidence.id, created: !old, fact: stored };
+      },
+      async rateConversationMessage(id: string, strength: number) {
+        const write = state.writes.find((write) => write.context.evidence.id === id)!;
+        const stored = { ...write.facts[0], id, strength, importance: strength } as Fact;
+        write.facts = [stored];
+        return stored;
       },
       async load() {},
       async refresh() {},
@@ -156,6 +168,8 @@ try {
     behavior.turn.barePunctuationRate = 0;
     behavior.turn.messageCount = { alpha: 3, cutoff: 1, max: 1 };
     let release: (() => void) | undefined;
+    let ratingEntered!: () => void;
+    const ratingStarted = new Promise<void>((resolve) => { ratingEntered = resolve; });
     Object.assign(session, {
       personaId: "p", persona, baseline: "", memory, affect: defaultAffect(), memoryDir: fixtureRoot,
       llm: { baseUrl: "https://invalid.test", apiKey: "synthetic", model: "synthetic" },
@@ -171,11 +185,12 @@ try {
         return options.reply ?? "收到你的消息了";
       },
       extractor: {
-        async extract(_user: string, agent: string) {
-          if (!agent) return { facts: [{ text: "小林换工作", importance: 0.5, confidence: 0.7, keywords: [] }], moodDelta: 0 };
-          const shared = { facts: [{ text: "模型自述一起散步", importance: 0.8 }], moodDelta: 0 };
-          if (options.deferred) return new Promise<typeof shared>((resolve) => { release = () => resolve(shared); });
-          return shared;
+        async rateInitialStrength(_text: string, role: string) {
+          const rating = { initialStrength: role === "user" ? 0.5 : 0.8, moodDelta: 0 };
+          if (options.deferred && role === "assistant") return new Promise<typeof rating>((resolve) => {
+            release = () => resolve(rating); ratingEntered();
+          });
+          return rating;
         },
       },
       chatlog: {
@@ -190,8 +205,39 @@ try {
         },
       },
     });
-    return { session, state, records, release: () => { assert.ok(release); release(); } };
+    return { session, state, records, ratingStarted, release: () => { assert.ok(release); release(); } };
   }
+
+  // Arrival is retained even when reply processing is cancelled or optional vision fails.
+  const arrival = makeSession();
+  arrival.session.logUserMessage("早", "arrival-only");
+  await arrival.session.flush();
+  assert.equal(arrival.state.writes.length, 1);
+  assert.equal(arrival.state.writes[0]!.context.evidence.sourceRef, "arrival-only");
+  assert.ok(arrival.state.writes[0]!.facts[0]!.text.includes("早"));
+  const shortcut = makeSession();
+  const beforeShortcut = fetchCount;
+  const timeReplies = await shortcut.session.respond("现在几点了？");
+  assert.equal(fetchCount, beforeShortcut, "time shortcut skips reply model");
+  assert.equal(timeReplies.length, 1);
+  assert.equal(shortcut.state.writes.length, 1, "time question always remembered");
+  assert.equal(shortcut.records.size, 1, "shortcut must not pre-log an unsent answer");
+  shortcut.session.logAgentMessage(timeReplies[0]!, "time-delivered");
+  await shortcut.session.flush();
+  assert.equal(shortcut.state.writes.length, 2);
+  assert.equal(shortcut.state.writes[1]!.context.epistemic, "generated");
+  const bypass = makeSession();
+  bypass.session.logAgentMessage("忽然想起你", "bypass-delivered");
+  await bypass.session.flush();
+  assert.equal(bypass.state.writes.length, 1, "direct proactive delivery requires no respond");
+  assert.equal(bypass.state.writes[0]!.context.evidence.sourceRef, "bypass-delivered");
+  const noLog = makeSession();
+  (noLog.session as unknown as { chatlog: null }).chatlog = null;
+  noLog.session.logUserMessage("离线问候", "local-arrival");
+  await noLog.session.respond("离线问候", { logUserMessage: false });
+  await noLog.session.flush();
+  assert.equal(noLog.state.writes.length, 1, "chatlog-unavailable arrival/response share source identity");
+  console.log("✓ 到达即保存、时间捷径、主动绕行送达、无聊天库回退不重复");
 
   const success = makeSession({ deferred: true });
   const logged = success.session.logUserMessage("小林换工作");
@@ -202,12 +248,16 @@ try {
   assert.equal(userWrite.context.evidence.sourceRef, logged.id);
   assert.equal(userWrite.context.evidence.source, "user");
   assert.equal(userWrite.context.epistemic, "reported");
-  assert.deepEqual(userWrite.context.subjectIds, []);
-  assert.deepEqual(userWrite.context.evidence.participantIds, ["real-bot", "real-user"]);
+  assert.deepEqual(userWrite.context.subjectIds, ["real-user"]);
+  assert.deepEqual(userWrite.context.evidence.participantIds, ["real-user"]);
   assert.equal(userWrite.context.evidence.observerId, "p");
   assert.equal(success.state.activations.length, 2);
   assert.equal(success.state.activations[0]!.turnId, success.state.activations[1]!.turnId);
   assert.deepEqual(success.state.activations[0]!.ids, ["direct", "browse"]);
+  assert.equal(success.state.writes.length, 1, "unsent assistant generation has no memory");
+  assert.equal(success.state.history.filter((turn) => turn.role === "agent").length, 0);
+  success.session.logAgentMessage("实际送达的回复", "delivered-reply");
+  await success.ratingStarted;
   let flushed = false;
   const pending = success.session.flush().then(() => { flushed = true; });
   await Promise.resolve();
@@ -216,17 +266,19 @@ try {
   await pending;
   const sharedWrite = success.state.writes[1]!;
   assert.equal(sharedWrite.facts[0]!.source, "inference");
-  assert.equal(sharedWrite.context.evidence.source, "inference");
+  assert.equal(sharedWrite.context.evidence.source, "agent");
   assert.equal(sharedWrite.context.epistemic, "generated");
-  assert.equal(sharedWrite.context.evidence.sourceRef, logged.id);
-  assert.equal(sharedWrite.context.episodeId, userWrite.context.episodeId);
-  assert.ok(sharedWrite.facts[0]!.importance! <= 0.35);
+  assert.equal(sharedWrite.context.evidence.sourceRef, "delivered-reply");
+  assert.notEqual(sharedWrite.context.episodeId, userWrite.context.episodeId);
+  assert.equal(sharedWrite.facts[0]!.importance, 0.8);
+  assert.deepEqual(sharedWrite.context.subjectIds, ["real-bot"]);
   const internal = success.session as unknown as {
-    userMemoryContext(text: string, options: { messageId: string }, now: Date): MemoryWriteContext;
+    userMemoryInput(text: string, options: { messageId: string }, now: Date): ChatMemoryInput;
   };
-  const retryContext = internal.userMemoryContext("小林换工作", { messageId: logged.id }, now);
-  assert.equal(retryContext.episodeId, sharedWrite.context.episodeId);
-  assert.equal(success.records.size, 1);
+  const { conversationMemoryContext } = await import("../src/conversation-memory.ts");
+  const retryContext = conversationMemoryContext(internal.userMemoryInput("小林换工作", { messageId: logged.id }, now));
+  assert.equal(retryContext.episodeId, userWrite.context.episodeId);
+  assert.equal(success.records.size, 2);
   console.log("✓ 预记 messageId 复用、稳定证据/情景、真实参与者、reported/generated 分离、flush 等待抽取");
 
   // 真实不可变证据校验：跨时间重放同一预记消息，generated 派生不能改发生时间。
@@ -234,11 +286,10 @@ try {
   try {
     const graph = new MemoryGraph();
     const replay = makeSession();
-    const originalAdd = replay.session.memory.addFacts.bind(replay.session.memory);
-    replay.session.memory.addFacts = (facts, context) => {
-      assert.ok(context);
+    const originalAdd = replay.session.memory.addConversationMessage.bind(replay.session.memory);
+    replay.session.memory.addConversationMessage = (input, context) => {
       graph.register(context);
-      return originalAdd(facts, context);
+      return originalAdd(input, context);
     };
     const record = replay.session.logUserMessage("小林换工作");
     assert.ok(record);
@@ -248,11 +299,16 @@ try {
     process.env["PYGMALION_NOW"] = new Date(now.getTime() + 3_600_000).toISOString();
     await replay.session.respond("小林换工作", options);
     await replay.session.flush();
+    assert.equal(replay.state.writes.length, 1, "重放用户消息不重复写入，也不记未发送回复");
+    assert.equal(replay.state.writes[0]!.context.evidence.occurredAt, record.createdAt / 1000);
+    replay.session.logAgentMessage("真实回复", "replayed-delivery");
+    await replay.session.flush();
+    replay.session.logAgentMessage("真实回复", "replayed-delivery");
+    await replay.session.flush();
     const generated = replay.state.writes.filter((write) => write.context.epistemic === "generated");
-    assert.equal(generated.length, 2, "重放的生成派生不能因证据时间变化而被后台拒绝");
-    assert.deepEqual(generated[0]!.context, generated[1]!.context);
-    assert.equal(generated[0]!.context.evidence.occurredAt, record.createdAt / 1000);
-    assert.equal(replay.records.size, 1);
+    assert.equal(generated.length, 1, "同一送达消息 id 重放不重复写入");
+    assert.equal(generated[0]!.context.evidence.occurredAt, now.getTime() / 1000);
+    assert.equal(replay.records.size, 2);
   } finally {
     process.env["PYGMALION_NOW"] = overrides.PYGMALION_NOW;
   }
@@ -283,7 +339,9 @@ try {
 
   const proactive = makeSession();
   Object.assign(proactive.session, { messages: [{ role: "user", content: "小林换工作" }] });
-  await proactive.session.reachOut();
+  const proactiveReplies = await proactive.session.reachOut();
+  assert.equal(proactive.state.writes.length, 0, "未发送主动消息不入记忆");
+  for (const reply of proactiveReplies) proactive.session.logAgentMessage(reply);
   assert.equal(proactive.state.activations.length, 2);
   assert.ok(proactive.state.activations[0]!.turnId.startsWith("p:c:outreach:"));
   await proactive.session.flush();
@@ -297,6 +355,8 @@ try {
   const shutdown = makeSession({ deferred: true });
   Object.assign(shutdown.session, { refreshNarrative: async () => null });
   await shutdown.session.respond("小林换工作");
+  shutdown.session.logAgentMessage("实际送达的回复");
+  await shutdown.ratingStarted;
   let stopped = false;
   const stopping = shutdown.session.shutdown().then(() => { stopped = true; });
   await Promise.resolve();
@@ -326,8 +386,11 @@ try {
   assert.equal((await refreshedTurn.session.respond("小林换工作")).length, 1);
   await refreshedTurn.session.flush();
   assert.ok(liveMemory.facts.some((row) => row.text === "另一个会话刚记住的事"));
-  assert.ok(liveMemory.facts.some((row) => row.text === "小林换工作"));
-  assert.ok(liveMemory.facts.some((row) => row.text === "模型自述一起散步"));
+  assert.ok(liveMemory.facts.some((row) => row.text.includes("小林换工作")));
+  assert.ok(!liveMemory.facts.some((row) => row.binding?.epistemic === "generated"));
+  refreshedTurn.session.logAgentMessage("实际送达的回复");
+  await refreshedTurn.session.flush();
+  assert.ok(liveMemory.facts.some((row) => row.binding?.epistemic === "generated" && row.text.includes("实际送达")));
   console.log("✓ 跨会话新提交在本轮抽取写入之前刷新，不以旧 revision 误报冲突");
 
   for (const failedActivation of [1, 2]) {
@@ -345,7 +408,9 @@ try {
     assert.equal(failed.state.history.filter((turn) => turn.role === "agent").length, 0);
     assert.equal(failed.state.writes.length, 1, "失败回复不调度 generated 记忆写回");
     failed.session.memory.recordActivation = activate;
-    assert.equal((await failed.session.respond("重试小林换工作")).length, 1);
+    const delivered = await failed.session.respond("重试小林换工作");
+    assert.equal(delivered.length, 1);
+    for (const reply of delivered) failed.session.logAgentMessage(reply);
     await failed.session.flush();
     assert.equal(window.messages.filter((m) => m.role === "assistant").length, 1);
     assert.equal(failed.state.history.filter((turn) => turn.role === "agent").length, 1);
@@ -353,18 +418,19 @@ try {
   console.log("✓ 直接/关联激活提交失败都不污染上下文或历史，显式重试只出现一条成功回复");
 
   const unavailable = makeSession();
-  unavailable.session.memory.addFacts = async () => { throw new Error("synthetic unavailable primary"); };
+  unavailable.session.memory.addConversationMessage = async () => { throw new Error("synthetic unavailable primary"); };
   await assert.rejects(unavailable.session.respond("小林换工作"), /unavailable primary/);
   assert.equal(unavailable.state.activations.length, 0);
   assert.equal(unavailable.records.size, 1, "原始用户消息仍保留在独立聊天记录库");
 
   const delayedFailure = makeSession();
-  const originalWrite = delayedFailure.session.memory.addFacts.bind(delayedFailure.session.memory);
-  delayedFailure.session.memory.addFacts = async (facts, context) => {
-    if (context?.epistemic === "generated") throw new Error("synthetic background primary failure");
-    return originalWrite(facts, context);
+  const originalWrite = delayedFailure.session.memory.addConversationMessage.bind(delayedFailure.session.memory);
+  delayedFailure.session.memory.addConversationMessage = async (input, context) => {
+    if (context.epistemic === "generated") throw new Error("synthetic background primary failure");
+    return originalWrite(input, context);
   };
   await delayedFailure.session.respond("小林换工作");
+  delayedFailure.session.logAgentMessage("实际送达后写回失败");
   await assert.rejects(delayedFailure.session.flush(), /后台记忆未能确认持久化/);
   await assert.rejects(delayedFailure.session.respond("再次聊天"), /后台记忆未能确认持久化/);
 

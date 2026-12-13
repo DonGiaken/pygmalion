@@ -202,7 +202,7 @@ console.log("\n── 归档：旧的不重要记忆淡出但仍在 ──");
 
 // ---------------------------------------------------------------- 迁移与降级
 
-console.log("\n── 旧 facts.jsonl 必须显式迁移，不可自动导入或改名 ──");
+console.log("\n── 旧记忆文件不妨碍聊天重建，不自动导入或改名 ──");
 {
   const dir = temporaryDir("pyg-migrate-");
   const { writeFileSync, existsSync } = await import("node:fs");
@@ -225,7 +225,9 @@ console.log("\n── 旧 facts.jsonl 必须显式迁移，不可自动导入或
   );
 
   const store = new MemoryStore(dir);
-  await assert.rejects(store.load(), /migration/i);
+  writeFileSync(join(dir, "memories.sqlite3"), "Not a SQLite database; must never be opened");
+  await store.load();
+  eq("新主库为空，不偷读旧记忆", store.topByImportance(100).length, 0);
   eq("旧文件保持原样", existsSync(join(dir, "facts.jsonl")), true);
   eq("不会暗中改名", existsSync(join(dir, "facts.jsonl.migrated")), false);
   cleanup(dir);

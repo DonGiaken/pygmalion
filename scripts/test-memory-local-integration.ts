@@ -2,7 +2,8 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import type { Extractor } from "../src/extract.ts";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -46,6 +47,36 @@ async function worker(): Promise<void> {
   const denied = createSurrealMemoryRepositoryFromEnv(owner, { ...process.env, PYGMALION_MEMORY_SURREAL_DB: "not_authorized" });
   await assert.rejects(() => denied.load());
   console.log(`✓ Local DB-scoped Basic auth, private network, masked root credentials, migration ${expected}`);
+
+  // The new default path does NOT import legacy memory: replay durable messages through the shared API.
+  const { MemoryStore } = await import("../src/memory.ts");
+  const { rememberChatMessage } = await import("../src/conversation-memory.ts");
+  const chatOwner = "personas/chat-fixture/memory", chatDir = `/app/data/${chatOwner}`;
+  mkdirSync(chatDir, { recursive: true });
+  writeFileSync(join(chatDir, "memories.sqlite3"), "intentionally invalid legacy memory: must never read");
+  const chatRepo = createSurrealMemoryRepositoryFromEnv(chatOwner);
+  const before = await chatRepo.load();
+  const store = new MemoryStore(chatDir, undefined, undefined, chatRepo);
+  await store.load();
+  let ratings = 0;
+  const scorer = { async rateInitialStrength() { ratings++; return { initialStrength: 0.76, moodDelta: 0 }; } } as unknown as Extractor;
+  const messages = [
+    { id: "chat-user-1", role: "user" as const, senderId: "human", text: "嗯，明天还聊吗？" },
+    { id: "chat-bot-1", role: "assistant" as const, senderId: "bot", text: "这是一条独立主动发出的消息。" },
+  ].map((message, index) => ({ ...message, conversationId: "main", observerId: "chat-fixture", createdAt: 1_700_000_000_000 + index }));
+  for (const message of messages) await rememberChatMessage(store, scorer, message);
+  await store.flushEmbeddings();
+  const saved = await chatRepo.load();
+  const traces = saved.records.filter((record) => record.table === "memory_trace");
+  assert.equal(traces.length, 2);
+  assert.equal(ratings, before.records.length === 0 ? 2 : 0);
+  assert.ok(traces.every((record) => record.data.strength === 0.76));
+  for (const message of messages) assert.equal((await rememberChatMessage(store, scorer, message)).created, false);
+  await store.flushEmbeddings();
+  assert.deepEqual((await chatRepo.load()).records, saved.records);
+  if (before.records.length) assert.deepEqual(saved.records, before.records, "recreated containers preserve message strength, vectors and clocks");
+  assert.deepEqual(traces.map((record) => record.data.createdAt).sort(), messages.map((message) => message.createdAt / 1000));
+  console.log("✓ Raw user/proactive messages, initial strength, vectors and replay persist without legacy import");
 }
 async function main(): Promise<void> {
   if (process.argv[2] === "--worker") { await worker(); return; }
@@ -78,6 +109,9 @@ async function main(): Promise<void> {
     for (const relative of ["docker-compose.yml", "deploy/init-memory.sh", "deploy/bootstrap-memory.ts", "scripts/test-memory-local-integration.ts", "src/paths.ts", "src/memory/surreal.ts", "src/memory/repository.ts", "src/memory/migrate.ts", "src/memory/model.ts"]) {
       const target = join(root, relative); mkdirSync(dirname(target), { recursive: true }); copyFileSync(join(sourceRoot, relative), target);
     }
+    // Copy code only, never the real data directory, credentials, or deployment environment.
+    cpSync(join(sourceRoot, "src"), join(root, "src"), { recursive: true });
+    cpSync(join(sourceRoot, "prompts"), join(root, "prompts"), { recursive: true });
     mkdirSync(join(root, "data"));
     writeFileSync(join(root, ".env"), `NGINX_NETWORK=${network}\nPYGMALION_ENV_FILE=/dev/null\n`, { mode: 0o600 });
     writeFileSync(join(root, "package.json"), '{"type":"module"}\n');

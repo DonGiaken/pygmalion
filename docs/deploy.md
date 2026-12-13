@@ -118,7 +118,7 @@ PYGMALION_PASSWORD=换成你自己的密码
 sh deploy/init-memory.sh       # 需要 openssl；生成凭据并准备 data/surrealdb/，不覆盖已有内容
 ```
 
-**已有旧记忆：不要直接起应用。** 先按[本机 Docker 迁移步骤](<memory-surreal-migration.md#0-本机-docker服务器上直接用这一套>)停旧 writer、备份、仅起数据库、预检、导入。每个实际 owner 分别迁移，成功后再运行下面的启动命令。全新空白部署可直接启动：
+**已有聊天记录：先重建记忆，再起应用。** 按[本机 Docker 重建步骤](<memory-surreal-migration.md#0-本机-docker服务器上直接用这一套>)停应用、备份、启动数据库，然后运行 `data-rebuild.ts --persona=virgo --yes --source-stopped`。直接写入应用使用的 owner，不需要旧记忆 SQLite、不需要 staging 或手工切换。重建会调用现有 LLM 评分和现有 embedding 接口；原来的 Qwen 配置不变。全新空白部署可直接启动：
 
 ```bash
 docker compose up -d --build    # 自动起库、初始化 DB 级账号，再启动应用

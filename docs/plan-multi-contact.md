@@ -120,24 +120,24 @@
    先过滤测试噪音（"排队测试""立即显示测试"这类消息）；
    重放成本 ≈ 75 轮抽取调用（deepseek-flash 上很便宜）。
 
-**已实现工具**（scripts/，本地与服务器通用）：
+> 更新：上述相似度合并、噪音过滤及轮次费用估算是历史方案，已被全消息记忆替代。现行流程以每条消息 ID 幂等保存原文，模型只评定初始 strength，不筛掉寒暄或问题。权威操作步骤见[聊天重建指南](<memory-surreal-migration.md>)。
+
+**现行工具**（本地与服务器通用）：
 
 | 命令 | 作用 |
 |---|---|
-| `pnpm data:backup` | WAL checkpoint 后快照记忆库 + 聊天库 + 人格文件，manifest 含 sha256；保留最近 10 份 |
+| `pnpm data:backup` | 导出所选 owner 的 SurrealDB 逻辑快照，并备份脚本列出的本地文件；不能代替全站停库物理备份 |
 | `pnpm data:audit` | 只读审计：聊天记录统计、测试噪音、无主语事实、embedding 覆盖、她自己的记忆占比 |
-| `pnpm data:rebuild` | 默认 dry-run（不花钱）；`--yes` 时先自动备份再重放写库，断点续跑，事实时间用原始消息时间 |
+| `pnpm data:rebuild --persona=virgo` | 默认离线只读 dry-run；停写并自行备份后使用 `--yes --source-stopped`，逐消息保存、初始强度评分、稳定 ID 去重，保留历史时间 |
 
-服务器用法：`docker compose exec pygmalion pnpm data:rebuild`（先 dry-run，
-确认计划后 `--yes`）。冒烟测试第 15 节覆盖三件套（含"旧消息时间戳进入记忆"守卫）。
+服务器使用 `docker compose run --rm --no-deps pygmalion ...`，不能在仍写入的应用中 `exec` 重建。无需旧记忆 SQLite、staging 或手工切 owner；完整命令见[部署与重建指南](<memory-surreal-migration.md#0-本机-docker服务器上直接用这一套>)。当前验证使用 `pnpm test:memory`，旧 HTTP smoke 第 15 节已不适用。
 
 ### 3.6 记忆密度：保存要贪婪，回想才困难
 
 - **方向**：人类的记忆几乎什么都存（形成频繁），难的是想起来
   （回忆困难）——不是"只挑重要的记"。
 - **现状**：
-  - 保存侧：`prompts/extract.md` 已是"宁多勿漏、两档记、细节琐碎
-    也记"（新对话已按此执行）；
+  - 保存侧：代码确定性保存每条消息；[评分提示词](<../prompts/extract.md>)只评定初始强度，不能决定保存资格；
   - 回忆侧：检索本来就有选择性（retrieve top-12、recall 时间加权、
     强度衰减与归档）——"回忆困难"这一半已经有了。
 - **旧数据问题（实测）**：旧策略下整个关系史只留下 **4 条事实**

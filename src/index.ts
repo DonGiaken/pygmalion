@@ -42,7 +42,10 @@ const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve,
 /** 按真人节奏把多条消息打出来 */
 async function printAsHuman(messages: string[], userText = ""): Promise<void> {
   if (!SIMULATE_DELAY) {
-    for (const message of messages) stdout.write(`\n${message}\n`);
+    for (const message of messages) {
+      stdout.write(`\n${message}\n`);
+      session.logAgentMessage(message);
+    }
     return;
   }
 
@@ -50,6 +53,7 @@ async function printAsHuman(messages: string[], userText = ""): Promise<void> {
   for (const [index, message] of messages.entries()) {
     if (index > 0) await sleep(interMessageDelayMs(message));
     stdout.write(`\n${message}\n`);
+    session.logAgentMessage(message);
   }
 }
 
