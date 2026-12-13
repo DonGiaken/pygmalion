@@ -6,4 +6,5 @@ docs
 scripts
 *.log
 .env
+.local-memory
 .git

@@ -21,6 +21,8 @@ after(() => {
   assert.equal(ambientCalls, 0);
 });
 const TOKEN = "FAKE-PROTOCOL-TOKEN-NOT-REAL";
+const BASIC_USER = "FAKE-PROTOCOL-DB-USER", BASIC_PASSWORD = " FAKE-PROTOCOL-DB-PASSWORD:口令 ";
+const BASIC_AUTH = `Basic ${Buffer.from(`${BASIC_USER}:${BASIC_PASSWORD}`, "utf8").toString("base64")}`;
 const config = { storeId: "personas/fixture/memory", url: "http://localhost:8000", namespace: "fixture_ns", database: "fixture_db", token: TOKEN };
 const env = { PYGMALION_MEMORY_SURREAL_URL: config.url, PYGMALION_MEMORY_SURREAL_NS: config.namespace,
   PYGMALION_MEMORY_SURREAL_DB: config.database, PYGMALION_MEMORY_SURREAL_TOKEN: config.token };
@@ -60,7 +62,8 @@ function respond(rpc: Rpc, value: unknown = receipt(rpc), controls = false): Res
 function repo(fetch: typeof globalThis.fetch, options: Partial<SurrealMemoryRepositoryOptions> = {}) { return new SurrealMemoryRepository({ ...config, fetch, ...options }); }
 function code(expected: SurrealMemoryErrorCode) { return (error: unknown) => {
   assert.ok(error instanceof SurrealMemoryError); assert.equal(error.code, expected);
-  assert.equal(String(error).includes(TOKEN), false); assert.equal("cause" in error, false); return true;
+  for (const secret of [TOKEN, BASIC_USER, BASIC_PASSWORD, BASIC_AUTH.slice("Basic ".length)]) assert.equal(String(error).includes(secret), false);
+  assert.equal("cause" in error, false); return true;
 }; }
 function rawSnapshot(records: MemoryRecord[] = [], revision = records.length ? 1 : 0, storeId = config.storeId): Record<string, unknown> {
   return { schema: MEMORY_SCHEMA, storeId, orphanReceipts: [],
@@ -108,11 +111,119 @@ test("constructor config and URL policy reject unsafe headers/redirect origins",
   for (const url of ["http://public.example", "https://user:pass@example.com", "https://example.com/?token=x", "https://example.com/#x", "https://example.com/sql", "file:///tmp/x", " https://example.com"]) assert.throws(() => repo(fetch, { url }), code("configuration"));
   for (const options of [{ namespace: "bad\nheader" }, { namespace: "x`;DELETE" }, { database: "unsafe/scope" }, { namespace: "back\\slash" }, { token: "a b" }, { database: "" }, { timeoutMs: 0 }, { timeoutMs: 120001 }, { storeId: "" }]) assert.throws(() => repo(fetch, options), code("configuration"));
 });
+test("Basic authentication uses database auth scope, preserves credentials and never signs in", async () => {
+  for (const url of ["http://localhost:8000", "https://example.invalid/proxy", "http://surrealdb:8000"]) {
+    let calls = 0;
+    const r = repo(async (endpoint, init) => {
+      calls++;
+      assert.equal(String(endpoint), `${url}/rpc`);
+      assert.equal(init!.redirect, "error");
+      const headers = new Headers(init!.headers);
+      assert.equal(headers.get("Authorization"), BASIC_AUTH);
+      assert.equal(headers.get("surreal-auth-ns"), config.namespace);
+      assert.equal(headers.get("surreal-auth-db"), config.database);
+      assert.equal(headers.get("surreal-ns"), config.namespace);
+      assert.equal(headers.get("surreal-db"), config.database);
+      const rpc = parse(init); assert.equal(rpc.method, "query");
+      for (const secret of [BASIC_USER, BASIC_PASSWORD, BASIC_AUTH]) assert.equal(String(init!.body).includes(secret), false);
+      return respond(rpc, calls === 1 ? rawSnapshot() : receipt(rpc));
+    }, { url, dockerLocal: url === "http://surrealdb:8000", token: undefined, user: BASIC_USER, password: BASIC_PASSWORD });
+    assert.deepEqual(await r.load(), { revision: 0, records: [] });
+    assert.equal(await r.commit(one()), 1);
+    assert.equal(calls, 2, "one request per read/write, no token handshake or extra auth request");
+  }
+});
+test("auth mode is exclusive, credentials are complete and malformed text never reaches fetch", () => {
+  const fetch: typeof globalThis.fetch = async () => { throw new Error("Invalid config must not fetch"); };
+  for (const auth of [
+    { token: TOKEN, user: BASIC_USER, password: BASIC_PASSWORD }, { token: TOKEN, user: BASIC_USER }, { token: TOKEN, password: BASIC_PASSWORD },
+    { token: "", user: BASIC_USER, password: BASIC_PASSWORD }, { token: undefined },
+    { token: undefined, user: BASIC_USER }, { token: undefined, password: BASIC_PASSWORD },
+    ...["", "   ", "invalid:user", "bad\nuser", "bad\u0000user", "bad\ud800"].map((user) => ({ token: undefined, user, password: BASIC_PASSWORD })),
+    ...["", "   ", "bad\npassword", "bad\u0000password", "bad\u007f", "bad\ud800"].map((password) => ({ token: undefined, user: BASIC_USER, password })),
+  ]) assert.throws(() => repo(fetch, auth), code("configuration"));
+});
+test("Docker plaintext exception requires explicit opt-in and exact private service endpoint", async () => {
+  const fetch: typeof globalThis.fetch = async (url, init) => {
+    assert.equal(String(url), "http://surrealdb:8000/rpc"); assert.equal(init!.redirect, "error");
+    return respond(parse(init), rawSnapshot());
+  };
+  for (const url of ["http://surrealdb:8000", "http://surrealdb:8000/", "http://surrealdb:8000/rpc"]) {
+    assert.throws(() => repo(fetch, { url }), code("configuration"));
+    assert.throws(() => repo(fetch, { url, dockerLocal: false }), code("configuration"));
+    assert.deepEqual(await repo(fetch, { url, dockerLocal: true }).load(), { revision: 0, records: [] });
+  }
+  for (const url of [
+    "http://surrealdb", "http://surrealdb:80", "http://surrealdb:8001", "http://surrealdb:08000", "http://surrealdb.example:8000",
+    "http://surrealdb.:8000", "http://SURREALDB:8000", "http://%73urrealdb:8000", "http://surrealdb:8000/proxy/rpc",
+    "http://surrealdb:8000/rpc/", "http://surrealdb:8000//rpc", "http://surrealdb:8000/x/../rpc", "http://surrealdb:8000/%2e/rpc",
+    "http://surrealdb:8000\\rpc", "http://surrealdb:8000?", "http://surrealdb:8000#", "http://surrealdb:8000/rpc?token=secret",
+    "http://user:pass@surrealdb:8000", "http://surrealdb:8000@evil.invalid", "http://10.0.0.1:8000", "http://evil.invalid:8000",
+  ]) assert.throws(() => repo(fetch, { url, dockerLocal: true }), code("configuration"));
+  assert.throws(() => repo(fetch, { dockerLocal: "1" as unknown as boolean }), code("configuration"));
+  for (const url of ["http://localhost:8000", "http://127.0.0.1:9000", "http://[::1]:8000", "https://remote.invalid/proxy"])
+    for (const dockerLocal of [true, false]) assert.ok(repo(fetch, { url, dockerLocal }) instanceof SurrealMemoryRepository);
+});
+test("env supports either auth mode and validates Docker opt-in without weakening test isolation", async () => {
+  const basicEnv = { ...env, PYGMALION_MEMORY_SURREAL_TOKEN: undefined, PYGMALION_MEMORY_SURREAL_USER: BASIC_USER,
+    PYGMALION_MEMORY_SURREAL_PASSWORD: BASIC_PASSWORD, PYGMALION_MEMORY_SURREAL_URL: "http://surrealdb:8000", PYGMALION_MEMORY_SURREAL_DOCKER_LOCAL: "1" };
+  assert.throws(() => createSurrealMemoryRepositoryFromEnv(config.storeId, basicEnv), code("configuration"));
+  assert.throws(() => new SurrealMemoryRepository({ ...config, token: undefined, user: BASIC_USER, password: BASIC_PASSWORD, dockerLocal: true }), code("configuration"));
+  assert.ok(createMemoryRepository("/tmp/basic-config-fixture", { ...basicEnv, PYGMALION_MEMORY_SURREAL_DOCKER_LOCAL: "INVALID" }) instanceof InMemoryMemoryRepository);
+  const blockedFetch = globalThis.fetch;
+  delete process.env.PYGMALION_TEST;
+  try {
+    let calls = 0;
+    globalThis.fetch = async (url, init) => {
+      calls++; assert.equal(String(url), "http://surrealdb:8000/rpc");
+      const headers = new Headers(init!.headers); assert.equal(headers.get("Authorization"), BASIC_AUTH);
+      assert.equal(headers.get("surreal-auth-ns"), config.namespace); assert.equal(headers.get("surreal-auth-db"), config.database);
+      return respond(parse(init), rawSnapshot());
+    };
+    const r = createSurrealMemoryRepositoryFromEnv(config.storeId, basicEnv);
+    assert.equal(calls, 0, "construction never connects");
+    assert.deepEqual(await r.load(), { revision: 0, records: [] }); assert.equal(calls, 1);
+    const compose = createSurrealMemoryRepositoryFromEnv(config.storeId, { ...basicEnv, PYGMALION_MEMORY_SURREAL_TOKEN: "" });
+    assert.deepEqual(await compose.load(), { revision: 0, records: [] }); assert.equal(calls, 2, "Compose clears inherited TOKEN with exact empty env value");
+    for (const key of ["PYGMALION_MEMORY_SURREAL_URL", "PYGMALION_MEMORY_SURREAL_NS", "PYGMALION_MEMORY_SURREAL_DB", "PYGMALION_MEMORY_SURREAL_USER", "PYGMALION_MEMORY_SURREAL_PASSWORD", "PYGMALION_MEMORY_SURREAL_DOCKER_LOCAL"])
+      assert.throws(() => createSurrealMemoryRepositoryFromEnv(config.storeId, { ...basicEnv, [key]: undefined }), code("configuration"));
+    for (const key of ["PYGMALION_MEMORY_SURREAL_USER", "PYGMALION_MEMORY_SURREAL_PASSWORD"])
+      for (const value of ["", "   "]) assert.throws(() => createSurrealMemoryRepositoryFromEnv(config.storeId, { ...basicEnv, [key]: value }), code("configuration"));
+    assert.ok(createSurrealMemoryRepositoryFromEnv(config.storeId, { ...env, PYGMALION_MEMORY_SURREAL_USER: "", PYGMALION_MEMORY_SURREAL_PASSWORD: "" }) instanceof SurrealMemoryRepository);
+    for (const token of [TOKEN, " "]) assert.throws(() => createSurrealMemoryRepositoryFromEnv(config.storeId, { ...basicEnv, PYGMALION_MEMORY_SURREAL_TOKEN: token }), code("configuration"));
+    for (const value of ["", "true", "yes", "01", " 1 ", "2", "INVALID"]) assert.throws(() => createSurrealMemoryRepositoryFromEnv(config.storeId, { ...basicEnv, PYGMALION_MEMORY_SURREAL_DOCKER_LOCAL: value }), code("configuration"));
+    assert.throws(() => createSurrealMemoryRepositoryFromEnv(config.storeId, { ...basicEnv, PYGMALION_MEMORY_SURREAL_DOCKER_LOCAL: "0" }), code("configuration"));
+    assert.ok(createSurrealMemoryRepositoryFromEnv(config.storeId, { ...env, PYGMALION_MEMORY_SURREAL_DOCKER_LOCAL: "0" }) instanceof SurrealMemoryRepository);
+    assert.throws(() => createSurrealMemoryRepositoryFromEnv(config.storeId, { ...basicEnv, PYGMALION_TEST: "1" }), code("configuration"));
+    assert.equal(calls, 2, "invalid config never connects");
+  } finally { globalThis.fetch = blockedFetch; process.env.PYGMALION_TEST = "1"; }
+});
+test("Basic auth errors are sanitized with no fallback, sign-in or automatic mutation retry", async () => {
+  for (const failure of ["transport", "http", "protocol", "statement"] as const) {
+    let calls = 0;
+    const r = repo(async (_url, init) => {
+      calls++; assert.equal(new Headers(init!.headers).get("Authorization"), BASIC_AUTH);
+      const secrets = `${BASIC_USER} ${BASIC_PASSWORD} ${BASIC_AUTH}`;
+      if (failure === "transport") throw new Error(secrets);
+      if (failure === "http") return new Response(secrets, { status: 401 });
+      const rpc = parse(init);
+      if (failure === "protocol") return new Response(JSON.stringify({ id: rpc.id, error: { message: secrets } }), { status: 200 });
+      const result = envelope(rpc, receipt(rpc)); result.result[0] = { status: "ERR", result: secrets };
+      return new Response(JSON.stringify(result), { status: 200 });
+    }, { token: undefined, user: BASIC_USER, password: BASIC_PASSWORD });
+    await assert.rejects(r.commit(one()), code(failure)); assert.equal(calls, 1);
+  }
+  let calls = 0;
+  await assert.rejects(repo(async () => { calls++; return new Response("", { status: 302, headers: { Location: "https://evil.invalid" } }); },
+    { token: undefined, user: BASIC_USER, password: BASIC_PASSWORD, url: "http://surrealdb:8000", dockerLocal: true }).commit(one()), code("http"));
+  assert.equal(calls, 1);
+});
 test("commit has atomic CAS, first CREATE, durable digest receipt and no payload interpolation", async () => {
   let captured: Rpc | undefined;
   const r = repo(async (url, init) => {
     assert.equal(String(url), "https://example.invalid/proxy/rpc"); assert.equal(init!.redirect, "error");
     const headers = new Headers(init!.headers); assert.equal(headers.get("Authorization"), `Bearer ${TOKEN}`);
+    assert.equal(headers.has("surreal-auth-ns"), false); assert.equal(headers.has("surreal-auth-db"), false);
     assert.equal(headers.get("surreal-ns"), config.namespace); assert.equal(headers.get("surreal-db"), config.database);
     captured = parse(init); return respond(captured);
   }, { url: "https://example.invalid/proxy/" });

@@ -11,7 +11,7 @@
 
 | 项 | 要求 |
 |---|---|
-| 服务器 | 1 核 1G 足够（不跑模型，只转发 DeepSeek API） |
+| 服务器 | 同时运行 Node 和本机 SurrealDB；建议从 2GB 内存起评估，实际容量/负载需实测（不跑模型） |
 | 系统 | 任意 Linux（有 Docker 就行） |
 | 域名 | 强烈建议有。没有的话见最后「没有域名」 |
 | DeepSeek key | 手机和服务器都要能出网 |
@@ -25,7 +25,7 @@
 
 ## 一、准备数据
 
-数据在 `data/`（人格、记忆、聊天记录）。**先把它从 Mac 拷到服务器**：
+旧版数据在应用数据目录（人格、SQLite 记忆、聊天记录）。**首次迁移先把完整旧数据从 Mac 拷到服务器**；切换后长期记忆位于本机 Docker 持久卷，不能只拷贝这个目录搬迁新部署。
 
 ```bash
 # 在 Mac 上
@@ -108,13 +108,27 @@ PYGMALION_PASSWORD=换成你自己的密码
 
 ---
 
-## 四、起服务
+## 四、本机数据库与应用一起启动
+
+**SurrealDB 就部署在这台服务器的 Docker 中，不需要云账号或手动 token。** 记忆落本机 SurrealKV 持久卷；数据库不发布宿主机端口，只接入与应用之间的私有 Docker 网络，不加入 nginx 共享网络。
+
+先确保环境配置中的 `NGINX_NETWORK` 与 nginx 实际网络一致，再初始化本机随机数据库密码：
 
 ```bash
-docker compose up -d --build    # 首次/依赖变更要 --build（sharp 装在镜像里）
-docker compose logs -f          # 看日志
+sh deploy/init-memory.sh       # 需要 openssl；只生成一次，不覆盖已有凭据
+```
+
+**已有旧记忆：不要直接起应用。** 先按[本机 Docker 迁移步骤](<memory-surreal-migration.md#0-本机-docker服务器上直接用这一套>)停旧 writer、备份、仅起数据库、预检、导入。每个实际 owner 分别迁移，成功后再运行下面的启动命令。全新空白部署可直接启动：
+
+```bash
+docker compose up -d --build    # 自动起库、初始化 DB 级账号，再启动应用
+docker compose logs -f pygmalion surrealdb
 curl http://127.0.0.1:8791/healthz
 ```
+
+初始化凭据在 `.local-memory/`（0700/0600），不要公开或提交；应用只拿数据库级账号，不拿数据库 root 密码，也不需要维护短期登录 token。再次执行初始化只验证复用旧凭据；缺失/损坏时会拒绝，不自动覆盖已有数据库密码。
+
+**不要 `docker compose down -v`，不要清理 `surreal-memory` 卷。** 容器重建不会删除记忆，但删卷会；更改 Compose 项目名会使用不同的卷，不能用改名方式搬数据。
 
 看到 `{"ok":true,...}` 就成了。
 
@@ -198,19 +212,19 @@ docker inspect nginx --format '{{range $k,$v := .NetworkSettings.Networks}}{{$k}
 
 ## 六、备份
 
-数据全在一个目录里，备份就是打包它：
+切换后数据分两处：应用的数据目录（聊天记录/注册表/本地状态/附件）和本机 Docker 的 `surreal-memory` 持久卷（长期记忆）。**只打包应用目录不再是完整备份。**
 
 ```bash
-# 聊天记录是 SQLite，热备要用 .backup，不能直接 cp
-docker compose exec pygmalion node -e "
-  const {DatabaseSync}=require('node:sqlite');
-  new DatabaseSync('/data/chatlogs/chat.sqlite3').exec(\"VACUUM INTO '/data/backup.sqlite3'\");
-"
-
-tar czf ~/pygmalion-$(date +%F).tgz -C /opt/pygmalion data
+# 一致切点：先停止所有应用 writer，让数据库继续运行
+docker compose stop pygmalion
+# 导出所选 owner 的完整记忆快照，并备份聊天记录/注册表和脚本列出的状态文件
+docker compose run --rm --no-deps pygmalion \
+  node --no-warnings --experimental-strip-types scripts/data-backup.ts --persona=virgo
+# 核对备份成功后再启动
+docker compose up -d pygmalion
 ```
 
-建议加个 cron，每天一次。
+多个 owner 要分别备份；上传附件另行保存。数据库持久卷和 `.local-memory/` 凭据应另有受保护的独立备份，遵循停写/停库或数据库官方一致备份方式，不能热拷 RocksDB 文件。已有快照导出不等于自动恢复工具；恢复演练、跨存储一致性和回滚限制见[迁移指南](<memory-surreal-migration.md#7-备份与维护变化>)。
 
 ---
 

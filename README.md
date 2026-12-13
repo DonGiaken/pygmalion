@@ -2,7 +2,7 @@
 
 > *eburnea virgo* — 象牙少女
 
-情感陪伴型机器人。**长期关系型**，单用户。记忆以 SurrealDB 为唯一主库，聊天记录/人格注册表仍使用 SQLite；是否本地部署由配置决定。
+情感陪伴型机器人。**长期关系型**，单用户。记忆以 SurrealDB 为唯一主库，默认 Docker 部署在自己的服务器上、写本机持久卷，不需云账号或手动 token；聊天记录/人格注册表仍使用 SQLite。
 
 > **记忆存储已切换**：不再提供 SQLite 记忆回退或可选投影。已有数据必须显式迁移，见[部署与迁移指南](<docs/memory-surreal-migration.md>)。本次开发没有读取或迁移真实数据。
 
@@ -31,14 +31,20 @@
 
 ## 快速开始
 
+推荐沿用本机 Docker 部署（已有 nginx 共享网络）：
+
 ```bash
-pnpm install
-cp .env.example .env     # 填写 LLM_* 和四个 PYGMALION_MEMORY_SURREAL_* 项
-# 先部署 SurrealDB 4.x；已有记忆先按迁移指南停写、备份、dry-run、显式导入
-pnpm web                 # 网页版 → http://127.0.0.1:8787
+cp .env.example .env     # 首次配置；已有 .env 不要覆盖。填写 LLM、Web 登录和 NGINX_NETWORK
+sh deploy/init-memory.sh # 自动生成本机数据库密码，无需 token
+# 已有记忆先按下面的迁移指南停写、备份、预检、显式导入；不要直接启动空目标
+# 全新部署，或完成迁移后：
+docker compose up -d --build
+# 网页版 → http://127.0.0.1:8791（nginx 仍反代 pygmalion:8787）
 ```
 
-命令行版：`pnpm chat`
+[完整部署](<docs/deploy.md>) · [已有 SQLite 记忆的一组迁移命令](<docs/memory-surreal-migration.md#0-本机-docker服务器上直接用这一套>)。数据库在同机 Docker 私有网络中，不发布端口；持久卷保留重启/重建后的数据，但不能执行 `down -v` 删除卷。
+
+自行部署数据库并在宿主机配置连接的开发模式仍可使用 `pnpm install && pnpm web` 或命令行版 `pnpm chat`；USER/PASSWORD 与 TOKEN 二选一。它不会自动连接未发布端口的 Compose 数据库。
 
 任何 **OpenAI 兼容**接口都可以：DeepSeek / OpenAI / Moonshot / 本地 vLLM 等。
 
@@ -106,11 +112,12 @@ PYGMALION_PORT=8788 pnpm web
 
 ```bash
 pnpm typecheck
-pnpm test:memory                # 8 个隔离套件，无真实凭证/服务
-pnpm test:memory:integration    # 显式可选：一次性 Docker SurrealDB 4.0.2
+pnpm test:memory                # 9 个隔离套件，无真实凭证/服务
+pnpm test:memory:integration    # 显式可选：一次性 Docker SurrealDB 4.0.2 协议验证
+pnpm test:memory:local-integration # 显式可选：隔离 Compose、本机账号/迁移/卷持久性
 ```
 
-普通测试在临时目录运行，清空继承的 API 凭证，使用进程内仓储替身，不打开真实记忆库、不自动连接 SurrealDB。真实协议集成仅连接它自己创建的 loopback 容器，无数据卷、无部署配置，结束清理。
+普通测试在临时目录运行，清空继承的 API 凭证，使用进程内仓储替身，不打开真实记忆库、不自动连接 SurrealDB。协议集成仅连接自己创建的 loopback 容器；本机部署集成复制 Compose 拓扑到临时项目，使用合成 SQLite、随机凭据和独立测试卷，验证容器重建后数据仍在。两者都不读取真实部署配置/数据，结束只清理自己创建的资源。
 
 [旧 smoke 入口](<scripts/smoke-test.sh>) 现在只包装类型检查与隔离回归，**不再代表旧版整套 HTTP E2E/跨进程持久性测试**。历史直接 SQL 操作记忆库的检查已退役，不能通过给生产添加 SQLite 回退来维持它们。
 

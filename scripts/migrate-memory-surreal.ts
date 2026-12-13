@@ -12,7 +12,8 @@ Default: offline, read-only dry-run. No target or environment configuration need
 --store-id must exactly equal the application's path relative to PYGMALION_DATA_DIR
 (e.g. personas/alice/memory), even when --source is a relocated backup file.
 Dry-run prints only counts, hashes, defaulting rules and migration warnings.
---apply requires PYGMALION_MEMORY_SURREAL_URL/NS/DB/TOKEN (SurrealDB 4.x).
+--apply requires PYGMALION_MEMORY_SURREAL_URL/NS/DB plus USER/PASSWORD or TOKEN (tested4.0.2).
+Local Docker deployment supplies these automatically to docker compose run pygmalion.
 --source-stopped acknowledges ALL old application writers have been stopped.
 Use an intact SQLite file with its WAL/shm companions, or a consistent SQLite backup;
 never copy just the main file from a live WAL database. The tool uses readOnly:true

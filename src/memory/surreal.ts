@@ -37,7 +37,12 @@ export interface SurrealMemoryRepositoryOptions {
   url: string;
   namespace: string;
   database: string;
-  token: string;
+  /** Choose exactly one auth mode: Bearer token OR a database-level user/password pair. */
+  token?: string;
+  user?: string;
+  password?: string;
+  /** Explicit private Compose network exception, only http://surrealdb:8000[/rpc]. */
+  dockerLocal?: boolean;
   timeoutMs?: number;
   /** Explicit non-network stub required in test mode. */
   fetch?: typeof globalThis.fetch;
@@ -53,14 +58,18 @@ function endpoints(c: MemoryChange): [MemoryTable, string, MemoryTable, string] 
   return c.table === "memory_link" ? ["memory_trace", String(d.aId), "memory_trace", String(d.bId)]
     : [d.fromTable as MemoryTable, String(d.from), d.toTable as MemoryTable, String(d.to)];
 }
-function rpcEndpoint(raw: string): string {
+function rpcEndpoint(raw: string, dockerLocal = false): string {
+  if (typeof dockerLocal !== "boolean") fail("configuration", "SurrealDB dockerLocal must be a boolean.");
   if (typeof raw !== "string" || !raw || /[\s\u0000-\u001f\u007f]/u.test(raw)) fail("configuration", "SurrealDB URL is invalid.");
   let url: URL;
   try { url = new URL(raw); } catch { return fail("configuration", "SurrealDB URL is invalid."); }
   const local = url.hostname === "localhost" || url.hostname === "[::1]" || /^127\.\d+\.\d+\.\d+$/u.test(url.hostname);
+  // Match the RAW URL, not a normalized origin: no aliases, encoded hostname,
+  // arbitrary ports, proxy paths or dot-segment/backslash normalization loopholes.
+  const compose = dockerLocal && /^http:\/\/surrealdb:8000(?:\/|\/rpc)?$/u.test(raw);
   if (url.username || url.password || raw.includes("?") || raw.includes("#") ||
-      (url.protocol !== "https:" && !(url.protocol === "http:" && local))) {
-    fail("configuration", "SurrealDB requires HTTPS (loopback HTTP allowed), without URL credentials, query or fragment.");
+      (url.protocol !== "https:" && !(url.protocol === "http:" && (local || compose)))) {
+    fail("configuration", "SurrealDB requires HTTPS or loopback HTTP; explicitly enabled private Docker HTTP is limited to surrealdb:8000. URL credentials, query and fragment are forbidden.");
   }
   const path = url.pathname.replace(/\/+$/u, "");
   if (path.endsWith("/sql")) fail("configuration", "SurrealDB URL must be a base URL or /rpc, not /sql.");
@@ -69,6 +78,23 @@ function rpcEndpoint(raw: string): string {
 function header(value: string): string {
   if (typeof value !== "string" || !/^[\x21-\x7e]+$/u.test(value)) fail("configuration", "SurrealDB NS/DB/TOKEN must be nonempty visible ASCII without whitespace.");
   return value;
+}
+function authHeaders(options: SurrealMemoryRepositoryOptions, namespace: string, database: string): Record<string, string> {
+  const hasToken = options.token !== undefined, hasUser = options.user !== undefined, hasPassword = options.password !== undefined;
+  if (hasToken && (hasUser || hasPassword)) fail("configuration", "SurrealDB authentication is ambiguous; choose TOKEN or USER/PASSWORD, not both.");
+  if (hasToken) return { Authorization: `Bearer ${header(options.token!)}` };
+  if (!hasUser || !hasPassword) fail("configuration", "SurrealDB requires TOKEN or a complete database USER/PASSWORD pair.");
+  const user = options.user!, password = options.password!;
+  // Basic uses the first colon as its separator. Preserve password bytes (spaces,
+  // colons and UTF-8 included), but never silently encode malformed Unicode.
+  if ([user, password].some((v) => typeof v !== "string" || !v.trim() || /[\u0000-\u001f\u007f]/u.test(v) || Buffer.from(v, "utf8").toString("utf8") !== v) || user.includes(":")) {
+    fail("configuration", "SurrealDB USER/PASSWORD must be nonempty valid text without control characters; USER cannot contain a colon.");
+  }
+  // v4.0.2 HTTP middleware uses these to locate DATABASE-level users, separately
+  // from query context (surreal-ns/db). Never fall back to root authentication.
+  // https://github.com/surrealdb/surrealdb/blob/v4.0.2/surrealdb/server/src/ntw/auth.rs
+  return { Authorization: `Basic ${Buffer.from(`${user}:${password}`, "utf8").toString("base64")}`,
+    "surreal-auth-ns": namespace, "surreal-auth-db": database };
 }
 // Bootstrap only the isolated authoritative namespace, within the same transaction
 // as every read/write. Never OVERWRITE an existing schema or grant public access.
@@ -247,8 +273,8 @@ export class SurrealMemoryRepository implements MemoryRepository {
     // scope, and scoped /rpc/ns/db routing is not available in that release.
     // Strict identifier validation above makes these quoted identifiers inert.
     this.#scope = `USE NS \`${namespace}\` DB \`${database}\`;\n`;
-    this.#endpoint = rpcEndpoint(options.url);
-    this.#headers = { Accept: "application/json", "Content-Type": "application/json", Authorization: `Bearer ${header(options.token)}`,
+    this.#endpoint = rpcEndpoint(options.url, options.dockerLocal);
+    this.#headers = { Accept: "application/json", "Content-Type": "application/json", ...authHeaders(options, namespace, database),
       "surreal-ns": namespace, "surreal-db": database };
     this.#timeoutMs = options.timeoutMs ?? 10_000;
     if (!Number.isInteger(this.#timeoutMs) || this.#timeoutMs < 1 || this.#timeoutMs > 120_000) fail("configuration", "SurrealDB timeoutMs must be an integer between 1 and 120000.");
@@ -309,9 +335,16 @@ export function createMemoryRepository(dir: string, env: Environment = process.e
 export function createSurrealMemoryRepositoryFromEnv(storeId: string, env: Environment = process.env): SurrealMemoryRepository {
   if (isTestMode() || env.PYGMALION_TEST === "1") fail("configuration", "Migration network targets are disabled in test mode; inject a repository in tests.");
   const url = env.PYGMALION_MEMORY_SURREAL_URL, namespace = env.PYGMALION_MEMORY_SURREAL_NS,
-    database = env.PYGMALION_MEMORY_SURREAL_DB, token = env.PYGMALION_MEMORY_SURREAL_TOKEN;
-  if (![url, namespace, database, token].every((v) => typeof v === "string" && v.trim())) fail("configuration", "Memory requires PYGMALION_MEMORY_SURREAL_URL/NS/DB/TOKEN; SQLite and in-memory production fallbacks are not supported.");
-  const rawTimeout = env.PYGMALION_MEMORY_SURREAL_TIMEOUT_MS;
+    database = env.PYGMALION_MEMORY_SURREAL_DB;
+  // Compose may explicitly clear inherited credentials with an exact empty value.
+  // Normalize only optional env auth fields, never whitespace or constructor options.
+  const optionalAuth = (value: string | undefined) => value === "" ? undefined : value;
+  const token = optionalAuth(env.PYGMALION_MEMORY_SURREAL_TOKEN),
+    user = optionalAuth(env.PYGMALION_MEMORY_SURREAL_USER), password = optionalAuth(env.PYGMALION_MEMORY_SURREAL_PASSWORD);
+  if (![url, namespace, database].every((v) => typeof v === "string" && v.trim())) fail("configuration", "Memory requires PYGMALION_MEMORY_SURREAL_URL/NS/DB and TOKEN or USER/PASSWORD; SQLite and in-memory production fallbacks are not supported.");
+  const rawTimeout = env.PYGMALION_MEMORY_SURREAL_TIMEOUT_MS, dockerLocal = env.PYGMALION_MEMORY_SURREAL_DOCKER_LOCAL;
   if (rawTimeout !== undefined && !/^[1-9][0-9]*$/u.test(rawTimeout)) fail("configuration", "SurrealDB memory timeout must be an integer from 1 to 120000 milliseconds.");
-  return new SurrealMemoryRepository({ storeId, url: url!, namespace: namespace!, database: database!, token: token!, timeoutMs: rawTimeout === undefined ? undefined : Number(rawTimeout) });
+  if (dockerLocal !== undefined && dockerLocal !== "0" && dockerLocal !== "1") fail("configuration", "PYGMALION_MEMORY_SURREAL_DOCKER_LOCAL must be 0 or 1 when set.");
+  return new SurrealMemoryRepository({ storeId, url: url!, namespace: namespace!, database: database!, token, user, password,
+    dockerLocal: dockerLocal === "1", timeoutMs: rawTimeout === undefined ? undefined : Number(rawTimeout) });
 }

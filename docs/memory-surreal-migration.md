@@ -1,5 +1,50 @@
 # 记忆主库切换到 SurrealDB
 
+## 0. 本机 Docker：服务器上直接用这一套
+
+**无需 SurrealDB 云账号，无需手动 token。** [Compose](<../docker-compose.yml>) 在同一台服务器启动 SurrealDB 4.0.2，记忆写入本机持久卷；数据库只接入私有内部网络，不发布任何宿主机端口、不接入 nginx 网络。应用使用初始化时生成的数据库级账号密码，不依赖短期登录 token。
+
+已有 Docker 部署，在项目目录执行（示例为 `virgo`；源路径和 owner 必须对应实际记忆目录）：
+
+```bash
+# 1. 生成本机随机凭据；重复执行只验证并复用，不覆盖旧密码
+sh deploy/init-memory.sh
+
+# 2. 停止旧应用；其他 CLI/worker/旧投影 writer 也必须停止
+# 此时不要启动新版本应用，否则空目标会触发旧记忆保护
+# 如当前用 systemd/pm2 等部署，改用对应的停服务命令
+docker compose stop pygmalion
+
+# 3. 停写后备份完整目录，包含 WAL/shm；备份放在仓库外
+cp -a data "../pygmalion-data-backup-$(date +%Y%m%d-%H%M%S)"
+
+# 4. 只起本机数据库及账号初始化，不启动应用
+docker compose up -d memory-init
+docker compose build pygmalion
+
+# 5. 预检（--no-deps 避免连带启动服务，CLI 默认不连接数据库）
+docker compose run --rm --no-deps pygmalion \
+  node --no-warnings --experimental-strip-types scripts/migrate-memory-surreal.ts \
+  --source data/personas/virgo/memory/memories.sqlite3 \
+  --store-id personas/virgo/memory
+
+# 6. 预检通过后导入；不要跳过上面的停写/备份
+docker compose run --rm pygmalion \
+  node --no-warnings --experimental-strip-types scripts/migrate-memory-surreal.ts \
+  --source data/personas/virgo/memory/memories.sqlite3 \
+  --store-id personas/virgo/memory --apply --source-stopped
+
+# 7. 看到 applied，再启动新应用；每个实际记忆 owner 都要分别迁移
+docker compose up -d pygmalion
+```
+
+全新空白部署不需要迁移，只需生成凭据后 `docker compose up -d --build`。仍需原有应用配置（LLM、Web 登录、`NGINX_NETWORK`），但不用填写任何 Surreal token。主机不需要安装 Node/pnpm；凭据初始化需要 `sh`、`openssl` 和常规 POSIX 工具。
+
+- `.local-memory/` 保存随机凭据，权限为目录 0700/文件 0600，已排除 Git 与镜像构建；请在受保护的位置备份，不删除重建来“重置密码”。应用不会获得 root 凭据，初始化只创建缺失账号，不覆盖已有账号。
+- 数据卷名由 Compose 项目名决定（通常 `<项目名>_surreal-memory`）。**不要执行 `docker compose down -v` 或 volume prune**；更换项目名/部署目录可能连接到另一个空卷，不能当作数据搬迁。保留原项目名或显式迁移卷。
+- 数据库重启/容器重建不会删除持久卷。主机损坏仍会丢数据，必须另做备份；只复制应用 `data/` 不再包含新写入的长期记忆。
+- 直接在宿主机跑 `pnpm web` 不会自动连接这个未发布端口的数据库；本方案的应用、迁移和维护均通过 Compose 执行。
+
 ## 1. 已实现的边界
 
 本轮是用户明确要求的**记忆系统存储替换**，不是把旧投影改个名字：
@@ -14,20 +59,23 @@
 
 ## 2. 部署配置与数据位置
 
-生产配置四项必须齐全，见[环境模板](<../.env.example>)：
+本机 Compose 已自动配置。**仅自行部署或宿主机直连**需要手填以下连接项，见[环境模板](<../.env.example>)；认证选择数据库级 USER/PASSWORD 或 TOKEN，不能同时设置：
 
 ```dotenv
 PYGMALION_MEMORY_SURREAL_URL=http://127.0.0.1:8000
 PYGMALION_MEMORY_SURREAL_NS=pygmalion
 PYGMALION_MEMORY_SURREAL_DB=memory
-PYGMALION_MEMORY_SURREAL_TOKEN=<operator-provided-token>
+PYGMALION_MEMORY_SURREAL_USER=pygmalion_memory
+PYGMALION_MEMORY_SURREAL_PASSWORD=<database-user-password>
+# 或使用 PYGMALION_MEMORY_SURREAL_TOKEN，删除上面两项
 ```
 
 - 实测版本为 **SurrealDB 4.0.2 HTTP `/rpc`**；不要把这当作已兼容其他 4.x 或 2.x/3.x，升级服务版本应重跑集成验证。
-- 本机 loopback 可用 HTTP，其他地址必须 HTTPS；禁止 URL 内凭证、查询串、片段和 HTTP 重定向。应用在容器里时，`127.0.0.1` 指该容器，不是宿主机；不要直接照搬示例地址。
+- 本机 loopback 可用 HTTP，其他地址默认必须 HTTPS。唯一额外例外是 Compose 显式设置 `PYGMALION_MEMORY_SURREAL_DOCKER_LOCAL=1` 后允许精确的 `http://surrealdb:8000`（或 `/rpc`）私有服务地址；不是对任意内网/公网 HTTP 放行。禁止 URL 内凭证、查询串、片段和重定向。容器中的 `127.0.0.1` 指容器本身。
 - namespace/database 标识限 ASCII 字母、数字、下划线、点和连字符。每次 RPC 明确选择目标库，避免认证会话丢失 header 作用域。
-- 应先部署服务、准备 namespace/database 和授权。适配器幂等初始化专用表，token 需要目标库的定义表和读写权限；表不设为匿名公开。不要把生产 root 凭证写进代码。
-- 所有表征、向量、来源及参与者 ID 会发送到配置的服务。是否本机部署是你的部署选择，不能再笼统说“数据全部保存在应用本地”。
+- 本机部署由一次性初始化容器准备 namespace/database 和数据库级 OWNER 账号，应用以 Basic 认证，每次请求明确认证作用域，不需要登录 token 续期。它只能管理目标库；数据库 root 凭据仅给数据库和初始化容器。自行部署也应创建数据库级账号，不把 root 密码给应用。
+- 适配器幂等初始化专用表，账号或 token 需要目标库的定义表和读写权限；表不设为匿名公开。TOKEN 模式仍不自动刷新令牌。
+- 表征、向量、来源及参与者 ID 发往配置的服务；默认 Compose 目标在本机。自行改成远程服务后不能再宣称数据库数据只在本机。LLM/embedding 外部请求是否出机仍由各自配置决定。
 - 每个记忆 owner 的 ID 是记忆目录相对 `PYGMALION_DATA_DIR` 的路径，例如 `personas/alice/memory`。整体搬迁数据根不会换 owner；改相对路径会换 owner。Web 中多个 persona 共用 avatar 的物理记忆目录，迁移应按实际目录/owner，而非盲目按 persona 列表重复导入。
 - 物理表使用 `pyg_memory_v1_*` 前缀，含 owner/revision 和 operation receipt。旧可选投影的 `memory_*` 表不是新主库；新代码不会使用或删除它们。
 
@@ -77,7 +125,7 @@ pnpm memory:migrate \
 
 ## 6. 显式导入与核对
 
-四个连接变量由外部环境提供。CLI 不自动读环境文件；若你选择使用自己的环境文件，显式由 Node 加载：
+连接与认证由外部环境提供。本机 Docker 请使用第 0 节命令，Compose 会注入；CLI 自身不自动读环境文件。自行部署选择自己的环境文件时，可显式由 Node 加载：
 
 ```bash
 # 先自行审阅配置和 dry-run 报告；此命令只在你决定切换后运行。
@@ -116,12 +164,16 @@ node --env-file=.env --experimental-strip-types scripts/migrate-memory-surreal.t
 ```bash
 pnpm typecheck
 pnpm test:memory
-# 显式选择：需要本机 Docker，固定版本镜像、容器内部临时 RocksDB，无主机挂载。
+# 显式选择：需要本机 Docker，固定版本镜像、容器内部临时持久存储，无主机挂载。
 pnpm test:memory:integration
+# 显式选择：复制真实 Compose 拓扑到临时项目，随机凭据/合成数据/一次性持久卷
+pnpm test:memory:local-integration
 ```
 
 [隔离回归入口](<../scripts/test-memory-suite.ts>) 对各套件使用独立进程、空环境文件、清空继承凭证。普通 `PYGMALION_TEST=1` 只使用共享进程内仓储替身，不连接服务、也不保证跨 OS 进程持久性。测试包含来源/绑定/激活、向量异步失败、草稿可见性、并发 CAS、未知 ACK、迁移/只读 WAL、会话失败传播与纯 prompt。
 
-[真实服务集成入口](<../scripts/test-memory-integration.ts>) 仅访问自己创建的 loopback Docker 容器：固定 SurrealDB 4.0.2、随机测试凭证、无主机数据挂载、子进程清空应用配置、合成 SQLite 源，结束删除该容器与临时目录。不连接已有实例、不读取真实数据。本轮已通过：真实 RPC、原生关系/联想边、首次与已有 owner 并发 CAS、原子失败回滚、服务已提交后丢 ACK 与精确重放、SQLite 迁移与回读、UUID/日期样式文本及 Float32 含负零保真。还实际重启了容器内 RocksDB 服务，确认图、向量、记录与迁移回执保留。这仍不能替代生产权限、备份恢复、网络分区/崩溃恢复/负载测试。
+[真实服务集成入口](<../scripts/test-memory-integration.ts>) 仅访问自己创建的 loopback Docker 容器：固定 SurrealDB 4.0.2、随机测试凭证、无主机数据挂载、子进程清空应用配置、合成 SQLite 源，结束删除该容器与临时目录。不连接已有实例、不读取真实数据。本轮已通过：真实 RPC、原生关系/联想边、首次与已有 owner 并发 CAS、原子失败回滚、服务已提交后丢 ACK 与精确重放、SQLite 迁移与回读、UUID/日期样式文本及 Float32 含负零保真。还实际重启了容器内数据库服务，确认图、向量、记录与迁移回执保留。这仍不能替代生产权限、备份恢复、网络分区/崩溃恢复/负载测试。
+
+[本机部署集成入口](<../scripts/test-memory-local-integration.ts>) 从实际 Compose 定义构造独立临时项目，保留数据库/初始化/私有网络/应用凭据与挂载配置，不启动真实 LLM 应用。只使用随机测试凭据、合成 SQLite、测试专用持久卷；验证数据库级 Basic 权限、root 凭据不进入应用、迁移及回读、容器重建与重复初始化后的持久性。数据库无发布端口，清理仅针对本次随机项目标签资源。普通隔离套件还覆盖凭据生成幂等、权限/符号链接拒绝、认证配置和初始化失败不自动重试查询。
 
 [旧 smoke 入口](<../scripts/smoke-test.sh>) 已改为安全兼容包装器。旧的直接 SQL 修改记忆、重启后检查测试库的整套 HTTP 冒烟不再适用；不能把新包装器通过说成原来的完整 HTTP E2E 覆盖。
