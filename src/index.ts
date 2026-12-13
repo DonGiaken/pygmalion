@@ -55,6 +55,7 @@ async function printAsHuman(messages: string[], userText = ""): Promise<void> {
 
 const llm = readLlmConfig();
 const session = new Session(PERSONA_ID, llm);
+await session.ready();
 
 const state = session.stateSummary();
 stdout.write(

@@ -107,8 +107,8 @@ const COMMANDS: Record<string, Command> = {
   // ── 自检 ──
   test: {
     script: "../scripts/smoke-test.sh",
-    summary: "端到端冒烟测试（31 项，需要 mock LLM，不用 API key）",
-    note: "改完任何东西都应该跑一遍 —— 它抓出过 26 项全红的回归",
+    summary: "类型检查 + 8 个隔离记忆回归套件，不用 API key",
+    note: "非完整 HTTP E2E；真实 SurrealDB 用 pnpm test:memory:integration 显式验证",
   },
   longrun: {
     script: "test-longrun.ts",

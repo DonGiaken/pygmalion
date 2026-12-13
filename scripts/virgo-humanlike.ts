@@ -13,12 +13,10 @@
  *   node --env-file=.env --experimental-strip-types scripts/virgo-humanlike.ts [--turns=12]
  */
 
-import { join } from "node:path";
-import { cpSync, mkdirSync, rmSync } from "node:fs";
+import { basename, dirname, join, resolve } from "node:path";
+import { cpSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 
-import { readLlmConfig } from "../src/llm.ts";
-import { personaDir } from "../src/paths.ts";
-import { Session } from "../src/session.ts";
+import { assertNotRealData, personaDir, personasRoot } from "../src/paths.ts";
 import { extractStyle, type StyledMessage } from "../src/style.ts";
 
 /** 强制长度模式下只用"有话可说"的话，避免拿「在吗」测长目标 */
@@ -50,19 +48,52 @@ const PROMPTS = [
   "你在想什么",
 ];
 
+// 演示只借用源人格文件；记忆使用进程内 test repository，绝不接触远端 owner。
+let temporaryDir: string | undefined;
+let session: import("../src/session.ts").Session | undefined;
+function createTestPersona(): string {
+  const source = personaDir("virgo");
+  process.env["PYGMALION_TEST"] = "1";
+  process.env["PYGMALION_NO_CHATLOG"] = "1";
+  mkdirSync(personasRoot(), { recursive: true });
+  const root = realpathSync(personasRoot());
+  const dir = mkdtempSync(join(root, "_vtest-"));
+  temporaryDir = dir;
+  assertNotRealData(dir);
+  for (const file of ["config.json", "persona.md", "behavior.json"]) cpSync(join(source, file), join(dir, file));
+  return dir;
+}
+async function cleanup(): Promise<void> {
+  try {
+    if (session) {
+      await session.flush();
+      await session.memory.flushEmbeddings();
+    }
+  } finally {
+    if (temporaryDir) {
+      const target = resolve(temporaryDir);
+      const root = realpathSync(personasRoot());
+      assertNotRealData(target);
+      if (dirname(target) !== root || !basename(target).startsWith("_vtest-")
+        || lstatSync(target).isSymbolicLink() || realpathSync(target) !== target) {
+        throw new Error(`拒绝删除未验证的测试目录：${target}`);
+      }
+      rmSync(target, { recursive: true });
+      temporaryDir = undefined;
+    }
+  }
+}
+
 async function main(): Promise<void> {
   const args = process.argv.slice(2);
   const tArg = args.find((a) => a.startsWith("--turns="));
   const n = tArg ? Number(tArg.split("=")[1]) : 12;
 
-  const dir = "/Users/chenjiaqing/work/agent/pygmalion/_vtest";
-  rmSync(dir, { recursive: true, force: true });
-  mkdirSync(dir, { recursive: true });
-  for (const f of ["config.json", "persona.md", "behavior.json"]) {
-    cpSync(join(personaDir("virgo"), f), `${dir}/${f}`);
-  }
-
-  const session = new Session("_vtest", readLlmConfig());
+  const dir = createTestPersona();
+  const { readLlmConfig } = await import("../src/llm.ts");
+  const { Session } = await import("../src/session.ts");
+  session = new Session(basename(dir), readLlmConfig());
+  await session.ready();
   const collected: string[] = [];
   const adherence: Array<{ target: number; actual: number }> = [];
 
@@ -89,7 +120,6 @@ async function main(): Promise<void> {
   if (nonEmpty.length < 5) {
     console.error(`收集到的消息太少（${nonEmpty.length}）`);
     process.exitCode = 1;
-    rmSync(dir, { recursive: true, force: true });
     return;
   }
 
@@ -187,7 +217,6 @@ async function main(): Promise<void> {
   console.log("\n她的原话样本（看波动）：");
   for (const m of nonEmpty.slice(0, 8)) console.log(`  [${m.length}字] ${m.slice(0, 40)}`);
 
-  rmSync(dir, { recursive: true, force: true });
 }
 
-main().catch((e) => { console.error(`[错误] ${(e as Error).message}`); process.exitCode = 1; });
+main().finally(cleanup).catch((e) => { console.error(`[错误] ${(e as Error).message}`); process.exitCode = 1; });

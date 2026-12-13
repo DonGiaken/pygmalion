@@ -287,6 +287,8 @@ export class Session {
   private pendingUserMessages = new Map<string, Message>();
   /** 后台记忆抽取等写回必须被 flush/shutdown 等到。 */
   private pendingTasks = new Set<Promise<void>>();
+  private initialization: Promise<void> | null = null;
+  private memoryWriteFailure: Error | null = null;
   /** 仅当前单联系人产品的旧记忆迁移 opt-in；未来多联系人必须关闭或显式迁移。 */
   private includeLegacyMemory = false;
 
@@ -344,7 +346,7 @@ export class Session {
     mkdirSync(this.memoryDir, { recursive: true });
 
     this.memory = new MemoryStore(this.memoryDir);
-    this.memory.load();
+
 
     const now = new Date();
     this.affect = applyDecay(
@@ -354,7 +356,7 @@ export class Session {
       ),
       now,
     );
-    this.archived = this.memory.applyForgetting(now);
+    this.archived = 0;
 
     this.behavior = loadBehaviorForPersona(personaId);
     // ★ 外部见闻：只在会话开始时施加一次极小的情绪偏移。
@@ -369,10 +371,19 @@ export class Session {
     saveMind(this.memoryDir, this.mind);
     this.extractor = new Extractor(llm);
     this.rng = rngFromEnv();
-    this.messages = this.memory.recentTurns(HISTORY_REPLAY).map((turn) => ({
-      role: turn.role === "user" ? ("user" as const) : ("assistant" as const),
-      content: turn.content,
-    }));
+    this.messages = [];
+  }
+
+  /** 所有入口先等待权威快照；初始化失败不伪装成空记忆。 */
+  ready(): Promise<void> {
+    return this.initialization ??= (async () => {
+      await this.memory.load();
+      this.archived = await this.memory.applyForgetting(this.clock());
+      this.messages = this.memory.recentTurns(HISTORY_REPLAY).map((turn) => ({
+        role: turn.role === "user" ? ("user" as const) : ("assistant" as const),
+        content: turn.content,
+      }));
+    })();
   }
 
   // ------------------------------------------------------------ 查询
@@ -446,7 +457,9 @@ export class Session {
   }
 
   /** 纠正她记错的东西 */
-  forget(id: string): boolean {
+  async forget(id: string): Promise<boolean> {
+    await this.ready();
+    await this.memory.refresh();
     return this.memory.forget(id);
   }
 
@@ -533,21 +546,18 @@ export class Session {
 
   private trackTask(task: Promise<unknown>): void {
     const tracked = task.then(() => {}, () => {
-      traceEvent("background-task-failed", {});
+      this.memoryWriteFailure ??= new Error("后台记忆未能确认持久化；请检查 SurrealDB 并重新加载会话，不能视为已经记住。");
+      traceEvent("memory-write-failed", {});
     });
     this.pendingTasks.add(tracked);
     void tracked.then(() => this.pendingTasks.delete(tracked));
   }
 
-  private activateMemory(selection: MemorySelection, turnId: string, now: Date, scopeId: string): void {
-    try {
-      const context = { turnId, now, scopeId, includeLegacy: this.includeLegacyMemory };
-      // 注入上下文只证明被注意，不声称模型真的复述/确认过事实。
-      this.memory.recordActivation({ ...context, ids: selection.directIds, mode: "attended" });
-      this.memory.recordActivation({ ...context, ids: selection.associatedIds, mode: "associated" });
-    } catch {
-      traceEvent("memory-activation-failed", {});
-    }
+  private async activateMemory(selection: MemorySelection, turnId: string, now: Date, scopeId: string): Promise<void> {
+    const context = { turnId, now, scopeId, includeLegacy: this.includeLegacyMemory };
+    // 注入上下文只证明被注意；只有远端确认提交后才算写回成功。
+    await this.memory.recordActivation({ ...context, ids: selection.directIds, mode: "attended" });
+    await this.memory.recordActivation({ ...context, ids: selection.associatedIds, mode: "associated" });
   }
 
   /**
@@ -645,25 +655,14 @@ export class Session {
     })();
   }
 
-  private async flushMemoryProjection(): Promise<void> {
-    try {
-      await this.memory.flushProjection();
-    } catch {
-      // 本地记忆已写入；投影 outbox 保留待重试，不能因此阻断聊天。
-      const unconfirmed = this.memory.projectionCommitUnconfirmed;
-      console.warn(unconfirmed
-        ? "[memory] 远端提交未确认，投影已暂停，需人工对账后恢复；本地记忆不受影响。"
-        : "[memory] 投影同步失败，保留待重试；本地记忆不受影响。");
-      traceEvent("memory-projection-flush-failed", { unconfirmed });
-    }
-  }
-
-  /** 排空后台抽取/写回，再提交投影；shutdown 不能越过仍在写记忆的任务。 */
+  /** 排空后台抽取/远端写回；失败必须由调用方看见，不能假称本地已保存。 */
   async flush(): Promise<void> {
+    await this.ready();
     while (this.pendingTasks.size > 0) {
       await Promise.all([...this.pendingTasks]);
     }
-    await this.flushMemoryProjection();
+    await this.memory.flushEmbeddings();
+    if (this.memoryWriteFailure) throw this.memoryWriteFailure;
   }
 
   private save(): void {
@@ -747,7 +746,7 @@ export class Session {
 
       const messages = splitMessages(reply);
       if (messages.length === 0) return [];
-      this.activateMemory(memorySelection, turnId, reachNow, scopeId);
+      await this.activateMemory(memorySelection, turnId, reachNow, scopeId);
 
       this.proactiveSent = true;
       const agentText = messages.join("\n");
@@ -765,8 +764,6 @@ export class Session {
 
       return messages;
     } finally {
-      // 成功/沉默/失败均尝试提交本轮已发生的写入，任务由 flush/shutdown 追踪。
-      this.trackTask(this.flushMemoryProjection());
       this.busy = false;
     }
   }
@@ -959,17 +956,14 @@ export class Session {
   }
 
   async respond(userText: string, options: RespondOptions = {}): Promise<string[]> {
-    try {
-      return await this.respondTurn(userText, options);
-    } finally {
-      // 预抽取即使随后沉默或生成失败也已写入，仍需在本轮边界同步投影。
-      this.trackTask(this.flushMemoryProjection());
-    }
+    return this.respondTurn(userText, options);
   }
 
   private async respondTurn(userText: string, options: RespondOptions): Promise<string[]> {
     this.lastTurnSilent = false;
     await this.flush();
+    // 同一像的其它会话可能已写入；抽取写回与行为取材前先刷新，不能等到构建 prompt 才刷新。
+    await this.memory.refresh();
 
     // 允许测试锚定时间，否则同样的配置在白天和半夜测出来的长度差一倍
     const now = this.clock();
@@ -1002,22 +996,23 @@ export class Session {
     // ★ ① 两阶段流水线第一步：先更新记忆与状态（独立 LLM 调用）。
     //   回复必须基于"刚记住的事"——你刚说考驾照，她回的时候就知道。
     //   （docs/agent-architecture.md §4）
-    //   失败兜底：抓异常、用上一轮的记忆与状态继续回复，绝不阻塞聊天。
+    //   抽取器失败可以退化；权威数据库写失败必须报错，不能声称已经记住。
     const extractSource = options.extractInput === undefined ? userText : options.extractInput;
     if (extractSource.trim().length > 0) {
-      try {
-        const extraction = await this.extractor.extract(extractSource, "", now);
+      const extraction = await this.extractor.extract(extractSource, "", now).catch(() => {
+        traceEvent("extract-failed", {});
+        return null;
+      });
+      if (extraction) {
         if (extraction.facts.length > 0) {
           // 预提取只表示用户这样说过，不是观察或核实，更不能认领第三人。
-          this.memory.addFacts(extraction.facts.map((fact) => ({ ...fact, source: "user" as const })), writeContext);
+          await this.memory.addFacts(extraction.facts.map((fact) => ({ ...fact, source: "user" as const })), writeContext);
           this.affect = applyFactStatus(this.affect, extraction.facts, now);
         }
         if (extraction.moodDelta !== 0) {
           this.affect = applyMoodDelta(this.affect, extraction.moodDelta);
         }
         this.save();
-      } catch {
-        traceEvent("extract-failed", {});
       }
     }
 
@@ -1150,8 +1145,6 @@ export class Session {
       }
     }
 
-    this.messages.push({ role: "assistant", content: reply });
-
     const raw = splitMessages(reply);
     if (raw.length === 0) {
       // ★ 模型偶尔会返回空。记忆与状态在第①步已经更新过，直接返回。
@@ -1181,7 +1174,7 @@ export class Session {
     // 去标点后也可能只剩空白；没有真正的输出就不强化、不抽取回复。
     if (!agentText.trim()) return [];
     // 长度重试只复用同一份 selection / turnId，最终非空回复才提交一次。
-    this.activateMemory(memorySelection, turnId, now, scopeId);
+    await this.activateMemory(memorySelection, turnId, now, scopeId);
 
     // 回复中的“共同时刻”只是模型生成材料，绝不能升级成用户事实。
     // source 的 Fact 枚举仍使用 inference；证据另行标记推断来源。
@@ -1198,9 +1191,13 @@ export class Session {
     };
     this.trackTask(this.extractor
       .extract(extractSource, agentText, now)
-      .then((shared) => {
-        if (shared.facts.length === 0) return;
-        this.memory.addFacts(
+      .catch(() => {
+        traceEvent("shared-extract-failed", {});
+        return null;
+      })
+      .then(async (shared) => {
+        if (!shared || shared.facts.length === 0) return;
+        await this.memory.addFacts(
           shared.facts.map((f) => ({
             ...f,
             source: "inference" as const,
@@ -1210,12 +1207,11 @@ export class Session {
         );
         this.save();
         traceEvent("shared-saved", { n: shared.facts.length });
-      })
-      .catch(() => traceEvent("shared-extract-failed", {}))
-      .finally(() => this.flushMemoryProjection()));
+      }));
     // ★ 上下文里存她**实际发出去的内容**（含拼在前面的溢出句、去标点后的样子），
     //   不能是生成前的原文 —— 否则她看到的自己和人看到的不一样。
-    this.messages[this.messages.length - 1] = { role: "assistant", content: agentText };
+    // 激活提交失败时不能把未发送的回复放进后续上下文。
+    this.messages.push({ role: "assistant", content: agentText });
     this.memory.appendTurn({
       role: "agent",
       content: agentText,

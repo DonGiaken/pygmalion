@@ -1,7 +1,7 @@
 /**
  * 数据审计（只读）：聊天记录 + 记忆库的现状与问题清单。
  *
- * ★ 只 SELECT、只读打开，任何情况下都不写库。服务器上可直接跑。
+ * ★ 记忆只读取 SurrealDB 快照；聊天仍只读 SQLite；不自动迁移/补算。
  *
  * 用法：
  *   本地：  node --experimental-strip-types scripts/data-audit.ts
@@ -16,7 +16,7 @@
  */
 
 import { existsSync } from "node:fs";
-import { join } from "node:path";
+import { createMemoryRepository } from "../src/memory/surreal.ts";
 import { DatabaseSync } from "node:sqlite";
 
 import { chatlogPath, dataRoot, personaMemoryDir } from "../src/paths.ts";
@@ -27,6 +27,7 @@ const personaArg = process.argv.find((a) => a.startsWith("--persona="));
 const PERSONA: string = personaArg
   ? personaArg.slice("--persona=".length)
   : (resolveDefaultPersonaId() ?? "virgo");
+if (!/^[A-Za-z0-9_-]+$/.test(PERSONA)) throw new Error("--persona 必须是合法的人格 id");
 
 /** 测试噪音消息的特征（重建时会跳过这些） */
 const NOISE = /排队测试|连发测试|立即显示测试|隧道测试|本地测试|冒烟|mock|测试-/;
@@ -101,30 +102,30 @@ if (!existsSync(chatDbPath)) {
 
 // ---------------------------------------------------------------- 记忆库
 
-const memDbPath = join(personaMemoryDir(PERSONA), "memories.sqlite3");
-const mem: Record<string, unknown> = {};
-let subjectless: Array<{ text: string; importance: number }> = [];
+const mem: Record<string, unknown> = { backend: "surrealdb" };
+const subjectless: Array<{ text: string; importance: number }> = [];
 
-if (!existsSync(memDbPath)) {
-  mem["error"] = "没有记忆库";
-} else {
-  const db = new DatabaseSync(memDbPath, { readOnly: true });
-  const facts = db
-    .prepare(
-      `SELECT text, importance, confidence, strength, embedding, archived_at, created_at
-       FROM memories WHERE kind='fact' AND superseded_by IS NULL`,
-    )
-    .all() as Array<{
-    text: string;
-    importance: number;
-    confidence: number;
-    strength: number | null;
-    embedding: Uint8Array | null;
-    archived_at: number | null;
-    created_at: number;
-  }>;
+try {
+  const repository = createMemoryRepository(personaMemoryDir(PERSONA));
+  const snapshot = await repository.load();
+  mem["owner"] = repository.storeId;
+  mem["revision"] = snapshot.revision;
+  const byTable: Record<string, number> = {};
+  for (const r of snapshot.records) byTable[r.table] = (byTable[r.table] ?? 0) + 1;
+  mem["recordsByTable"] = byTable;
+  const facts = snapshot.records.filter((r) => r.table === "memory_trace")
+    .map((r) => r.data as unknown as {
+      kind: string;
+      text: string;
+      importance: number;
+      strength: number | null;
+      embedding: number[] | null;
+      archivedAt: number | null;
+      supersededBy: string | null;
+    })
+    .filter((r) => r.kind === "fact" && r.supersededBy == null);
 
-  const live = facts.filter((f) => !f.archived_at);
+  const live = facts.filter((f) => f.archivedAt == null);
   mem["factsTotal"] = facts.length;
   mem["factsLive"] = live.length;
   mem["archived"] = facts.length - live.length;
@@ -135,13 +136,13 @@ if (!existsSync(memDbPath)) {
   const imps = live.map((f) => f.importance);
   const strs = live.map((f) => f.strength ?? 1);
   mem["importance"] = {
-    min: Math.min(...imps),
-    max: Math.max(...imps),
+    min: imps.length ? Math.min(...imps) : null,
+    max: imps.length ? Math.max(...imps) : null,
     avg: imps.reduce((a, b) => a + b, 0) / (imps.length || 1),
   };
   mem["strength"] = {
-    min: Math.min(...strs),
-    max: Math.max(...strs),
+    min: strs.length ? Math.min(...strs) : null,
+    max: strs.length ? Math.max(...strs) : null,
     avg: strs.reduce((a, b) => a + b, 0) / (strs.length || 1),
   };
 
@@ -151,7 +152,9 @@ if (!existsSync(memDbPath)) {
     }
   }
   mem["subjectless"] = subjectless.length;
-  db.close();
+} catch (error: unknown) {
+  mem["error"] = `${error instanceof Error ? error.message : String(error)}；请配置 SurrealDB，本工具不会回退到历史 SQLite。`;
+  process.exitCode = 1;
 }
 
 // ---------------------------------------------------------------- 输出
@@ -170,7 +173,10 @@ if (JSON_ONLY) {
     console.log(`    #${m.seq} ${m.at} ${m.who}：${m.text}`);
   }
 
-  console.log("\n── 记忆库 ──");
+  console.log("\n── 记忆库（SurrealDB）──");
+  if (mem["error"]) console.error(`  ✗ ${mem["error"]}`);
+  console.log(`  owner=${mem["owner"] ?? "-"} revision=${mem["revision"] ?? "-"}`);
+  console.log(`  全部记录：${JSON.stringify(mem["recordsByTable"] ?? {})}`);
   console.log(`  事实总数 ${mem["factsTotal"] ?? "-"} · 在役 ${mem["factsLive"] ?? "-"} · 已归档 ${mem["archived"] ?? "-"}`);
   console.log(`  有向量 ${mem["embedded"] ?? "-"} / ${mem["factsTotal"] ?? "-"}`);
   console.log(`  他的事（「他……」）${mem["his"] ?? "-"} · 她自己的事（「我……」）${mem["herOwn"] ?? "-"}`);

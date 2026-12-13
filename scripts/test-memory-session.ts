@@ -68,7 +68,7 @@ try {
     const state = {
       activations: [] as MemoryActivation[],
       writes: [] as Array<{ facts: readonly NewFactInput[]; context: MemoryWriteContext }>,
-      projections: 0,
+      flushes: 0,
       history: [] as Turn[],
       reads: [] as RecallOptions[],
     };
@@ -101,16 +101,19 @@ try {
         return [direct];
       },
       async prepareQuery() {},
-      recordActivation(activation: MemoryActivation) {
+      async recordActivation(activation: MemoryActivation) {
         state.activations.push(activation);
         return activation.ids.length;
       },
-      addFacts(facts: readonly NewFactInput[], context: MemoryWriteContext) {
+      async addFacts(facts: readonly NewFactInput[], context: MemoryWriteContext) {
         state.writes.push({ facts, context });
         return { added: facts.length, merged: 0 };
       },
-      async flushProjection() { state.projections++; },
-      async flushEmbeddings() {},
+      async load() {},
+      async refresh() {},
+      async applyForgetting() { return 0; },
+      recentTurns() { return []; },
+      async flushEmbeddings() { state.flushes++; },
       appendTurn(turn: Turn) { state.history.push(turn); },
       saveHistory() {},
     };
@@ -159,6 +162,7 @@ try {
       chatlogConversationId: "c", selfParticipantId: "real-bot", userParticipantId: "real-user",
       participantNames: new Map([["real-bot", "她"], ["real-user", "你"]]),
       pendingUserMessages: new Map(), pendingTasks: new Set(), includeLegacyMemory: false,
+      initialization: Promise.resolve(), memoryWriteFailure: null,
       messages: [], mind: { lastTick: now.toISOString(), thoughts: [] }, behavior,
       rng: () => 0.5, verbosity: 0.3, userTurns: 0, busy: false, proactiveSent: false, userEngaged: false,
       save() {}, scheduleAfterthought() {},
@@ -226,11 +230,9 @@ try {
   console.log("✓ 预记 messageId 复用、稳定证据/情景、真实参与者、reported/generated 分离、flush 等待抽取");
 
   // 真实不可变证据校验：跨时间重放同一预记消息，generated 派生不能改发生时间。
-  const { DatabaseSync } = await import("node:sqlite");
   const { MemoryGraph } = await import("../src/memory/graph.ts");
-  const replayDb = new DatabaseSync(":memory:");
   try {
-    const graph = new MemoryGraph(replayDb);
+    const graph = new MemoryGraph();
     const replay = makeSession();
     const originalAdd = replay.session.memory.addFacts.bind(replay.session.memory);
     replay.session.memory.addFacts = (facts, context) => {
@@ -253,7 +255,6 @@ try {
     assert.equal(replay.records.size, 1);
   } finally {
     process.env["PYGMALION_NOW"] = overrides.PYGMALION_NOW;
-    replayDb.close();
   }
   console.log("✓ 跨时间重放同一 messageId 的 user/generated 证据均保持不可变");
 
@@ -262,7 +263,7 @@ try {
     if ("fails" in options) await assert.rejects(test.session.respond("小林换工作"), /mock generation failure/);
     else assert.deepEqual(await test.session.respond("小林换工作"), []);
     assert.equal(test.state.activations.length, 0);
-    assert.ok(test.state.projections >= 2, "本轮开始和结束均尝试同步，包括沉默/失败");
+    assert.ok(test.state.flushes >= 1, "本轮开始必须等待已排队的持久化");
     await test.session.flush();
     assert.equal(test.state.writes.length, 1);
   }
@@ -303,21 +304,74 @@ try {
   shutdown.release();
   await stopping;
   assert.equal(shutdown.state.writes[1]!.context.epistemic, "generated");
-  console.log("✓ shutdown 等待后台记忆抽取及投影写回");
+  console.log("✓ shutdown 等待后台记忆抽取及远端写回");
+
+  // 同一存储的另一个会话已提交：响应必须先刷新，再进行本轮预提取写回。
+  const { MemoryStore: RealMemoryStore } = await import("../src/memory.ts");
+  const { InMemoryMemoryRepository } = await import("../src/memory/repository.ts");
+  const { fallbackEmbedder } = await import("../src/embed.ts");
+  const sharedRepository = new InMemoryMemoryRepository("session-shared-store");
+  const liveMemory = new RealMemoryStore(join(fixtureRoot, "session-shared"), fallbackEmbedder(), () => 0.5, sharedRepository);
+  const siblingMemory = new RealMemoryStore(join(fixtureRoot, "session-shared"), fallbackEmbedder(), () => 0.5, sharedRepository);
+  await liveMemory.load();
+  await siblingMemory.load();
+  await siblingMemory.addFacts([{ text: "另一个会话刚记住的事" }], {
+    ...userWrite.context,
+    evidence: { ...userWrite.context.evidence, id: "sibling-evidence" },
+    episodeId: "sibling-episode",
+  });
+  assert.equal(liveMemory.factCount, 0, "同步读取仍是上次确认的快照");
+  const refreshedTurn = makeSession();
+  refreshedTurn.session.memory = liveMemory;
+  assert.equal((await refreshedTurn.session.respond("小林换工作")).length, 1);
+  await refreshedTurn.session.flush();
+  assert.ok(liveMemory.facts.some((row) => row.text === "另一个会话刚记住的事"));
+  assert.ok(liveMemory.facts.some((row) => row.text === "小林换工作"));
+  assert.ok(liveMemory.facts.some((row) => row.text === "模型自述一起散步"));
+  console.log("✓ 跨会话新提交在本轮抽取写入之前刷新，不以旧 revision 误报冲突");
+
+  for (const failedActivation of [1, 2]) {
+    const failed = makeSession();
+    const activate = failed.session.memory.recordActivation.bind(failed.session.memory);
+    let activationCalls = 0;
+    failed.session.memory.recordActivation = async (activation) => {
+      activationCalls++;
+      if (activationCalls === failedActivation) throw new Error("synthetic activation persistence failure");
+      return activate(activation);
+    };
+    await assert.rejects(failed.session.respond("小林换工作"), /activation persistence failure/);
+    const window = failed.session as unknown as { messages: Array<{ role: string; content: string }> };
+    assert.equal(window.messages.filter((m) => m.role === "assistant").length, 0, "未提交激活的回复不能残留为已说过的话");
+    assert.equal(failed.state.history.filter((turn) => turn.role === "agent").length, 0);
+    assert.equal(failed.state.writes.length, 1, "失败回复不调度 generated 记忆写回");
+    failed.session.memory.recordActivation = activate;
+    assert.equal((await failed.session.respond("重试小林换工作")).length, 1);
+    await failed.session.flush();
+    assert.equal(window.messages.filter((m) => m.role === "assistant").length, 1);
+    assert.equal(failed.state.history.filter((turn) => turn.role === "agent").length, 1);
+  }
+  console.log("✓ 直接/关联激活提交失败都不污染上下文或历史，显式重试只出现一条成功回复");
 
   const unavailable = makeSession();
-  unavailable.session.memory.flushProjection = async () => { throw new Error("synthetic unavailable projection"); };
-  const originalWarn = console.warn;
-  let warnings = 0;
-  console.warn = () => { warnings++; };
-  try {
-    assert.ok((await unavailable.session.respond("小林换工作")).length > 0);
-    await unavailable.session.flush();
-    assert.ok(warnings > 0);
-  } finally {
-    console.warn = originalWarn;
-  }
-  console.log("✓ 投影失败告警但不打断聊天");
+  unavailable.session.memory.addFacts = async () => { throw new Error("synthetic unavailable primary"); };
+  await assert.rejects(unavailable.session.respond("小林换工作"), /unavailable primary/);
+  assert.equal(unavailable.state.activations.length, 0);
+  assert.equal(unavailable.records.size, 1, "原始用户消息仍保留在独立聊天记录库");
+
+  const delayedFailure = makeSession();
+  const originalWrite = delayedFailure.session.memory.addFacts.bind(delayedFailure.session.memory);
+  delayedFailure.session.memory.addFacts = async (facts, context) => {
+    if (context?.epistemic === "generated") throw new Error("synthetic background primary failure");
+    return originalWrite(facts, context);
+  };
+  await delayedFailure.session.respond("小林换工作");
+  await assert.rejects(delayedFailure.session.flush(), /后台记忆未能确认持久化/);
+  await assert.rejects(delayedFailure.session.respond("再次聊天"), /后台记忆未能确认持久化/);
+
+  const embeddingFailure = makeSession();
+  embeddingFailure.session.memory.flushEmbeddings = async () => { throw new Error("synthetic vector commit failure"); };
+  await assert.rejects(embeddingFailure.session.flush(), /vector commit failure/);
+  console.log("✓ 主存储/后台写回/向量提交失败显式传播，不谎称本地已保存");
   console.log("PASS: memory session regression");
 } finally {
   globalThis.fetch = originalFetch;

@@ -1,7 +1,7 @@
 /**
  * Associative memory, first incremental implementation (docs/feature-associative-memory.md).
  * Evidence/episodes, mutable representations and transient activations are distinct.
- * SQLite remains authoritative; an optional durable outbox projects typed nodes/edges to SurrealDB.
+ * SurrealDB is authoritative; repository commits publish isolated domain drafts only after acknowledgement.
  * Retrieval is read-only. Explicit successful-turn activation affects accessibility/stability,
  * never truth confidence. Legacy data remains unbound until an explicit migration is approved.
  * Embeddings are candidate signals: same model AND dimensions, otherwise lexical fallback.
@@ -11,12 +11,10 @@ import {
   existsSync,
   mkdirSync,
   readFileSync,
-  renameSync,
   writeFileSync,
 } from "node:fs";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 import { randomUUID } from "node:crypto";
-import { DatabaseSync } from "node:sqlite";
 
 import {
   bigramVector,
@@ -27,10 +25,12 @@ import {
   type Embedder,
 } from "./embed.ts";
 import { rngFromEnv } from "./rng.ts";
+import { assertNotRealData } from "./paths.ts";
 import type { Fact, Turn } from "./types.ts";
-import { atomic, MemoryGraph } from "./memory/graph.ts";
-import { createSurrealMemoryProjectionFromEnv } from "./memory/surreal.ts";
-import type { MemoryActivation, MemoryBinding, MemoryProjection, MemoryWriteContext, RecallOptions } from "./memory/model.ts";
+import { MemoryGraph, memoryIdentity } from "./memory/graph.ts";
+import { createMemoryRepository } from "./memory/surreal.ts";
+import { MemoryConflictError, type MemoryRepository, type MemoryRecord, type MemorySnapshot, type MemoryChange } from "./memory/repository.ts";
+import type { MemoryActivation, MemoryBinding, MemoryLink, MemoryTrace, MemoryWriteContext, RecallOptions } from "./memory/model.ts";
 export type { MemoryWriteContext, RecallOptions } from "./memory/model.ts";
 
 // ---------------------------------------------------------------- 文本工具
@@ -168,84 +168,9 @@ function weightedSample<T extends { weight: number }>(
 
 // ---------------------------------------------------------------- 存储行
 
-interface Row {
-  id: string;
-  kind: string;
-  text: string;
+interface Row extends Omit<MemoryTrace, "embedding"> {
   embedding: Float32Array | null;
-  embeddingModel: string | null;
-  strength: number;
-  importance: number;
-  confidence: number;
-  valence: number | null;
-  intensity: number | null;
-  keywords: string[];
-  source: string;
-  revision: number;
-  supersededBy: string | null;
-  archivedAt: number | null;
-  createdAt: number;
-  updatedAt: number;
-  lastAccessedAt: number | null;
-  accessCount: number;
-  /** strength 的锚点时间（秒）：衰减从这里起算，每次强化时刷新 */
-  strengthAt: number | null;
-  /** 可随有效回忆增长的半衰期（天），与事实置信度无关。 */
-  stability: number;
-  /** 图像记忆主行的结构化印象（palette/mood/composition/尺寸），JSON 文本 */
-  meta: string | null;
-  /** 图像概念行 → 主行 id（image-detail → image） */
-  groupId: string | null;
 }
-
-const DDL = `
-CREATE TABLE IF NOT EXISTS memories (
-  id TEXT PRIMARY KEY,
-  kind TEXT NOT NULL DEFAULT 'fact',
-  text TEXT NOT NULL,
-  embedding BLOB,
-  embedding_model TEXT,
-  strength REAL NOT NULL DEFAULT 1,
-  importance REAL NOT NULL DEFAULT 0.5,
-  confidence REAL NOT NULL DEFAULT 0.7,
-  valence REAL,
-  intensity REAL,
-  keywords TEXT NOT NULL DEFAULT '[]',
-  source TEXT NOT NULL DEFAULT 'user',
-  revision INTEGER NOT NULL DEFAULT 1,
-  superseded_by TEXT,
-  meta TEXT,
-  group_id TEXT,
-  archived_at REAL,
-  created_at REAL NOT NULL,
-  updated_at REAL NOT NULL,
-  last_accessed_at REAL,
-  access_count INTEGER NOT NULL DEFAULT 0,
-  strength_at REAL,
-  stability REAL
-);
-CREATE INDEX IF NOT EXISTS memories_live ON memories(kind, archived_at);
-CREATE INDEX IF NOT EXISTS memories_group ON memories(group_id);
-`;
-
-/**
- * 联觉链接表：文字事实 ↔ 图像记忆的关联（docs/feature-image-memory.md §10）。
- * a_id 恒为 fact、b_id 恒为 image（一对一条，kind 固定 'fact-image'）。
- */
-const LINKS_DDL = `
-CREATE TABLE IF NOT EXISTS memory_links (
-  a_id TEXT NOT NULL,
-  b_id TEXT NOT NULL,
-  strength REAL NOT NULL DEFAULT 0,
-  kind TEXT NOT NULL DEFAULT 'fact-image',
-  created_at REAL NOT NULL,
-  last_accessed_at REAL,
-  access_count INTEGER NOT NULL DEFAULT 0,
-  PRIMARY KEY (a_id, b_id)
-);
-CREATE INDEX IF NOT EXISTS memory_links_a ON memory_links(a_id);
-CREATE INDEX IF NOT EXISTS memory_links_b ON memory_links(b_id);
-`;
 
 export interface NewFactInput {
   text: string;
@@ -326,180 +251,148 @@ export class MemoryStore {
   /** 对话窗口（工作记忆），与长期记忆分开存 */
   history: Turn[] = [];
 
-  private db: DatabaseSync | null = null;
-  private graph!: MemoryGraph;
-  private projection: MemoryProjection | null;
-  private dataVersion: number | null = null;
+  private graph = new MemoryGraph();
+  private readonly repository: MemoryRepository;
+  private revision = 0;
+  private loaded = false;
+  private writeBlocked = false;
+  private mutationChain: Promise<void> = Promise.resolve();
+  private embeddingError: unknown = null;
+  private draftEmbeddings: string[] = [];
   private rows: Row[] = [];
   private embedder: Embedder;
   private embedChain: Promise<void> = Promise.resolve();
   private lastQueryText = "";
   private lastQueryVec: Float32Array | null = null;
   /** 联觉链接（fact ↔ image），内存镜像，写时同步 */
-  private linkRows: Array<{ aId: string; bId: string; strength: number }> = [];
+  private linkRows: MemoryLink[] = [];
   /** 联想扩散的采样随机源（测试注入确定性种子） */
   private assocRng: () => number;
 
-  constructor(dir: string, embedder?: Embedder, rng?: () => number, projection?: MemoryProjection | null) {
+  constructor(dir: string, embedder?: Embedder, rng?: () => number, repository?: MemoryRepository) {
+    assertNotRealData(dir);
     this.dir = dir;
     // 可注入（测试用假云端 embedder，验证异步补算链路）
     this.embedder = embedder ?? getEmbedder();
     this.assocRng = rng ?? rngFromEnv();
-    this.projection = projection === undefined ? createSurrealMemoryProjectionFromEnv() : projection;
+    this.repository = repository ?? createMemoryRepository(dir);
   }
 
   private path(name: string): string {
     return join(this.dir, name);
   }
 
-  private open(): DatabaseSync {
-    if (this.db) {
-      const version = Number(this.db.prepare("PRAGMA data_version").get()!.data_version);
-      if (this.dataVersion !== version) {
-        this.rows = this.readRows(this.db);
-        this.linkRows = this.readLinks(this.db);
-        this.dataVersion = version;
-      }
-      return this.db;
-    }
-    mkdirSync(this.dir, { recursive: true });
-    const db = new DatabaseSync(this.path("memories.sqlite3"));
-    db.exec("PRAGMA journal_mode=WAL");
-    db.exec("PRAGMA busy_timeout=5000");
-    // ★ 顺序不能换：旧库（没有 meta / group_id 列）必须先 ALTER 补列，
-    //   再跑 DDL —— 因为 DDL 里的 CREATE INDEX memories_group ON memories(group_id)
-    //   要求列已存在。新库表还没建，ALTER 会失败，幂等吞掉即可。
-    //   （2026-12-08 服务器部署踩过：反着来会 "no such column: group_id" 启动崩溃。）
-    for (const stmt of [
-      "ALTER TABLE memories ADD COLUMN meta TEXT",
-      "ALTER TABLE memories ADD COLUMN group_id TEXT",
-      "ALTER TABLE memories ADD COLUMN strength_at REAL",
-      "ALTER TABLE memories ADD COLUMN stability REAL",
-    ]) {
-      try {
-        db.exec(stmt);
-      } catch {
-        /* 列已存在 / 表还不存在（新库） */
-      }
-    }
-    db.exec(DDL);
-    db.exec(LINKS_DDL);
-    this.graph = new MemoryGraph(db, resolve(this.path("memories.sqlite3")));
-    this.db = db;
-    this.dataVersion = Number(db.prepare("PRAGMA data_version").get()!.data_version);
-    return db;
+  /** Pure reads use the last acknowledged snapshot; only async boundaries talk to storage. */
+  private assertLoaded(): void {
+    if (!this.loaded) throw new Error("MemoryStore.load() must be awaited before use");
   }
 
-  // ------------------------------------------------------------ 载入与迁移
+  private serial<T>(fn: () => Promise<T>): Promise<T> {
+    const task = this.mutationChain.then(fn);
+    this.mutationChain = task.then(() => {}, () => {});
+    return task;
+  }
 
-  load(): void {
-    mkdirSync(this.dir, { recursive: true });
-    this.history = readJsonl<Turn>(this.path("history.jsonl"));
+  private install(snapshot: MemorySnapshot): void {
+    const rows: Row[] = [];
+    const links: MemoryLink[] = [];
+    for (const record of snapshot.records) {
+      if (record.table === "memory_trace") {
+        const data = structuredClone(record.data) as unknown as MemoryTrace;
+        if (data.id !== record.id || typeof data.text !== "string" ||
+            !Number.isFinite(data.createdAt) || !Number.isFinite(data.updatedAt) ||
+            (data.embedding !== null && (!Array.isArray(data.embedding) || !data.embedding.length || !data.embedding.every(Number.isFinite)))) {
+          throw new Error(`Invalid memory trace record: ${record.id}`);
+        }
+        rows.push({ ...data, embedding: data.embedding === null ? null : new Float32Array(data.embedding),
+          stability: data.stability ?? halfLifeDays(data.importance) });
+      } else if (record.table === "memory_link") {
+        links.push(structuredClone(record.data) as unknown as MemoryLink);
+      }
+    }
+    const graph = new MemoryGraph(snapshot.records);
+    this.rows = rows;
+    this.linkRows = links;
+    this.graph = graph;
+    this.revision = snapshot.revision;
+    this.loaded = true;
+  }
 
-    const db = this.open();
-    this.migrateLegacyFacts(db);
-    this.rows = this.readRows(db);
-    this.linkRows = this.readLinks(db);
-    // 缺向量 / 模型不符的行（上次云端失败、换过 EMBED_MODEL）在这里补齐
+  private async reload(): Promise<void> {
+    const snapshot = await this.repository.load();
+    if (snapshot.revision === 0 && snapshot.records.length === 0 &&
+        ["memories.sqlite3", "facts.jsonl"].some((name) => existsSync(this.path(name)))) {
+      throw new Error("Legacy memory exists; explicit memory migration is required before opening an empty SurrealDB store.");
+    }
+    this.install(snapshot);
+    this.writeBlocked = false;
+  }
+
+  async load(): Promise<void> {
+    await this.serial(async () => {
+      await this.reload();
+      mkdirSync(this.dir, { recursive: true });
+      this.history = readJsonl<Turn>(this.path("history.jsonl"));
+    });
     this.reindexMissing();
   }
 
-  /** 旧 facts.jsonl → memories 表。只做一次；成功后才把旧文件改名。 */
-  private migrateLegacyFacts(db: DatabaseSync): boolean {
-    const legacy = this.path("facts.jsonl");
-    if (!existsSync(legacy)) return false;
-    const count = db
-      .prepare("SELECT COUNT(*) FROM memories")
-      .get() as { "COUNT(*)": number };
-    if (count["COUNT(*)"] > 0) return false;
+  /** Explicit cross-session/reconciliation boundary; never schedules embeddings or recall writes. */
+  async refresh(): Promise<void> { await this.serial(() => this.reload()); }
 
-    const facts = readJsonl<Fact>(legacy);
-    for (const fact of facts) {
-      this.insertRow(db, {
-        kind: "fact",
-        text: fact.text,
-        strength: fact.strength ?? 1,
-        importance: fact.importance ?? 0.5,
-        confidence: fact.confidence ?? 0.7,
-        valence: fact.valence ?? null,
-        intensity: fact.intensity ?? null,
-        keywords: fact.keywords ?? [],
-        source: fact.source ?? "user",
-        revision: fact.revision ?? 1,
-        supersededBy: fact.supersededBy ?? null,
-        createdAt: Date.parse(fact.createdAt) / 1000 || Date.now() / 1000,
-        updatedAt: Date.parse(fact.updatedAt) / 1000 || Date.now() / 1000,
-        id: fact.id,
-      });
-    }
-    // 迁移成功才改名：旧文件不删，只是不再当作活数据
-    renameSync(legacy, legacy + ".migrated");
-    return true;
+  private records(): MemoryRecord[] {
+    return [
+      ...this.rows.map((row): MemoryRecord => ({ table: "memory_trace", id: row.id,
+        data: { ...row, keywords: [...row.keywords], embedding: row.embedding ? Array.from(row.embedding) : null } })),
+      ...this.graph.records(),
+      ...this.linkRows.map((link): MemoryRecord => ({ table: "memory_link",
+        id: memoryIdentity([link.aId, link.bId]), data: { ...link } })),
+    ];
   }
 
-  private readRows(db: DatabaseSync): Row[] {
-    const stmt = db.prepare(
-      "SELECT id, kind, text, embedding, embedding_model, strength, importance, " +
-        "confidence, valence, intensity, keywords, source, revision, superseded_by, " +
-        "meta, group_id, archived_at, created_at, updated_at, last_accessed_at, " +
-        "access_count, strength_at, stability FROM memories",
-    );
-    const rows: Row[] = [];
-    for (const r of stmt.all() as Array<Record<string, unknown>>) {
-      rows.push({
-        id: String(r.id),
-        kind: String(r.kind),
-        text: String(r.text),
-        embedding: r.embedding instanceof Uint8Array && r.embedding.byteLength > 0
-          ? this.blobToVec(r.embedding)
-          : null,
-        embeddingModel: r.embedding_model === null ? null : String(r.embedding_model),
-        strength: Number(r.strength),
-        importance: Number(r.importance),
-        confidence: Number(r.confidence),
-        valence: r.valence === null ? null : Number(r.valence),
-        intensity: r.intensity === null ? null : Number(r.intensity),
-        keywords: JSON.parse(String(r.keywords || "[]")) as string[],
-        source: String(r.source),
-        revision: Number(r.revision),
-        supersededBy: r.superseded_by === null ? null : String(r.superseded_by),
-        meta: r.meta === null ? null : String(r.meta),
-        groupId: r.group_id === null ? null : String(r.group_id),
-        archivedAt: r.archived_at === null ? null : Number(r.archived_at),
-        createdAt: Number(r.created_at),
-        updatedAt: Number(r.updated_at),
-        lastAccessedAt: r.last_accessed_at === null ? null : Number(r.last_accessed_at),
-        accessCount: Number(r.access_count),
-        strengthAt: r.strength_at === null ? null : Number(r.strength_at),
-        stability: r.stability === null ? halfLifeDays(Number(r.importance)) : Number(r.stability),
-      });
-    }
-    return rows;
-  }
-
-  private blobToVec(blob: Uint8Array): Float32Array | null {
-    if (!blob.byteLength || blob.byteLength % 4 !== 0) return null;
-    const vec = new Float32Array(blob.byteLength / 4);
-    const view = new DataView(blob.buffer, blob.byteOffset, blob.byteLength);
-    for (let i = 0; i < vec.length; i++) {
-      vec[i] = view.getFloat32(i * 4, true);
-    }
-    return vec.every(Number.isFinite) ? vec : null;
-  }
-
-  private vecToBlob(vec: Float32Array): Uint8Array {
-    const blob = new Uint8Array(vec.length * 4);
-    const view = new DataView(blob.buffer);
-    for (let i = 0; i < vec.length; i++) {
-      view.setFloat32(i * 4, vec[i]!, true);
-    }
-    return blob;
+  /** One logical mutation, one CAS transaction. Nothing on the live object is changed before ACK. */
+  private mutate<T>(fn: (draft: MemoryStore) => T): Promise<T> {
+    return this.serial(async () => {
+      this.assertLoaded();
+      if (this.writeBlocked) throw new Error("Memory commit is unconfirmed; refresh/reconcile before further writes.");
+      const draft = Object.assign(Object.create(MemoryStore.prototype) as MemoryStore, this);
+      draft.rows = structuredClone(this.rows);
+      draft.linkRows = structuredClone(this.linkRows);
+      draft.graph = this.graph.clone();
+      draft.draftEmbeddings = [];
+      const before = new Map(this.records().map((r) => [`${r.table}:${r.id}`, r]));
+      const result = fn(draft); // synchronous domain work cannot leak while awaiting storage
+      const after = new Map(draft.records().map((r) => [`${r.table}:${r.id}`, r]));
+      const changes: MemoryChange[] = [];
+      for (const [key, record] of after) {
+        if (JSON.stringify(before.get(key)?.data) !== JSON.stringify(record.data)) changes.push(record);
+      }
+      for (const [key, record] of before) if (!after.has(key)) changes.push({ ...record, data: null });
+      if (!changes.length) return result;
+      let revision: number;
+      try {
+        revision = await this.repository.commit({ expectedRevision: this.revision, operationId: randomUUID(), changes });
+      } catch (error) {
+        if (error instanceof MemoryConflictError) {
+          try { await this.reload(); } catch { this.writeBlocked = true; }
+        } else {
+          // Transport rejection may mean a committed transaction with a lost ACK. No blind retry.
+          this.writeBlocked = true;
+        }
+        throw error;
+      }
+      this.rows = draft.rows;
+      this.linkRows = draft.linkRows;
+      this.graph = draft.graph;
+      this.revision = revision;
+      this.queueEmbed(draft.draftEmbeddings);
+      return result;
+    });
   }
 
   // ------------------------------------------------------------ 事实写入
 
   private insertRow(
-    db: DatabaseSync,
     input: {
       id?: string;
       kind?: string;
@@ -550,32 +443,6 @@ export class MemoryStore {
       strengthAt: null,
       stability: halfLifeDays(importance),
     };
-    db.prepare(
-      "INSERT INTO memories (id, kind, text, embedding, embedding_model, strength, " +
-        "importance, confidence, valence, intensity, keywords, source, revision, " +
-        "superseded_by, meta, group_id, archived_at, created_at, updated_at, " +
-        "last_accessed_at, access_count, strength_at) " +
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, NULL, 0, NULL)",
-    ).run(
-      row.id,
-      row.kind,
-      row.text,
-      null,
-      null,
-      row.strength,
-      row.importance,
-      row.confidence,
-      row.valence,
-      row.intensity,
-      JSON.stringify(row.keywords),
-      row.source,
-      row.revision,
-      row.supersededBy,
-      row.meta,
-      row.groupId,
-      row.createdAt,
-      row.updatedAt,
-    );
     this.rows.push(row);
     return row;
   }
@@ -586,62 +453,57 @@ export class MemoryStore {
     return null;
   }
 
-  private setVector(db: DatabaseSync, row: Row, vec: Float32Array): void {
-    this.open();
-    if (!this.rows.includes(row)) return; // deleted while an embedding request was in flight
+  private setVector(row: Row, vec: Float32Array): void {
     if (vec.length === 0 || !vec.every(Number.isFinite)) throw new Error("Invalid memory vector");
-    this.mutate(() => {
-      db.prepare("UPDATE memories SET embedding = ?, embedding_model = ? WHERE id = ?")
-        .run(this.vecToBlob(vec), this.embedder.model, row.id);
-      row.embedding = vec;
-      row.embeddingModel = this.embedder.model;
-      this.projectRow(row);
-    });
+    row.embedding = new Float32Array(vec);
+    row.embeddingModel = this.embedder.model;
   }
 
   /** Exact deduplication only: similarity is a retrieval signal, not identity or truth. */
-  addFacts(inputs: readonly NewFactInput[], context?: MemoryWriteContext): { added: number; merged: number } {
-    const db = this.open();
-    return this.mutate(() => {
-      if (context) this.graph.register(context);
-      let added = 0;
-      let merged = 0;
-      const now = context?.evidence.occurredAt ?? Date.now() / 1000;
-      for (const input of inputs) {
-        const text = input.text.trim();
-        if (!text) continue;
-        const source = input.source ?? "user";
-        const match = this.rows.find((r) => r.kind === "fact" &&
-          r.text === text && r.source === source && this.sameIdentity(r.id, context) &&
-          ((!r.supersededBy && !r.archivedAt) ||
-            (context && this.graph.binding(r.id)?.evidenceIds.includes(context.evidence.id))));
-        if (match) {
-          if (context) this.graph.bind(match.id, context);
-          // Replays and paraphrases are not independent evidence. No confidence/time/strength inflation.
-          this.projectRow(match);
-          merged++;
-          continue;
-        }
-        const clamp = (value: number, min = 0, max = 1) => Math.max(min, Math.min(max, Number.isFinite(value) ? value : min));
-        const row = this.insertRow(db, {
-          text, source,
-          confidence: source === "browse"
-            ? clamp(input.confidence ?? 0.5, ...BROWSE_CONF_RANGE) : clamp(input.confidence ?? 0.7),
-          importance: source === "browse"
-            ? clamp(input.importance ?? 0.3, ...BROWSE_IMP_RANGE) : clamp(input.importance ?? 0.5),
-          keywords: input.keywords, valence: input.valence, intensity: input.intensity,
-          createdAt: input.createdAt ?? now, updatedAt: input.updatedAt ?? now,
-        });
-        if (context) this.graph.bind(row.id, context);
-        const vector = this.syncEmbed(text);
-        if (vector) this.setVector(db, row, vector);
-        else this.queueEmbed([row]);
-        this.projectRow(row);
-        this.linkFactToImages(row.id);
-        added++;
+  async addFacts(inputs: readonly NewFactInput[], context?: MemoryWriteContext): Promise<{ added: number; merged: number }> {
+    const args = structuredClone({ inputs, context });
+    return this.mutate((draft) => draft.addFactsDraft(args.inputs, args.context));
+  }
+
+  private addFactsDraft(inputs: readonly NewFactInput[], context?: MemoryWriteContext): { added: number; merged: number } {
+    if (context) this.graph.register(context);
+    let added = 0;
+    let merged = 0;
+    const now = context?.evidence.occurredAt ?? Date.now() / 1000;
+    for (const input of inputs) {
+      const text = input.text.trim();
+      if (!text) continue;
+      const source = input.source ?? "user";
+      const match = this.rows.find((r) => r.kind === "fact" &&
+        r.text === text && r.source === source && this.sameIdentity(r.id, context) &&
+        ((!r.supersededBy && !r.archivedAt) ||
+          (context && this.graph.binding(r.id)?.evidenceIds.includes(context.evidence.id))));
+      if (match) {
+        if (context) this.graph.bind(match.id, context);
+        // Replays and paraphrases are not independent evidence. No confidence/time/strength inflation.
+
+        merged++;
+        continue;
       }
-      return { added, merged };
-    });
+      const clamp = (value: number, min = 0, max = 1) => Math.max(min, Math.min(max, Number.isFinite(value) ? value : min));
+      const row = this.insertRow({
+        text, source,
+        confidence: source === "browse"
+          ? clamp(input.confidence ?? 0.5, ...BROWSE_CONF_RANGE) : clamp(input.confidence ?? 0.7),
+        importance: source === "browse"
+          ? clamp(input.importance ?? 0.3, ...BROWSE_IMP_RANGE) : clamp(input.importance ?? 0.5),
+        keywords: input.keywords, valence: input.valence, intensity: input.intensity,
+        createdAt: input.createdAt ?? now, updatedAt: input.updatedAt ?? now,
+      });
+      if (context) this.graph.bind(row.id, context);
+      const vector = this.syncEmbed(text);
+      if (vector) this.setVector(row, vector);
+      else this.draftEmbeddings.push(row.id);
+
+      this.linkFactToImagesDraft(row.id);
+      added++;
+    }
+    return { added, merged };
   }
 
   private sameIdentity(id: string, context?: MemoryWriteContext): boolean {
@@ -654,62 +516,36 @@ export class MemoryStore {
   }
 
   /** Explicit, evidence-backed reinterpretation. Keeps the old version and source references. */
-  reviseFact(id: string, input: NewFactInput, context: MemoryWriteContext): Fact {
-    this.open();
+  async reviseFact(id: string, input: NewFactInput, context: MemoryWriteContext): Promise<Fact> {
+    const args = structuredClone({ input, context });
+    return this.mutate((draft) => draft.reviseFactDraft(id, args.input, args.context));
+  }
+
+  private reviseFactDraft(id: string, input: NewFactInput, context: MemoryWriteContext): Fact {
     const old = this.rows.find((r) => r.id === id && r.kind === "fact" && !r.supersededBy);
     if (!old || !this.sameIdentity(id, context)) throw new Error("Revision identity/scope mismatch");
     if (!input.text.trim() || input.text.trim() === old.text) throw new Error("Revision needs a changed representation");
-    return this.mutate(() => {
-      this.graph.register(context);
-      // A revision is a fresh version, not a merge into an unrelated existing representation.
-      const next = this.insertRow(this.open(), {
-        text: input.text, source: old.source,
-        confidence: Math.max(0, Math.min(1, input.confidence ?? old.confidence)),
-        importance: Math.max(0, Math.min(1, input.importance ?? old.importance)),
-        keywords: input.keywords, valence: input.valence ?? old.valence, intensity: input.intensity ?? old.intensity,
-        createdAt: context.evidence.occurredAt, updatedAt: context.evidence.occurredAt,
-        revision: old.revision + 1,
-      });
-      this.graph.bind(next.id, context);
-      const vector = this.syncEmbed(next.text);
-      if (vector) this.setVector(this.open(), next, vector);
-      else this.queueEmbed([next]);
-      old.supersededBy = next.id;
-      this.open().prepare("UPDATE memories SET superseded_by = ? WHERE id = ?").run(next.id, id);
-      this.open().prepare("UPDATE memories SET revision = ? WHERE id = ?").run(next.revision, next.id);
-      this.graph.link(next.id, id, "revises", context.evidence.scopeId);
-      this.projectRow(old);
-      this.projectRow(next);
-      this.linkFactToImages(next.id);
-      return this.rowToFact(next);
+    this.graph.register(context);
+    // A revision is a fresh version, not a merge into an unrelated existing representation.
+    const next = this.insertRow({
+      text: input.text, source: old.source,
+      confidence: Math.max(0, Math.min(1, input.confidence ?? old.confidence)),
+      importance: Math.max(0, Math.min(1, input.importance ?? old.importance)),
+      keywords: input.keywords, valence: input.valence ?? old.valence, intensity: input.intensity ?? old.intensity,
+      createdAt: context.evidence.occurredAt, updatedAt: context.evidence.occurredAt,
+      revision: old.revision + 1,
     });
-  }
+    this.graph.bind(next.id, context);
+    const vector = this.syncEmbed(next.text);
+    if (vector) this.setVector(next, vector);
+    else this.draftEmbeddings.push(next.id);
+    old.supersededBy = next.id;
+    this.graph.link(next.id, id, "revises", context.evidence.scopeId);
 
-  private mutate<T>(fn: () => T): T {
-    const db = this.open();
-    try { return atomic(db, fn); }
-    catch (error) {
-      this.rows = this.readRows(db);
-      this.linkRows = this.readLinks(db);
-      throw error;
-    }
-  }
 
-  private projectRow(row: Row): void {
-    this.graph.trace(row.id, {
-      ...this.rowToFact(row), embedding: row.embedding ? Array.from(row.embedding) : null,
-      embeddingDimension: row.embedding?.length ?? null, strengthAt: row.strengthAt,
-      archivedAt: row.archivedAt, groupId: row.groupId,
-    });
+    this.linkFactToImagesDraft(next.id);
+    return this.rowToFact(next);
   }
-
-  async flushProjection(): Promise<void> {
-    this.open();
-    if (this.projection) await this.graph.flush(this.projection);
-  }
-
-  get pendingProjectionCount(): number { this.open(); return this.graph.pending; }
-  get projectionCommitUnconfirmed(): boolean { this.open(); return this.graph.commitUnconfirmed; }
 
   // ------------------------------------------------------------ 图像记忆写入
 
@@ -724,65 +560,67 @@ export class MemoryStore {
    *
    * @returns 主行 id
    */
-  addImageMemory(input: {
+  async addImageMemory(input: {
     caption: string;
     concepts?: Array<{ text: string; importance?: number }>;
     vImage?: Float32Array | null;
     meta?: Record<string, unknown>;
     confidence?: number;
     importance?: number;
-  }, context?: MemoryWriteContext): string {
-    const db = this.open();
-    return this.mutate(() => {
-      if (context) {
-        this.graph.register(context);
-        const existing = this.rows.find((r) => r.kind === "image" && this.sameIdentity(r.id, context) &&
-          this.graph.binding(r.id)?.evidenceIds.includes(context.evidence.id));
-        if (existing) return existing.id;
-      }
-      const now = context?.evidence.occurredAt ?? Date.now() / 1000;
-      const main = this.insertRow(db, {
-        kind: "image",
-        text: input.caption,
+  }, context?: MemoryWriteContext): Promise<string> {
+    const args = structuredClone({ input, context });
+    return this.mutate((draft) => draft.addImageMemoryDraft(args.input, args.context));
+  }
+
+  private addImageMemoryDraft(input: Parameters<MemoryStore["addImageMemory"]>[0], context?: MemoryWriteContext): string {
+    if (context) {
+      this.graph.register(context);
+      const existing = this.rows.find((r) => r.kind === "image" && this.sameIdentity(r.id, context) &&
+        this.graph.binding(r.id)?.evidenceIds.includes(context.evidence.id));
+      if (existing) return existing.id;
+    }
+    const now = context?.evidence.occurredAt ?? Date.now() / 1000;
+    const main = this.insertRow({
+      kind: "image",
+      text: input.caption,
+      confidence: input.confidence ?? 0.7,
+      importance: input.importance ?? 0.6,
+      meta: input.meta ? JSON.stringify(input.meta) : null,
+      createdAt: now,
+      updatedAt: now,
+    });
+    if (context) this.graph.bind(main.id, context);
+    if (input.vImage) {
+      this.setVector(main, input.vImage);
+    }
+
+    // Missing image vectors never enter the TEXT queue; raw uploads have a separate retention policy.
+    // Main-image retrieval can still use lexical caption matching.
+
+    for (const concept of input.concepts ?? []) {
+      const text = concept.text.trim();
+      if (!text) continue;
+      const detail = this.insertRow({
+        kind: "image-detail",
+        text,
+        importance: concept.importance ?? 0.3,
         confidence: input.confidence ?? 0.7,
-        importance: input.importance ?? 0.6,
-        meta: input.meta ? JSON.stringify(input.meta) : null,
+        groupId: main.id,
         createdAt: now,
         updatedAt: now,
       });
-      if (context) this.graph.bind(main.id, context);
-      if (input.vImage) {
-        this.setVector(db, main, input.vImage);
-      }
-      this.projectRow(main);
-      // Missing image vectors never enter the TEXT queue; raw uploads have a separate retention policy.
-      // Main-image retrieval can still use lexical caption matching.
+      this.graph.inherit(detail.id, main.id);
 
-      for (const concept of input.concepts ?? []) {
-        const text = concept.text.trim();
-        if (!text) continue;
-        const detail = this.insertRow(db, {
-          kind: "image-detail",
-          text,
-          importance: concept.importance ?? 0.3,
-          confidence: input.confidence ?? 0.7,
-          groupId: main.id,
-          createdAt: now,
-          updatedAt: now,
-        });
-        this.graph.inherit(detail.id, main.id);
-        this.projectRow(detail);
-        const vec = this.syncEmbed(detail.text);
-        if (vec) {
-          this.setVector(db, detail, vec);
-        } else {
-          this.queueEmbed([detail]);
-        }
+      const vec = this.syncEmbed(detail.text);
+      if (vec) {
+        this.setVector(detail, vec);
+      } else {
+        this.draftEmbeddings.push(detail.id);
       }
-      // 联觉：新图自动关联最相关的文字事实
-      this.linkImageToFacts(main.id);
-      return main.id;
-    });
+    }
+    // 联觉：新图自动关联最相关的文字事实
+    this.linkImageToFactsDraft(main.id);
+    return main.id;
   }
 
   /**
@@ -795,7 +633,7 @@ export class MemoryStore {
     meta: Record<string, unknown> | null;
     elements: Array<{ label: string; box: number[] | null; weight: number | null }>;
   } {
-    this.open();
+    this.assertLoaded();
     const main = this.rows.find(
       (row) => row.id === id && row.kind === "image" && this.eligible(row, options),
     );
@@ -845,7 +683,7 @@ export class MemoryStore {
 
   /** 按聊天消息 id 反查图像记忆行（meta.chatMessageId 在编码时挂上） */
   findImageByMessageId(messageId: string, options: RecallOptions = {}): string | null {
-    this.open();
+    this.assertLoaded();
     for (const row of this.rows) {
       if (row.kind !== "image" || !row.meta || !this.eligible(row, options)) continue;
       try {
@@ -870,28 +708,15 @@ export class MemoryStore {
    * 相似度同空间用余弦（阈值 SIM_ASSOC），向量缺失回退 Jaccard（阈值 LINK_JAC）。
    */
 
-  private readLinks(db: DatabaseSync): Array<{ aId: string; bId: string; strength: number }> {
-    const rows = db
-      .prepare("SELECT a_id, b_id, strength FROM memory_links")
-      .all() as Array<{ a_id: string; b_id: string; strength: number }>;
-    return rows.map((r) => ({ aId: String(r.a_id), bId: String(r.b_id), strength: Number(r.strength) }));
-  }
-
-  private insertLink(db: DatabaseSync, factId: string, imageId: string, strength: number): void {
-    this.mutate(() => {
-      db.prepare(
-        "INSERT INTO memory_links (a_id, b_id, strength, kind, created_at) " +
-          "VALUES (?, ?, ?, 'fact-image', ?) " +
-          "ON CONFLICT(a_id, b_id) DO UPDATE SET strength = MAX(strength, excluded.strength)",
-      ).run(factId, imageId, strength, Date.now() / 1000);
-      const existing = this.linkRows.find((l) => l.aId === factId && l.bId === imageId);
-      if (existing) existing.strength = Math.max(existing.strength, strength);
-      else this.linkRows.push({ aId: factId, bId: imageId, strength });
-      const binding = this.graph.binding(factId);
-      if (binding && this.sameScope(factId, imageId)) {
-        this.graph.link(factId, imageId, "associated", binding.scopeId, existing?.strength ?? strength);
-      }
-    });
+  private insertLink(factId: string, imageId: string, strength: number): void {
+    const existing = this.linkRows.find((l) => l.aId === factId && l.bId === imageId);
+    if (existing) existing.strength = Math.max(existing.strength, strength);
+    else this.linkRows.push({ aId: factId, bId: imageId, strength, kind: "fact-image",
+      createdAt: Date.now() / 1000, lastAccessedAt: null, accessCount: 0 });
+    const binding = this.graph.binding(factId);
+    if (binding && this.sameScope(factId, imageId)) {
+      this.graph.link(factId, imageId, "associated", binding.scopeId, existing?.strength ?? strength);
+    }
   }
 
   /** 图行 ↔ 事实行的相似度：同空间余弦，否则 Jaccard（与检索同一降级链） */
@@ -910,8 +735,11 @@ export class MemoryStore {
   }
 
   /** 一张图 → 最相关的事实（最多 LINK_LIMIT 条）。返回建立的链接数 */
-  linkImageToFacts(imageId: string): number {
-    const db = this.open();
+  async linkImageToFacts(imageId: string): Promise<number> {
+    return this.mutate((draft) => draft.linkImageToFactsDraft(imageId));
+  }
+
+  private linkImageToFactsDraft(imageId: string): number {
     const image = this.rows.find((r) => r.id === imageId && r.kind === "image" && !r.archivedAt);
     if (!image) return 0;
     const sims: Array<{ fact: Row; sim: number }> = [];
@@ -924,15 +752,18 @@ export class MemoryStore {
     sims.sort((a, b) => b.sim - a.sim);
     let n = 0;
     for (const { fact, sim } of sims.slice(0, LINK_LIMIT)) {
-      this.insertLink(db, fact.id, imageId, sim);
+      this.insertLink(fact.id, imageId, sim);
       n++;
     }
     return n;
   }
 
   /** 一条事实 → 最相关的图（最多 LINK_LIMIT 张）。返回建立的链接数 */
-  linkFactToImages(factId: string): number {
-    const db = this.open();
+  async linkFactToImages(factId: string): Promise<number> {
+    return this.mutate((draft) => draft.linkFactToImagesDraft(factId));
+  }
+
+  private linkFactToImagesDraft(factId: string): number {
     const fact = this.rows.find((r) => r.id === factId && r.kind === "fact" && !r.archivedAt);
     if (!fact) return 0;
     const sims: Array<{ image: Row; sim: number }> = [];
@@ -945,7 +776,7 @@ export class MemoryStore {
     sims.sort((a, b) => b.sim - a.sim);
     let n = 0;
     for (const { image, sim } of sims.slice(0, LINK_LIMIT)) {
-      this.insertLink(db, fact.id, image.id, sim);
+      this.insertLink(fact.id, image.id, sim);
       n++;
     }
     return n;
@@ -958,7 +789,7 @@ export class MemoryStore {
    */
   associationsOf(ids: readonly string[], options: RecallOptions = {}):
     Map<string, Array<{ id: string; text: string; kind: string; strength: number; binding?: MemoryBinding; source?: string }>> {
-    this.open();
+    this.assertLoaded();
     const out = new Map<string, Array<{ id: string; text: string; kind: string; strength: number; binding?: MemoryBinding; source?: string }>>();
     const byId = new Map(this.rows.map((r) => [r.id, r]));
     for (const id of new Set(ids)) {
@@ -998,9 +829,9 @@ export class MemoryStore {
 
   /** Current-model image vector for semantic comparison, not a measure of reconstruction fidelity. */
   imageVector(id: string, options: RecallOptions = {}): Float32Array | null {
-    this.open();
+    this.assertLoaded();
     const row = this.rows.find((r) => r.id === id && r.kind === "image" && this.eligible(r, options));
-    return row?.embeddingModel === this.embedder.model ? row.embedding : null;
+    return row?.embeddingModel === this.embedder.model && row.embedding ? new Float32Array(row.embedding) : null;
   }
 
   /**
@@ -1044,7 +875,7 @@ export class MemoryStore {
    * ★ 只有拿到裁片向量的要素才落库；本层没有自动从原始资料重算的路径。
    * @returns 实际落库的要素行数
    */
-  addImageElements(
+  async addImageElements(
     imageId: string,
     elements: readonly {
       label: string;
@@ -1052,33 +883,35 @@ export class MemoryStore {
       weight: number;
       vec: Float32Array;
     }[],
-  ): number {
-    const db = this.open();
-    if (!this.rows.some((r) => r.id === imageId && r.kind === "image")) return 0;
-    return this.mutate(() => {
-      const now = Date.now() / 1000;
-      let n = 0;
-      for (const el of elements) {
-        const label = el.label.trim().slice(0, 40);
-        if (!label || !el.vec) continue;
-        const meta = JSON.stringify({ box: el.box, weight: el.weight });
-        if (this.rows.some((r) => r.kind === "image-element" && r.groupId === imageId && r.text === label && r.meta === meta)) continue;
-        const row = this.insertRow(db, {
-          kind: "image-element",
-          text: label,
-          importance: Math.max(0.15, Math.min(0.8, el.weight)),
-          confidence: 0.7,
-          groupId: imageId,
-          meta: JSON.stringify({ box: el.box, weight: el.weight }),
-          createdAt: now,
-          updatedAt: now,
-        });
-        this.graph.inherit(row.id, imageId);
-        this.setVector(db, row, el.vec);
-        n++;
-      }
-      return n;
-    });
+  ): Promise<number> {
+    const copy = structuredClone(elements);
+    return this.mutate((draft) => draft.addImageElementsDraft(imageId, copy));
+  }
+
+  private addImageElementsDraft(imageId: string, elements: Parameters<MemoryStore["addImageElements"]>[1]): number {
+    if (!this.rows.some((r) => r.id === imageId && r.kind === "image" && !r.archivedAt && !r.supersededBy)) return 0;
+    const now = Date.now() / 1000;
+    let n = 0;
+    for (const el of elements) {
+      const label = el.label.trim().slice(0, 40);
+      if (!label || !el.vec) continue;
+      const meta = JSON.stringify({ box: el.box, weight: el.weight });
+      if (this.rows.some((r) => r.kind === "image-element" && r.groupId === imageId && r.text === label && r.meta === meta)) continue;
+      const row = this.insertRow({
+        kind: "image-element",
+        text: label,
+        importance: Math.max(0.15, Math.min(0.8, el.weight)),
+        confidence: 0.7,
+        groupId: imageId,
+        meta: JSON.stringify({ box: el.box, weight: el.weight }),
+        createdAt: now,
+        updatedAt: now,
+      });
+      this.graph.inherit(row.id, imageId);
+      this.setVector(row, el.vec);
+      n++;
+    }
+    return n;
   }
 
   /**
@@ -1087,7 +920,7 @@ export class MemoryStore {
    * 同一张图只报最像的一个要素，按相似度排序。
    */
   searchElements(queryVec: Float32Array, limit = 5, minSim = SIM_ASSOC, options: RecallOptions = {}): ElementMatch[] {
-    this.open();
+    this.assertLoaded();
     const matches: ElementMatch[] = [];
     for (const row of this.rows) {
       if (row.kind !== "image-element" || row.archivedAt || row.supersededBy) continue;
@@ -1118,27 +951,26 @@ export class MemoryStore {
   }
 
   /** Delete a representation and image descendants/links. Not a full source/chatlog privacy erasure. */
-  forget(id: string): boolean {
-    const db = this.open();
+  async forget(id: string): Promise<boolean> {
+    return this.mutate((draft) => draft.forgetDraft(id));
+  }
+
+  private forgetDraft(id: string): boolean {
     if (!this.rows.some((r) => r.id === id)) return false;
-    return this.mutate(() => {
-      const ids = new Set([id]);
-      // Fixed point also handles future nested image derivatives.
-      for (let changed = true; changed;) {
-        changed = false;
-        for (const row of this.rows) if (row.groupId && ids.has(row.groupId) && !ids.has(row.id)) {
-          ids.add(row.id); changed = true;
-        }
+    const ids = new Set([id]);
+    // Fixed point also handles future nested image derivatives.
+    for (let changed = true; changed;) {
+      changed = false;
+      for (const row of this.rows) if (row.groupId && ids.has(row.groupId) && !ids.has(row.id)) {
+        ids.add(row.id); changed = true;
       }
-      for (const target of ids) {
-        this.graph.remove(target);
-        db.prepare("DELETE FROM memory_links WHERE a_id = ? OR b_id = ?").run(target, target);
-        db.prepare("DELETE FROM memories WHERE id = ?").run(target);
-      }
-      this.rows = this.rows.filter((r) => !ids.has(r.id));
-      this.linkRows = this.linkRows.filter((l) => !ids.has(l.aId) && !ids.has(l.bId));
-      return true;
-    });
+    }
+    for (const target of ids) {
+      this.graph.remove(target);
+    }
+    this.rows = this.rows.filter((r) => !ids.has(r.id));
+    this.linkRows = this.linkRows.filter((l) => !ids.has(l.aId) && !ids.has(l.bId));
+    return true;
   }
 
   /** Similarity alone cannot establish contradiction. A future verifier must supply explicit evidence. */
@@ -1160,7 +992,7 @@ export class MemoryStore {
 
   /** 公开版：按 id 查印象分（调试 / 测试 / 面板用） */
   strengthOf(id: string, now: Date = new Date(), options: RecallOptions = {}): number | null {
-    this.open();
+    this.assertLoaded();
     const row = this.rows.find((r) => r.id === id);
     return row && this.graph.visible(id, options) ? this.effectiveStrength(row, now) : null;
   }
@@ -1170,7 +1002,6 @@ export class MemoryStore {
    * An engineering model with one-hour cooldown; no confidence or evidence inflation.
    */
   private reinforce(row: Row, alpha: number, now: Date): void {
-    const db = this.open();
     const stamp = now.getTime() / 1000;
     // One-hour refractory period across turns; never move the decay anchor backwards.
     if (stamp < (row.strengthAt ?? row.createdAt) ||
@@ -1182,29 +1013,27 @@ export class MemoryStore {
     row.strengthAt = stamp;
     row.lastAccessedAt = stamp;
     row.accessCount += 1;
-    db.prepare("UPDATE memories SET strength = ?, stability = ?, strength_at = ?, last_accessed_at = ?, access_count = ? WHERE id = ?")
-      .run(row.strength, row.stability, stamp, stamp, row.accessCount, row.id);
-    this.projectRow(row);
+
   }
 
   /** The only recall write-back entry point: candidate retrieval and UI previews are read-only. */
-  recordActivation(event: MemoryActivation): number {
+  async recordActivation(event: MemoryActivation): Promise<number> {
+    const copy = structuredClone(event);
+    return this.mutate((draft) => draft.recordActivationDraft(copy));
+  }
+
+  private recordActivationDraft(event: MemoryActivation): number {
     if (!event.turnId.trim() || !Number.isFinite(event.now.getTime())) throw new Error("Invalid activation event");
-    return this.mutate(() => {
-      let count = 0;
-      const db = this.open();
-      for (const id of new Set(event.ids)) {
-        const row = this.rows.find((r) => r.id === id && !r.archivedAt && !r.supersededBy);
-        if (!row || !this.graph.visible(id, event)) continue;
-        const inserted = db.prepare("INSERT OR IGNORE INTO memory_activations VALUES (?, ?, ?, ?)")
-          .run(event.turnId, id, event.mode, event.now.getTime() / 1000);
-        if (Number(inserted.changes) === 0) continue;
-        const previous = row.accessCount;
-        this.reinforce(row, event.mode === "recalled" ? RECALL_BOOST : ASSOC_BOOST, event.now);
-        if (row.accessCount > previous) count++;
-      }
-      return count;
-    });
+    let count = 0;
+    for (const id of new Set(event.ids)) {
+      const row = this.rows.find((r) => r.id === id && !r.archivedAt && !r.supersededBy);
+      if (!row || !this.graph.visible(id, event)) continue;
+      if (!this.graph.activate({ turnId: event.turnId, memoryId: id, mode: event.mode, at: event.now.getTime() / 1000 })) continue;
+      const previous = row.accessCount;
+      this.reinforce(row, event.mode === "recalled" ? RECALL_BOOST : ASSOC_BOOST, event.now);
+      if (row.accessCount > previous) count++;
+    }
+    return count;
   }
 
   private eligible(row: Row, options: RecallOptions): boolean {
@@ -1224,7 +1053,7 @@ export class MemoryStore {
    * 返回 Fact[]（含 kind，image 主行也算"眼前闪过"的那张）。
    */
   spread(ids: readonly string[], now: Date = new Date(), options: RecallOptions & { limit?: number } = {}): Fact[] {
-    this.open();
+    this.assertLoaded();
     const limit = Math.max(0, Math.min(SPREAD_MAX, options.limit ?? SPREAD_MAX));
     const mains = ids
       .map((id) => this.rows.find((r) => r.id === id))
@@ -1286,6 +1115,7 @@ export class MemoryStore {
    * 失败或空查询 → 向量置空，retrieve 自动降级到 Jaccard。
    */
   async prepareQuery(query: string): Promise<void> {
+    await this.refresh();
     const text = query.trim();
     if (!text) {
       this.lastQueryText = "";
@@ -1328,7 +1158,7 @@ export class MemoryStore {
     now: Date,
     options: RecallOptions = {},
   ): Fact[] {
-    this.open();
+    this.assertLoaded();
     const queryText = query.trim();
     const queryVec = queryText && queryText === this.lastQueryText
       ? this.lastQueryVec
@@ -1365,7 +1195,7 @@ export class MemoryStore {
    *   行为概率调制（否则刷到的热点会改她的行为倾向）。
    */
   topByImportance(limit: number, sources: readonly string[] = ["user", "inference"], options: RecallOptions = {}): Fact[] {
-    this.open();
+    this.assertLoaded();
     const allowed = new Set(sources);
     const now = new Date();
     return [...this.rows]
@@ -1388,7 +1218,7 @@ export class MemoryStore {
       text: row.text,
       confidence: row.confidence,
       importance: row.importance,
-      keywords: row.keywords,
+      keywords: [...row.keywords],
       source: row.source as "user" | "inference" | "browse",
       createdAt: toIso(row.createdAt),
       updatedAt: toIso(row.updatedAt),
@@ -1405,7 +1235,7 @@ export class MemoryStore {
   }
 
   get facts(): Fact[] {
-    this.open();
+    this.assertLoaded();
     return this.rows
       .filter((row) => row.kind === "fact" && !row.supersededBy && !row.archivedAt)
       .map((row) => this.rowToFact(row));
@@ -1419,28 +1249,20 @@ export class MemoryStore {
    * 见 docs/spec-subject.md：**归档而非删除**。
    * 归档 = 打 archived_at 标记：退出默认检索，但行还在，可查可救。
    */
-  applyForgetting(now: Date): number {
-    const db = this.open();
-    let archived = 0;
+  async applyForgetting(now: Date): Promise<number> {
     const stamp = now.getTime() / 1000;
-    const mark = db.prepare("UPDATE memories SET archived_at = ? WHERE id = ?");
-    for (const row of this.rows) {
-      if (
-        (row.kind !== "fact" && row.kind !== "image" &&
-          row.kind !== "image-detail" && row.kind !== "image-element") ||
-        row.archivedAt
-      ) continue;
-      // Same curve as retrieval and activation, never a separate age/confidence clock.
-      if (this.effectiveStrength(row, now) < 0.02) {
-        this.mutate(() => {
-          mark.run(stamp, row.id);
+    return this.mutate((draft) => {
+      if (!Number.isFinite(stamp)) throw new Error("Invalid forgetting time");
+      let archived = 0;
+      for (const row of draft.rows) {
+        if (!["fact", "image", "image-detail", "image-element"].includes(row.kind) || row.archivedAt) continue;
+        if (draft.effectiveStrength(row, new Date(stamp * 1000)) < 0.02) {
           row.archivedAt = stamp;
-          this.projectRow(row);
-        });
-        archived++;
+          archived++;
+        }
       }
-    }
-    return archived;
+      return archived;
+    });
   }
 
   get factCount(): number {
@@ -1457,76 +1279,45 @@ export class MemoryStore {
    * 行先落库（embedding 为空），再串成一条链批量补算 ——
    * 失败不阻塞聊天，下次触发（新写入 / load / flushEmbeddings）再补。
    */
-  private queueEmbed(rows: readonly Row[]): void {
-    if (isSyncEmbedder(this.embedder) || rows.length === 0) return;
-    const ids = rows.map((row) => row.id);
-    this.embedChain = this.embedChain.then(() => this.embedIds(ids)).catch(() => {
-      /* 链内的失败已逐批吞掉 */
+  private queueEmbed(ids: readonly string[]): void {
+    if (!ids.length) return;
+    // Always handle background rejection immediately. flushEmbeddings surfaces it to the owner.
+    this.embedChain = this.embedChain.then(() => this.embedIds([...ids])).catch((error: unknown) => {
+      this.embeddingError ??= error;
     });
   }
 
   private async embedIds(ids: string[]): Promise<void> {
-    const db = this.open();
-    // ★ 只补算**文字**可重算的行（fact / image-detail）。
-    //   图像/要素不能以 caption 或 label 文本假冒像素向量；这里不读取原始上传。
-    //   其缺失/旧模型向量须另行确认重算，主行暂走概念文字兜底。
-    const pending = this.rows.filter(
-      (row) =>
-        ids.includes(row.id) &&
-        (row.kind === "fact" || row.kind === "image-detail") &&
-        (!row.embedding || row.embeddingModel !== this.embedder.model) &&
-        !row.archivedAt,
-    );
-    if (pending.length === 0) return;
-
-    const total = pending.length;
-    let done = 0;
+    const pending = this.rows.filter((row) => ids.includes(row.id) &&
+      ["fact", "image-detail"].includes(row.kind) && !row.archivedAt && !row.supersededBy &&
+      (!row.embedding || row.embeddingModel !== this.embedder.model));
     for (let i = 0; i < pending.length; i += EMBED_BATCH_LIMIT) {
-      const batch = pending.slice(i, i + EMBED_BATCH_LIMIT);
+      const batch = pending.slice(i, i + EMBED_BATCH_LIMIT).map((row) => ({ id: row.id, text: row.text }));
+      let vectors: Float32Array[];
       try {
-        const texts = batch.map((row) => row.text);
-        const vecs = await this.embedder.embed(texts);
-        for (let k = 0; k < batch.length; k++) {
-          const vec = vecs[k];
-          const row = batch[k]!;
-          if (vec && row.text === texts[k] && !row.archivedAt && !row.supersededBy) this.setVector(db, row, vec);
-        }
-        for (const row of batch) {
-          if (!this.rows.includes(row) || row.archivedAt || row.supersededBy) continue;
-          if (row.kind === "fact") this.linkFactToImages(row.id);
-        }
-        done += batch.length;
+        vectors = await this.embedder.embed(batch.map((row) => row.text));
       } catch {
-        // 本批失败：保留旧向量/NULL，下次再补。一行失败不拖垮其余批次。
+        // Encoder outages preserve lexical recall. Repository failures below are not swallowed.
+        continue;
       }
-      // 迁移期间要能看见进度（docs/feature-image-memory.md §6.4）
-      if (total > EMBED_BATCH_LIMIT && (i / EMBED_BATCH_LIMIT) % 10 === 0) {
-        console.log(`[memory] 向量补算 ${done}/${total}（${Math.round((done / total) * 100)}%）`);
-      }
+      await this.mutate((draft) => {
+        for (let k = 0; k < batch.length; k++) {
+          const input = batch[k]!;
+          const row = draft.rows.find((candidate) => candidate.id === input.id);
+          const vector = vectors[k];
+          if (!vector || !row || row.text !== input.text || row.archivedAt || row.supersededBy) continue;
+          if (row.embedding && row.embeddingModel === draft.embedder.model) continue;
+          draft.setVector(row, vector);
+          if (row.kind === "fact") draft.linkFactToImagesDraft(row.id);
+        }
+      });
     }
   }
 
-  /** 补齐所有缺向量 / 模型不符的行（启动时与写后都会走这里） */
   private reindexMissing(): void {
-    const db = this.open();
-    const textKinds = ["fact", "image-detail"];
-    if (isSyncEmbedder(this.embedder)) {
-      for (const row of this.rows) {
-        if (!textKinds.includes(row.kind) || row.archivedAt) continue;
-        if (!row.embedding || row.embeddingModel !== this.embedder.model) {
-          this.setVector(db, row, bigramVector(row.text));
-        }
-      }
-      this.warnMissingImageVectors();
-      return;
-    }
-    const missing = this.rows.filter(
-      (row) =>
-        textKinds.includes(row.kind) &&
-        !row.archivedAt &&
-        (!row.embedding || row.embeddingModel !== this.embedder.model),
-    );
-    this.queueEmbed(missing);
+    this.assertLoaded();
+    this.queueEmbed(this.rows.filter((row) => ["fact", "image-detail"].includes(row.kind) &&
+      !row.archivedAt && !row.supersededBy && (!row.embedding || row.embeddingModel !== this.embedder.model)).map((row) => row.id));
     this.warnMissingImageVectors();
   }
 
@@ -1544,14 +1335,24 @@ export class MemoryStore {
 
   /** 等所有在途的向量补算落地（会话退出前调用，别让新记忆丢向量） */
   async flushEmbeddings(): Promise<void> {
-    this.reindexMissing();
+    await this.mutationChain;
+    if (!this.embeddingError && !this.writeBlocked) this.reindexMissing();
     await this.embedChain;
+    await this.mutationChain;
+    if (this.embeddingError) {
+      const error = this.embeddingError;
+      this.embeddingError = null;
+      throw error;
+    }
+    // mutationChain keeps running after failures; draining it alone is not proof of persistence.
+    // A caught direct commit failure remains unconfirmed even when no vectors need writing.
+    if (this.writeBlocked) throw new Error("Memory commit is unconfirmed; refresh/reconcile before confirming persistence.");
   }
 
   // ------------------------------------------------------------ 对话窗口
 
   saveFacts(): void {
-    // 兼容旧调用：sqlite 写是即时的，这里无需整文件回写。
+    // 兼容旧调用：每次异步 mutation 已经持久化，这里无需整文件回写。
     // （向量补算的落盘用 flushEmbeddings，由会话退出路径负责。）
   }
 

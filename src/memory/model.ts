@@ -51,14 +51,62 @@ export interface MemoryActivation {
   includeLegacy?: boolean;
 }
 
-/** A transactional, idempotent projection batch; local outbox owns retry/ordering. */
-export interface ProjectionRecord {
-  table: "memory_trace" | "memory_evidence" | "memory_episode" | "memory_relation";
+/** Canonical durable representation. All timestamps remain epoch seconds, not ISO strings. */
+export interface MemoryTrace {
   id: string;
-  data: Record<string, unknown> | null;
+  kind: string;
+  text: string;
+  embedding: number[] | null;
+  embeddingModel: string | null;
+  strength: number;
+  importance: number;
+  confidence: number;
+  valence: number | null;
+  intensity: number | null;
+  keywords: string[];
+  source: string;
+  revision: number;
+  supersededBy: string | null;
+  archivedAt: number | null;
+  createdAt: number;
+  updatedAt: number;
+  lastAccessedAt: number | null;
+  accessCount: number;
+  strengthAt: number | null;
+  stability: number;
+  meta: string | null;
+  groupId: string | null;
 }
-export interface MemoryProjection {
-  /** Persist an in-flight barrier; any missing acknowledgement requires manual reconciliation. */
-  readonly requiresCommitBarrier?: boolean;
-  apply(records: readonly ProjectionRecord[]): Promise<void>;
+
+export interface MemoryEpisode {
+  scopeId: string;
+  observerId: string;
+  occurredAt: number;
+}
+
+export interface MemoryRelation {
+  scopeId: string;
+  from: string;
+  to: string;
+  fromTable: "memory_trace" | "memory_evidence" | "memory_episode";
+  toTable: "memory_trace";
+  kind: "supports" | "contains" | "revises" | "associated";
+  weight: number;
+}
+
+export interface MemoryActivationRecord {
+  turnId: string;
+  memoryId: string;
+  mode: MemoryActivation["mode"];
+  at: number;
+}
+
+export interface MemoryLink {
+  aId: string;
+  bId: string;
+  strength: number;
+  kind: string;
+  createdAt: number;
+  lastAccessedAt: number | null;
+  accessCount: number;
 }

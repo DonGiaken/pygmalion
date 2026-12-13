@@ -1,6 +1,6 @@
 # 联想式记忆：第一轮增量实现
 
-> **状态：本地实现与隔离回归已落地；SurrealDB 是可选投影，尚未完成真实服务验证，不是存储替换。**
+> **状态：领域分层与隔离回归已落地；后续已按用户要求用 SurrealDB 完全替换记忆 SQLite。它是唯一记忆主库，不再是可选投影。**
 > 本文描述实际代码边界。旧文档由 AI 撰写，其中“用户拍板”“用户原话”等历史归因不能当作本轮授权；用户已明确表示未必认可。此次仅落实基本认同的增量架构，不替用户决定原始资料保留、重构失真和自主反思策略。
 
 ## 1. 三种东西分开
@@ -60,39 +60,21 @@ archive threshold = 0.02
 
 模态契约有 text/image/audio/sensor，但**音频、触觉、IMU 编码与融合尚未实现**。图文同空间也不意味着未来所有传感器天然同空间；跨模态 episode/显式关系可先承担关联。当前未检查或切换部署的 embedding 配置，也没有执行真实数据重嵌入。
 
-## 5. SQLite 与可选 SurrealDB 投影
+## 5. SurrealDB 唯一记忆主库
 
-SQLite 仍是唯一事务源，保存表征、evidence、episode、typed relations、激活 ledger 与 outbox。领域变化和待投影变化在同一事务内；向量异步写入失败也回滚内存镜像，遗忘后的在途结果不能复活旧行。
+SurrealDB 4.x 保存表征、evidence、episode、binding、typed relation、激活 ledger 和联想 link；SQLite 记忆读写、outbox 和可选投影已移除。聊天记录/人格注册表仍是 SQLite。
 
-同一进程中的多个 Store 通过 `PRAGMA data_version` 刷新行/关系缓存，按数据库绝对路径串行发送投影。**不支持多个 OS 进程同时作为该库的 writer**；也未实现分布式 worker、远端检索替换、ANN 索引部署或图关系自动推理。
+领域操作在隔离草稿上计算，用 owner revision CAS、原子事务和持久 operation receipt 提交，ACK 成功后才发布缓存。写入、加载、遗忘、激活和异步向量持久化都必须 await；纯检索只读已提交快照。并发冲突刷新后拒绝原操作，不静默覆盖；未知提交不自动重试，需刷新/核对，不能把失败解释为“本地已经记住”。
 
-投影记录包括 `memory_trace / memory_evidence / memory_episode / memory_relation`。Surreal adapter 目标为 3.x/4.x 的 `/rpc`，使用参数化 query、`type::record`、原生 `RELATE` 和事务；节点内容封装为 `{sourceId, data}`，避免占用原生 ID 字段。无配置时不创建网络连接。
+实际表使用 `pyg_memory_v1_*` 前缀与旧投影隔离。关系使用原生 `RELATE`，向量保留原模型/维数；检索仍是进程内全量快照，不宣称已实现 ANN、分页、远端推理或生产负载验证。
 
-outbox 的边界：
-
-1. 按对象合并最新快照，稳定 ID；批次最多 100 个。删除为 tombstone，包含关系删除。
-2. 成功后只确认发送时的 `(seq, version)`，不清掉在途产生的新版本；失败保留未完成批次。通用可确认失败的测试投影允许之后重试。
-3. **Surreal 网络请求采用保守持久屏障**：发送前写 `memory_projection_guard`，远端 ACK 与本地确认全部成功才清除。任何失败或崩溃留下屏障，阻止同库所有后续自动发送（含已排队/重建的 Store）。因为客户端 timeout/abort 不能证明旧服务端事务已经停止，不能让旧请求晚提交覆盖新状态。
-4. `pendingProjectionCount` 可查看待处理数量；`projectionCommitUnconfirmed` 在请求途中或异常后为 true。异常日志会明确“已暂停、需人工对账”，不会使本地聊天失败。
-5. 屏障不是 exactly-once、远端排序 token 或远端一致性证明。**重启客户端不会自动解除屏障**。恢复前须停止旧 writer，确认旧请求已经结束/取消，再对账受影响对象；不能凭等待一个客户端超时就判断安全。确认安全后才由运维清除唯一 guard 行并触发 `flushProjection()`。本轮不提供自动清屏障/自动远端重建工具。
-6. 尚无真实 SurrealDB 版本、权限、事务、负载集成验证。不要把该镜像当作生产读源；远端条件版本 guard、备份恢复时的 epoch 等留到真实集成时做。
-
-配置模板见 [环境示例](../.env.example)：四项同时配置，非 loopback 地址必须 HTTPS，拒绝重定向与 URL 内凭证；错误日志不输出 token 或记忆正文。token 使用目标 namespace/database 最小必要权限。
-
-```dotenv
-PYGMALION_MEMORY_SURREAL_URL=http://127.0.0.1:8000
-PYGMALION_MEMORY_SURREAL_NS=pygmalion
-PYGMALION_MEMORY_SURREAL_DB=memory
-PYGMALION_MEMORY_SURREAL_TOKEN=<operator-provided-token>
-```
-
-启用投影会向配置的服务发送表征、向量、来源与参与者 ID、关系，不是“所有数据始终本地”。禁用投影不会自动删除已同步的远端内容。
+生产必须配置四个连接变量；无配置或服务不可用会报错，没有 SQLite/内存回退。普通测试模式只用隔离仓储替身。新部署、显式 SQLite 迁移、超时恢复、备份和测试边界详见[SurrealDB 主库与迁移指南](<memory-surreal-migration.md>)、[环境模板](<../.env.example>)。连接远端会发送记忆内容、向量和来源/身份信息，不能再笼统说“所有数据始终本地”。
 
 ## 6. 数据与删除边界
 
-本轮开发/测试没有打开真实记忆库、读取部署环境或执行重建。下次正常使用时，只会按新代码新增 SQLite 表/缺失列，不为旧记录补造主体或来源。原有旧格式导入/文字向量补算路径仍存在；它们不等于此次已经运行迁移。
+本轮开发/测试没有打开真实记忆库、读取部署环境或执行真实数据重建。下次正常使用前需要配置 SurrealDB；存在旧文件而目标 owner 为空时拒绝启动，必须先运行显式迁移。迁移不重嵌入，也不为旧记录补造主体或来源。
 
-`forget` 是表征删除及投影 tombstone；自然淡忘是归档标记。二者都**不等于完整隐私擦除**：聊天记录、上传文件、来源 evidence、备份和已经发送的副本需要独立保留/删除策略。原始资料保留期限、主动反思/情绪巩固、可接受重构失真仍待后续讨论。
+`forget` 是 SurrealDB 表征及相关边/子表征删除；自然淡忘是归档标记。二者都**不等于完整隐私擦除**：聊天记录、上传文件、来源 evidence、备份和已经发送的副本需要独立保留/删除策略。原始资料保留期限、主动反思/情绪巩固、可接受重构失真仍待后续讨论。
 
 ## 7. 验证与代码入口
 
@@ -103,9 +85,9 @@ pnpm test:memory
 
 记忆套件由独立子进程依次运行，清空继承的 API 凭证环境，固定测试模式与空环境文件；测试自行创建并校验临时目录后清理。不读取真实数据，也不调用真实 embedding/Surreal 服务。
 
-覆盖纯读数据库快照、精确去重、主体/scope/认识边界、证据不可变与原子性、真实半衰期、激活去重/冷却、修订历史、图像级联、embedding 在途遗忘及故障回滚、同进程双 Store、outbox 重开/失 ACK/跨批次/删除竞态、持久发送屏障与人工恢复边界、会话成功/失败/沉默/重放、档案与独立印象层。HTTP 协议验证使用替身；SQLite 重启验证是关闭句柄后重开，不是外部服务的故障演练。
+覆盖纯读快照、精确去重、主体/scope/认识边界、证据不可变与原子性、真实半衰期、激活去重/冷却、修订历史、图像级联、embedding 在途遗忘及故障回滚、草稿不可见、双 Store 并发 CAS、失 ACK/晚请求、迁移只读与完整性、会话成功/失败/沉默/重放、档案与独立印象层。HTTP 协议单测使用替身；普通测试的“重开”只在同进程内，不是外部服务的重启演练。另有显式可选 `pnpm test:memory:integration`，通过一次性 Docker 对 SurrealDB 4.0.2 做真实 RPC/事务/迁移验证，见迁移指南。
 
-主要实现：[领域契约](../src/memory/model.ts)、[事务图/outbox](../src/memory/graph.ts)、[MemoryStore](../src/memory.ts)、[Surreal adapter](../src/memory/surreal.ts)、[会话接入](../src/session.ts)、[prompt 边界](../src/prompt.ts)。测试入口：[隔离套件](../scripts/test-memory-suite.ts)。
+主要实现：[领域契约](<../src/memory/model.ts>)、[领域图](<../src/memory/graph.ts>)、[MemoryStore](<../src/memory.ts>)、[Surreal adapter](<../src/memory/surreal.ts>)、[会话接入](<../src/session.ts>)、[prompt 边界](<../src/prompt.ts>)。测试入口：[隔离套件](<../scripts/test-memory-suite.ts>)、[一次性真实服务集成](<../scripts/test-memory-integration.ts>)。
 
 ## 8. 后续讨论（不代表已经实现或批准）
 

@@ -1,5 +1,5 @@
 /**
- * Memory architecture regressions: real, temporary SQLite; deterministic clocks/vectors;
+ * Memory architecture regressions: isolated repository doubles; deterministic clocks/vectors;
  * transport doubles only. No production data, .env, credentials, or network access.
  * Run: PYGMALION_TEST=1 node --experimental-strip-types --test scripts/test-memory-architecture.ts
  */
@@ -7,10 +7,11 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { DatabaseSync } from "node:sqlite";
 import { after, test, type TestContext } from "node:test";
 import { fallbackEmbedder, type Embedder } from "../src/embed.ts";
-import type { MemoryEvidence, MemoryProjection, MemoryWriteContext, ProjectionRecord } from "../src/memory/model.ts";
+import type { MemoryEvidence, MemoryWriteContext } from "../src/memory/model.ts";
+
+import { InMemoryMemoryRepository, MemoryConflictError, type MemoryCommit, type MemorySnapshot, type MemoryTable } from "../src/memory/repository.ts";
 
 const originalTestMode = process.env["PYGMALION_TEST"];
 const originalFetch = globalThis.fetch;
@@ -57,64 +58,49 @@ function gate() {
   return { promise, release };
 }
 
-class ProjectionDouble implements MemoryProjection {
-  readonly batches: ProjectionRecord[][] = [];
-  readonly remote = new Map<string, Record<string, unknown>>();
+class RepositoryDouble extends InMemoryMemoryRepository {
+  view: MemorySnapshot = { revision: 0, records: [] };
+  attempts: MemoryCommit[] = [];
   fail = false;
-  beforeApply: (() => Promise<void>) | null = null;
-  async apply(records: readonly ProjectionRecord[]): Promise<void> {
-    const snapshot = structuredClone([...records]);
-    this.batches.push(snapshot);
-    if (this.beforeApply) await this.beforeApply();
-    if (this.fail) throw new Error("simulated projection outage");
-    for (const record of snapshot) {
-      const key = `${record.table}:${record.id}`;
-      if (record.data === null) this.remote.delete(key);
-      else this.remote.set(key, record.data);
-    }
+  failAfterCommit = false;
+  beforeCommit: (() => Promise<void>) | null = null;
+  override async commit(commit: MemoryCommit): Promise<number> {
+    this.attempts.push(structuredClone(commit));
+    if (this.beforeCommit) await this.beforeCommit();
+    if (this.fail) throw new Error("simulated commit outage");
+    const revision = await super.commit(commit);
+    this.view = await super.load();
+    if (this.failAfterCommit) throw new Error("lost commit acknowledgement");
+    return revision;
+  }
+  rows(table: MemoryTable): Record<string, unknown>[] {
+    return this.view.records.filter((r) => r.table === table).map((r) => structuredClone(r.data));
+  }
+  get(table: MemoryTable, id: string): Record<string, unknown> | undefined {
+    return structuredClone(this.view.records.find((r) => r.table === table && r.id === id)?.data);
   }
 }
 
-class GuardedProjectionDouble extends ProjectionDouble {
-  readonly requiresCommitBarrier = true;
-}
-
-function fixture(t: TestContext, embedder: Embedder = fallbackEmbedder(), projection: MemoryProjection | null = null) {
+async function fixture(t: TestContext, embedder: Embedder = fallbackEmbedder(), repository = new RepositoryDouble("fixture")) {
   const dir = mkdtempSync(join(tmpdir(), "pyg-memory-architecture-"));
   const target = resolve(dir);
   const stores = new Set<Store>();
-  function open(nextProjection: MemoryProjection | null = projection): Store {
-    const store = new MemoryStore(dir, embedder, () => 0, nextProjection);
-    store.load();
+  async function open(): Promise<Store> {
+    const store = new MemoryStore(dir, embedder, () => 0, repository);
+    await store.load();
     stores.add(store);
     return store;
   }
-  // No public dispose API: the test alone closes the actual SQLite handle to simulate restart.
-  function close(store: Store): void {
-    const internal = store as unknown as { db: DatabaseSync | null };
-    internal.db?.close();
-    internal.db = null;
-    stores.delete(store);
-  }
-  const store = open();
-  const db = new DatabaseSync(join(dir, "memories.sqlite3"));
-  t.after(() => {
-    db.close();
-    for (const instance of stores) close(instance);
-    assert.equal(target, resolve(dir));
+  t.after(async () => {
+    for (const store of stores) await store.flushEmbeddings().catch(() => {});
     assert.equal(dirname(target), resolve(tmpdir()));
     assert.ok(target.startsWith(join(resolve(tmpdir()), "pyg-memory-architecture-")));
     rmSync(target, { recursive: true, force: true });
   });
-  return { dir, store, db, open, close };
+  return { dir, db: repository, repository, open, store: await open() };
 }
 
-function snapshot(db: DatabaseSync) {
-  return Object.fromEntries([
-    "memories", "memory_evidence", "memory_episodes", "memory_bindings", "memory_relations",
-    "memory_activations", "memory_projection_outbox", "memory_projection_guard", "memory_links",
-  ].map((table) => [table, db.prepare(`SELECT * FROM ${table} ORDER BY rowid`).all()]));
-}
+function snapshot(db: RepositoryDouble) { return structuredClone(db.view); }
 
 function fact(store: Store, text: string) {
   const result = store.facts.find((row) => row.text === text);
@@ -122,21 +108,18 @@ function fact(store: Store, text: string) {
   return result;
 }
 
-function count(db: DatabaseSync, table: string): number {
-  assert.ok(["memories", "memory_evidence", "memory_episodes", "memory_bindings", "memory_relations", "memory_activations", "memory_projection_guard"].includes(table));
-  return Number(db.prepare(`SELECT count(*) AS n FROM ${table}`).get()!.n);
-}
+function count(db: RepositoryDouble, table: MemoryTable): number { return db.rows(table).length; }
 
 function closeEnough(actual: number | null, expected: number): void {
   assert.ok(actual !== null && Math.abs(actual - expected) < 1e-8, `${actual} != ${expected}`);
 }
 
-test("retrieve, spread, image recall and associations leave every SQLite table unchanged", (t) => {
-  const { store, db } = fixture(t);
+test("retrieve, spread, image recall and associations leave every durable table unchanged", async (t) => {
+  const { store, db } = await fixture(t);
   const shared = { episodeId: "shared:read-only" };
-  store.addFacts([{ text: "marigold", confidence: 0.42 }], context("read-fact", {}, shared));
+  await store.addFacts([{ text: "marigold", confidence: 0.42 }], context("read-fact", {}, shared));
   const id = fact(store, "marigold").id;
-  const image = store.addImageMemory({ caption: "marigold", concepts: [{ text: "orange petals" }], meta: { mood: "calm" } },
+  const image = await store.addImageMemory({ caption: "marigold", concepts: [{ text: "orange petals" }], meta: { mood: "calm" } },
     context("read-image", { modality: "image" }, shared));
   const before = snapshot(db);
   for (let i = 0; i < 3; i++) {
@@ -145,35 +128,35 @@ test("retrieve, spread, image recall and associations leave every SQLite table u
     assert.equal(store.recallImage(image, scope).main?.id, image);
     assert.equal(store.associationsOf([id], scope).get(id)?.[0]?.id, image);
   }
-  assert.deepEqual(snapshot(db), before, "candidate reads must not write counters, strength, provenance or outbox");
+  assert.deepEqual(snapshot(db), before, "candidate reads must not write counters, strength, provenance");
   assert.equal(fact(store, "marigold").confidence, 0.42);
 });
 
-test("exact text plus typed identity deduplicates without text, confidence or clock inflation", (t) => {
-  const { store, db } = fixture(t);
+test("exact text plus typed identity deduplicates without text, confidence or clock inflation", async (t) => {
+  const { store, db } = await fixture(t);
   const first = context("exact-1", {}, { subjectIds: ["user:b", "user:a", "user:a"] });
-  store.addFacts([{ text: "I live in the blue house", confidence: 0.41, importance: 0.3 }], first);
+  await store.addFacts([{ text: "I live in the blue house", confidence: 0.41, importance: 0.3 }], first);
   const original = fact(store, "I live in the blue house");
   const second = context("exact-2", { occurredAt: BASE + DAY }, { subjectIds: ["user:a", "user:b"] });
-  assert.deepEqual(store.addFacts([{ text: original.text, confidence: 0.99, importance: 0.9 }], second), { added: 0, merged: 1 });
+  assert.deepEqual(await store.addFacts([{ text: original.text, confidence: 0.99, importance: 0.9 }], second), { added: 0, merged: 1 });
   const merged = fact(store, original.text);
   for (const key of ["id", "text", "confidence", "importance", "createdAt", "updatedAt", "strength", "accessCount", "revision"] as const) {
     assert.equal(merged[key], original[key], key);
   }
   assert.deepEqual(merged.binding?.evidenceIds, ["exact-1", "exact-2"]);
-  const relations = count(db, "memory_relations");
-  store.addFacts([{ text: original.text }], second);
+  const relations = count(db, "memory_relation");
+  await store.addFacts([{ text: original.text }], second);
   assert.equal(count(db, "memory_evidence"), 2);
-  assert.equal(count(db, "memory_relations"), relations);
+  assert.equal(count(db, "memory_relation"), relations);
   assert.deepEqual(fact(store, original.text).binding?.evidenceIds, ["exact-1", "exact-2"]);
-  assert.deepEqual(store.addFacts([{ text: `${original.text} by the river` }], context("near", {}, { subjectIds: ["user:a", "user:b"] })), { added: 1, merged: 0 });
+  assert.deepEqual(await store.addFacts([{ text: `${original.text} by the river` }], context("near", {}, { subjectIds: ["user:a", "user:b"] })), { added: 1, merged: 0 });
   assert.equal(fact(store, `${original.text} by the river`).revision, 1);
   assert.equal(fact(store, original.text).text, original.text);
   assert.deepEqual(store.detectConflicts(store.facts), []);
 });
 
-test("scope, observer, subject, epistemic status, representation and source are identity boundaries", (t) => {
-  const { store } = fixture(t);
+test("scope, observer, subject, epistemic status, representation and source are identity boundaries", async (t) => {
+  const { store } = await fixture(t);
   const text = "I like tea";
   const contexts = [
     context("identity-base"),
@@ -183,24 +166,24 @@ test("scope, observer, subject, epistemic status, representation and source are 
     context("identity-epistemic", {}, { epistemic: "inferred" }),
     context("identity-representation", {}, { representation: "impression" }),
   ];
-  for (const ctx of contexts) assert.deepEqual(store.addFacts([{ text }], ctx), { added: 1, merged: 0 });
-  assert.deepEqual(store.addFacts([{ text, source: "browse" }], context("identity-source")), { added: 1, merged: 0 });
-  assert.deepEqual(store.addFacts([{ text }]), { added: 1, merged: 0 }, "legacy unknown identity is not adopted implicitly");
+  for (const ctx of contexts) assert.deepEqual(await store.addFacts([{ text }], ctx), { added: 1, merged: 0 });
+  assert.deepEqual(await store.addFacts([{ text, source: "browse" }], context("identity-source")), { added: 1, merged: 0 });
+  assert.deepEqual(await store.addFacts([{ text }]), { added: 1, merged: 0 }, "legacy unknown identity is not adopted implicitly");
   assert.equal(store.facts.length, 8);
   assert.equal(new Set(store.facts.map((row) => row.id)).size, 8);
 });
 
-test("evidence is immutable and replay-safe, and failures roll back both SQLite and memory mirrors", (t) => {
-  const { store, db } = fixture(t);
+test("evidence is immutable and replay-safe, and failures roll back both durable records and memory snapshots", async (t) => {
+  const { store, db } = await fixture(t);
   const ctx = context("immutable", { participantIds: ["user:b", "user:a"] });
-  store.addFacts([{ text: "provenance" }], ctx);
+  await store.addFacts([{ text: "provenance" }], ctx);
   const before = snapshot(db);
   const changes: Partial<MemoryEvidence>[] = [
     { scopeId: "contact:b" }, { observerId: "agent:b" }, { participantIds: ["user:c"] },
     { sourceRef: "message:other" }, { modality: "audio" }, { source: "external" }, { occurredAt: BASE + 1 },
   ];
   for (const change of changes) {
-    assert.throws(() => store.addFacts([{ text: "must never survive rollback" }], { ...ctx, evidence: { ...ctx.evidence, ...change } }), /immutable/i);
+    await assert.rejects(() => store.addFacts([{ text: "must never survive rollback" }], { ...ctx, evidence: { ...ctx.evidence, ...change } }), /immutable/i);
     assert.deepEqual(snapshot(db), before);
     assert.equal(store.facts.length, 1);
   }
@@ -210,44 +193,44 @@ test("evidence is immutable and replay-safe, and failures roll back both SQLite 
     occurredAt: e.occurredAt, sourceRef: e.sourceRef, source: e.source, modality: e.modality,
     participantIds: ["user:a", "user:b", "user:a"], observerId: e.observerId, scopeId: e.scopeId, id: e.id,
   } };
-  assert.deepEqual(store.addFacts([{ text: "provenance" }], replay), { added: 0, merged: 1 });
+  assert.deepEqual(await store.addFacts([{ text: "provenance" }], replay), { added: 0, merged: 1 });
   assert.equal(count(db, "memory_evidence"), 1);
   assert.equal(store.facts.length, 1);
 });
 
-test("invalid image write atomically rolls back traces, evidence, bindings and outbox", (t) => {
-  const { store, db } = fixture(t);
+test("invalid image write atomically rolls back traces, evidence, bindings and cache", async (t) => {
+  const { store, db } = await fixture(t);
   const before = snapshot(db);
   const ctx = context("invalid-image", { modality: "image" });
-  assert.throws(() => store.addImageMemory({ caption: "broken vector", vImage: new Float32Array([NaN]) }, ctx), /vector/i);
+  await assert.rejects(() => store.addImageMemory({ caption: "broken vector", vImage: new Float32Array([NaN]) }, ctx), /vector/i);
   assert.deepEqual(snapshot(db), before);
   assert.deepEqual(store.retrieve("", 10, at(BASE), { ...scope, allowUncued: true }), []);
-  const good = store.addImageMemory({ caption: "valid retry", vImage: new Float32Array([1, 0]) }, ctx);
+  const good = await store.addImageMemory({ caption: "valid retry", vImage: new Float32Array([1, 0]) }, ctx);
   assert.equal(store.recallImage(good, scope).main?.text, "valid retry");
   assert.equal(count(db, "memory_evidence"), 1);
 });
 
-test("explicit revision preserves the old text, source and evidence and writes a typed revises edge", (t) => {
-  const { store, db } = fixture(t);
-  store.addFacts([{ text: "address is north", source: "inference", confidence: 0.35 }], context("revision-old"));
+test("explicit revision preserves the old text, source and evidence and writes a typed revises edge", async (t) => {
+  const { store, db } = await fixture(t);
+  await store.addFacts([{ text: "address is north", source: "inference", confidence: 0.35 }], context("revision-old"));
   const old = fact(store, "address is north");
-  const beforeEvidence = db.prepare("SELECT body FROM memory_evidence WHERE id = ?").get("revision-old")!.body;
-  const next = store.reviseFact(old.id, { text: "address is south", source: "user", confidence: 0.6 }, context("revision-new", { occurredAt: BASE + DAY }));
+  const beforeEvidence = JSON.stringify(db.get("memory_evidence", "revision-old"));
+  const next = await store.reviseFact(old.id, { text: "address is south", source: "user", confidence: 0.6 }, context("revision-new", { occurredAt: BASE + DAY }));
   assert.notEqual(next.id, old.id);
   assert.equal(next.revision, 2);
   assert.equal(next.source, "inference", "a revision must not launder its source");
-  const storedOld = db.prepare("SELECT text, source, confidence, superseded_by FROM memories WHERE id = ?").get(old.id)!;
+  const storedOld = db.get("memory_trace", old.id)!;
   assert.equal(storedOld.text, old.text);
   assert.equal(storedOld.source, old.source);
   assert.equal(storedOld.confidence, old.confidence);
-  assert.equal(storedOld.superseded_by, next.id);
-  assert.equal(db.prepare("SELECT body FROM memory_evidence WHERE id = ?").get("revision-old")!.body, beforeEvidence);
-  const oldBinding = JSON.parse(String(db.prepare("SELECT body FROM memory_bindings WHERE memory_id = ?").get(old.id)!.body)) as { evidenceIds: string[] };
+  assert.equal(storedOld.supersededBy, next.id);
+  assert.equal(JSON.stringify(db.get("memory_evidence", "revision-old")), beforeEvidence);
+  const oldBinding = db.get("memory_binding", old.id) as { evidenceIds: string[] };
   assert.deepEqual(oldBinding.evidenceIds, ["revision-old"]);
   assert.deepEqual(next.binding?.evidenceIds, ["revision-new"]);
-  const edge = db.prepare("SELECT body FROM memory_relations WHERE kind = 'revises'").get()!;
+  const edge = db.rows("memory_relation").find((r) => r.kind === "revises")!;
   assert.ok(edge);
-  const relation = JSON.parse(String(edge.body)) as Record<string, unknown>;
+  const relation = edge;
   assert.equal(relation.from, next.id);
   assert.equal(relation.to, old.id);
   assert.equal(relation.fromTable, "memory_trace");
@@ -256,115 +239,114 @@ test("explicit revision preserves the old text, source and evidence and writes a
   assert.equal(store.facts.some((row) => row.id === old.id), false);
   assert.equal(store.retrieve("address is north", 10, at(BASE + DAY), scope).some((row) => row.id === old.id), false);
   const before = snapshot(db);
-  assert.throws(() => store.reviseFact(next.id, { text: "foreign revision" }, context("revision-foreign", { scopeId: "contact:b" })), /identity|scope/i);
+  await assert.rejects(() => store.reviseFact(next.id, { text: "foreign revision" }, context("revision-foreign", { scopeId: "contact:b" })), /identity|scope/i);
   assert.deepEqual(snapshot(db), before);
 });
 
-test("replaying old evidence cannot reactivate archived or superseded facts, but genuinely new evidence can relearn", (t) => {
-  const { store, db } = fixture(t);
+test("replaying old evidence cannot reactivate archived or superseded facts, but genuinely new evidence can relearn", async (t) => {
+  const { store, db } = await fixture(t);
   const archivedContext = context("archived-original");
-  store.addFacts([{ text: "an old low-salience fact", importance: 0.2 }], archivedContext);
+  await store.addFacts([{ text: "an old low-salience fact", importance: 0.2 }], archivedContext);
   const archivedId = fact(store, "an old low-salience fact").id;
   const later = BASE + 42 * DAY;
-  assert.equal(store.applyForgetting(at(later)), 1);
-  const archived = db.prepare("SELECT * FROM memories WHERE id=?").get(archivedId);
-  assert.deepEqual(store.addFacts([{ text: "an old low-salience fact", importance: 1, confidence: 1 }], archivedContext), { added: 0, merged: 1 });
-  assert.equal(count(db, "memories"), 1);
-  assert.deepEqual(db.prepare("SELECT * FROM memories WHERE id=?").get(archivedId), archived);
+  assert.equal(await store.applyForgetting(at(later)), 1);
+  const archived = db.get("memory_trace", archivedId);
+  assert.deepEqual(await store.addFacts([{ text: "an old low-salience fact", importance: 1, confidence: 1 }], archivedContext), { added: 0, merged: 1 });
+  assert.equal(count(db, "memory_trace"), 1);
+  assert.deepEqual(db.get("memory_trace", archivedId), archived);
   assert.equal(store.retrieve("an old low-salience fact", 10, at(later), scope).length, 0);
-  assert.deepEqual(store.addFacts([{ text: "an old low-salience fact" }], context("archived-new-evidence", { occurredAt: later })), { added: 1, merged: 0 });
+  assert.deepEqual(await store.addFacts([{ text: "an old low-salience fact" }], context("archived-new-evidence", { occurredAt: later })), { added: 1, merged: 0 });
   const relearned = store.retrieve("an old low-salience fact", 10, at(later), scope)[0];
   assert.ok(relearned);
   assert.notEqual(relearned.id, archivedId);
   assert.deepEqual(relearned.binding?.evidenceIds, ["archived-new-evidence"]);
 
   const supersededContext = context("superseded-original");
-  store.addFacts([{ text: "the previous address" }], supersededContext);
+  await store.addFacts([{ text: "the previous address" }], supersededContext);
   const supersededId = fact(store, "the previous address").id;
-  const revision = store.reviseFact(supersededId, { text: "the corrected address" }, context("superseded-correction", { occurredAt: BASE + DAY }));
-  const superseded = db.prepare("SELECT * FROM memories WHERE id=?").get(supersededId);
-  const beforeReplayCount = count(db, "memories");
-  assert.deepEqual(store.addFacts([{ text: "the previous address", confidence: 1 }], supersededContext), { added: 0, merged: 1 });
-  assert.equal(count(db, "memories"), beforeReplayCount);
-  assert.deepEqual(db.prepare("SELECT * FROM memories WHERE id=?").get(supersededId), superseded);
+  const revision = await store.reviseFact(supersededId, { text: "the corrected address" }, context("superseded-correction", { occurredAt: BASE + DAY }));
+  const superseded = db.get("memory_trace", supersededId);
+  const beforeReplayCount = count(db, "memory_trace");
+  assert.deepEqual(await store.addFacts([{ text: "the previous address", confidence: 1 }], supersededContext), { added: 0, merged: 1 });
+  assert.equal(count(db, "memory_trace"), beforeReplayCount);
+  assert.deepEqual(db.get("memory_trace", supersededId), superseded);
   assert.equal(store.facts.some((row) => row.id === supersededId), false);
   assert.equal(store.facts.some((row) => row.id === revision.id), true);
-  assert.deepEqual(store.addFacts([{ text: "the previous address" }], context("superseded-new-evidence", { occurredAt: later })), { added: 1, merged: 0 });
+  assert.deepEqual(await store.addFacts([{ text: "the previous address" }], context("superseded-new-evidence", { occurredAt: later })), { added: 1, merged: 0 });
   const renewed = fact(store, "the previous address");
   assert.notEqual(renewed.id, supersededId);
   assert.notEqual(renewed.id, revision.id);
   assert.deepEqual(renewed.binding?.evidenceIds, ["superseded-new-evidence"]);
 });
 
-test("revising A to an already-existing B creates an independent version, never reuses or mutates B", (t) => {
-  const { store, db } = fixture(t);
-  store.addFacts([{ text: "version A", confidence: 0.3 }], context("collision-a"));
-  store.addFacts([{ text: "version B", confidence: 0.6 }], context("collision-b"));
+test("revising A to an already-existing B creates an independent version, never reuses or mutates B", async (t) => {
+  const { store, db } = await fixture(t);
+  await store.addFacts([{ text: "version A", confidence: 0.3 }], context("collision-a"));
+  await store.addFacts([{ text: "version B", confidence: 0.6 }], context("collision-b"));
   const a = fact(store, "version A");
   const b = fact(store, "version B");
-  const existingRow = db.prepare("SELECT * FROM memories WHERE id=?").get(b.id);
-  const existingBinding = db.prepare("SELECT body FROM memory_bindings WHERE memory_id=?").get(b.id);
-  const revision = store.reviseFact(a.id, { text: "version B", source: "browse", confidence: 0.8 }, context("collision-revision", { occurredAt: BASE + DAY }));
+  const existingRow = db.get("memory_trace", b.id);
+  const existingBinding = db.get("memory_binding", b.id);
+  const revision = await store.reviseFact(a.id, { text: "version B", source: "browse", confidence: 0.8 }, context("collision-revision", { occurredAt: BASE + DAY }));
   assert.notEqual(revision.id, a.id);
   assert.notEqual(revision.id, b.id);
   assert.equal(revision.revision, (a.revision ?? 1) + 1);
   assert.equal(revision.source, a.source);
   assert.deepEqual(revision.binding?.evidenceIds, ["collision-revision"]);
-  assert.equal(count(db, "memories"), 3);
+  assert.equal(count(db, "memory_trace"), 3);
   assert.equal(store.facts.filter((row) => row.text === "version B").length, 2);
-  assert.deepEqual(db.prepare("SELECT * FROM memories WHERE id=?").get(b.id), existingRow);
-  assert.deepEqual(db.prepare("SELECT body FROM memory_bindings WHERE memory_id=?").get(b.id), existingBinding);
-  assert.equal(db.prepare("SELECT superseded_by FROM memories WHERE id=?").get(a.id)!.superseded_by, revision.id);
-  const edges = db.prepare("SELECT from_id, to_id FROM memory_relations WHERE kind='revises'").all();
+  assert.deepEqual(db.get("memory_trace", b.id), existingRow);
+  assert.deepEqual(db.get("memory_binding", b.id), existingBinding);
+  assert.equal(db.get("memory_trace", a.id)!.supersededBy, revision.id);
+  const edges = db.rows("memory_relation").filter((r) => r.kind === "revises");
   assert.equal(edges.length, 1);
-  assert.equal(edges[0]!.from_id, revision.id);
-  assert.equal(edges[0]!.to_id, a.id);
+  assert.equal(edges[0]!.from, revision.id);
+  assert.equal(edges[0]!.to, a.id);
 });
 
-test("activation deduplicates per turn/id, survives restart and honors the one-hour cross-turn cooldown", (t) => {
-  const f = fixture(t);
-  f.store.addFacts([{ text: "activation", confidence: 0.36 }], context("activation-evidence"));
+test("activation deduplicates per turn/id, survives restart and honors the one-hour cross-turn cooldown", async (t) => {
+  const f = await fixture(t);
+  await f.store.addFacts([{ text: "activation", confidence: 0.36 }], context("activation-evidence"));
   const id = fact(f.store, "activation").id;
   const now = BASE + 30 * DAY;
-  assert.equal(f.store.recordActivation({ turnId: "turn:a", ids: [id, id], now: at(now), mode: "recalled", ...scope }), 1);
+  assert.equal(await f.store.recordActivation({ turnId: "turn:a", ids: [id, id], now: at(now), mode: "recalled", ...scope }), 1);
   const activated = fact(f.store, "activation");
   assert.equal(activated.accessCount, 1);
   assert.equal(activated.confidence, 0.36);
-  assert.equal(f.store.recordActivation({ turnId: "turn:a", ids: [id], now: at(now + DAY), mode: "associated", ...scope }), 0);
-  assert.equal(f.store.recordActivation({ turnId: "turn:b", ids: [id], now: at(now + 3599), mode: "attended", ...scope }), 0);
+  assert.equal(await f.store.recordActivation({ turnId: "turn:a", ids: [id], now: at(now + DAY), mode: "associated", ...scope }), 0);
+  assert.equal(await f.store.recordActivation({ turnId: "turn:b", ids: [id], now: at(now + 3599), mode: "attended", ...scope }), 0);
   assert.equal(fact(f.store, "activation").stability, activated.stability);
-  f.close(f.store);
-  const reopened = f.open();
-  assert.equal(reopened.recordActivation({ turnId: "turn:a", ids: [id], now: at(now + DAY), mode: "recalled", ...scope }), 0);
-  assert.equal(reopened.recordActivation({ turnId: "turn:c", ids: [id], now: at(now + 3600), mode: "attended", ...scope }), 1);
+  const reopened = await f.open();
+  assert.equal(await reopened.recordActivation({ turnId: "turn:a", ids: [id], now: at(now + DAY), mode: "recalled", ...scope }), 0);
+  assert.equal(await reopened.recordActivation({ turnId: "turn:c", ids: [id], now: at(now + 3600), mode: "attended", ...scope }), 1);
   assert.equal(fact(reopened, "activation").accessCount, 2);
   assert.equal(fact(reopened, "activation").confidence, 0.36);
   const before = snapshot(f.db);
-  assert.throws(() => reopened.recordActivation({ turnId: " ", ids: [id], now: at(now), mode: "recalled" }), /activation/i);
-  assert.throws(() => reopened.recordActivation({ turnId: "bad-date", ids: [id], now: new Date(NaN), mode: "recalled" }), /activation/i);
+  await assert.rejects(() => reopened.recordActivation({ turnId: " ", ids: [id], now: at(now), mode: "recalled" }), /activation/i);
+  await assert.rejects(() => reopened.recordActivation({ turnId: "bad-date", ids: [id], now: new Date(NaN), mode: "recalled" }), /activation/i);
   assert.deepEqual(snapshot(f.db), before);
 });
 
-test("all explicit activation modes change accessibility, not truth; stale times cannot rewind the anchor", (t) => {
-  const { store, db } = fixture(t);
+test("all explicit activation modes change accessibility, not truth; stale times cannot rewind the anchor", async (t) => {
+  const { store, db } = await fixture(t);
   for (const mode of ["attended", "recalled", "associated"] as const) {
-    store.addFacts([{ text: mode, confidence: 0.25 }], context(`mode:${mode}`));
+    await store.addFacts([{ text: mode, confidence: 0.25 }], context(`mode:${mode}`));
     const id = fact(store, mode).id;
-    assert.equal(store.recordActivation({ turnId: `turn:${mode}`, ids: [id], now: at(BASE + 30 * DAY), mode, ...scope }), 1);
+    assert.equal(await store.recordActivation({ turnId: `turn:${mode}`, ids: [id], now: at(BASE + 30 * DAY), mode, ...scope }), 1);
     assert.equal(fact(store, mode).confidence, 0.25);
     assert.ok((store.strengthOf(id, at(BASE + 30 * DAY)) ?? 0) > 0.5);
     assert.ok((fact(store, mode).stability ?? 0) > 30);
-    const state = db.prepare("SELECT strength, strength_at, stability, access_count FROM memories WHERE id = ?").get(id);
-    assert.equal(store.recordActivation({ turnId: `stale:${mode}`, ids: [id], now: at(BASE - DAY), mode, ...scope }), 0);
-    assert.deepEqual(db.prepare("SELECT strength, strength_at, stability, access_count FROM memories WHERE id = ?").get(id), state);
+    const state = db.get("memory_trace", id);
+    assert.equal(await store.recordActivation({ turnId: `stale:${mode}`, ids: [id], now: at(BASE - DAY), mode, ...scope }), 0);
+    assert.deepEqual(db.get("memory_trace", id), state);
   }
 });
 
-test("half-life means one-half, stability persists and forgetting uses the same curve", (t) => {
-  const f = fixture(t);
+test("half-life means one-half, stability persists and forgetting uses the same curve", async (t) => {
+  const f = await fixture(t);
   for (const importance of [0.2, 0.5, 0.9]) {
     const text = `importance:${importance}`;
-    f.store.addFacts([{ text, importance }], context(text));
+    await f.store.addFacts([{ text, importance }], context(text));
     const row = fact(f.store, text);
     const h = halfLifeDays(importance);
     assert.equal(row.stability, h);
@@ -374,32 +356,31 @@ test("half-life means one-half, stability persists and forgetting uses the same 
   }
   const id = fact(f.store, "importance:0.5").id;
   const recalledAt = BASE + 30 * DAY;
-  f.store.recordActivation({ turnId: "stable", ids: [id], now: at(recalledAt), mode: "recalled", ...scope });
+  await f.store.recordActivation({ turnId: "stable", ids: [id], now: at(recalledAt), mode: "recalled", ...scope });
   const stable = fact(f.store, "importance:0.5");
   assert.ok(stable.stability && stable.stability > 30);
   closeEnough(f.store.strengthOf(id, at(recalledAt + stable.stability * DAY)), stable.strength! / 2);
-  f.close(f.store);
-  const reopened = f.open();
+  const reopened = await f.open();
   assert.equal(fact(reopened, "importance:0.5").stability, stable.stability);
   closeEnough(reopened.strengthOf(id, at(recalledAt + stable.stability * DAY)), stable.strength! / 2);
-  assert.equal(reopened.applyForgetting(at(BASE + 5 * 7 * DAY)), 0, "five half-lives leaves more than 2%");
-  assert.equal(reopened.applyForgetting(at(BASE + 6 * 7 * DAY)), 1, "six half-lives archives only the low-stability trace");
-  assert.equal(count(f.db, "memories"), 3, "archival keeps representations and evidence");
+  assert.equal(await reopened.applyForgetting(at(BASE + 5 * 7 * DAY)), 0, "five half-lives leaves more than 2%");
+  assert.equal(await reopened.applyForgetting(at(BASE + 6 * 7 * DAY)), 1, "six half-lives archives only the low-stability trace");
+  assert.equal(count(f.db, "memory_trace"), 3, "archival keeps representations and evidence");
   assert.equal(count(f.db, "memory_evidence"), 3);
 });
 
-test("every scoped read rejects other contacts and legacy requires explicit opt-in", (t) => {
-  const { store } = fixture(t);
+test("every scoped read rejects other contacts and legacy requires explicit opt-in", async (t) => {
+  const { store } = await fixture(t);
   const vector = new Float32Array([1, 0]);
-  store.addFacts([{ text: "shared cue" }], context("scope-a"));
-  store.addFacts([{ text: "shared cue" }], context("scope-b", { scopeId: "contact:b" }));
-  store.addFacts([{ text: "shared cue" }]);
+  await store.addFacts([{ text: "shared cue" }], context("scope-a"));
+  await store.addFacts([{ text: "shared cue" }], context("scope-b", { scopeId: "contact:b" }));
+  await store.addFacts([{ text: "shared cue" }]);
   const images = [
-    store.addImageMemory({ caption: "shared cue", vImage: vector, meta: { chatMessageId: "message:a" } }, context("scope-image-a", { modality: "image" })),
-    store.addImageMemory({ caption: "shared cue", vImage: vector, meta: { chatMessageId: "message:b" } }, context("scope-image-b", { modality: "image", scopeId: "contact:b" })),
-    store.addImageMemory({ caption: "shared cue", vImage: vector, meta: { chatMessageId: "message:legacy" } }),
+    await store.addImageMemory({ caption: "shared cue", vImage: vector, meta: { chatMessageId: "message:a" } }, context("scope-image-a", { modality: "image" })),
+    await store.addImageMemory({ caption: "shared cue", vImage: vector, meta: { chatMessageId: "message:b" } }, context("scope-image-b", { modality: "image", scopeId: "contact:b" })),
+    await store.addImageMemory({ caption: "shared cue", vImage: vector, meta: { chatMessageId: "message:legacy" } }),
   ];
-  for (const image of images) store.addImageElements(image, [{ label: "shared shape", box: [0, 0, 10, 10], weight: 0.5, vec: vector }]);
+  for (const image of images) await store.addImageElements(image, [{ label: "shared shape", box: [0, 0, 10, 10], weight: 0.5, vec: vector }]);
   const own = images[0]!;
   const foreign = images[1]!;
   const legacy = images[2]!;
@@ -428,22 +409,23 @@ test("every scoped read rejects other contacts and legacy requires explicit opt-
   assert.notEqual(store.strengthOf(own, at(BASE + DAY), scope), null);
   assert.equal(store.topByImportance(20, undefined, scope).length, 1);
   assert.ok(store.topByImportance(20, undefined, scope).every((row) => row.binding?.scopeId === scope.scopeId));
-  assert.equal(store.recordActivation({ turnId: "foreign", ids: [foreign, legacy], now: at(BASE + DAY), mode: "recalled", ...scope }), 0);
-  assert.equal(store.recordActivation({ turnId: "legacy", ids: [legacy], now: new Date(Date.now() + 1000), mode: "recalled", ...scope, includeLegacy: true }), 1);
+  assert.equal(await store.recordActivation({ turnId: "foreign", ids: [foreign, legacy], now: at(BASE + DAY), mode: "recalled", ...scope }), 0);
+  assert.equal(await store.recordActivation({ turnId: "legacy", ids: [legacy], now: new Date(Date.now() + 1000), mode: "recalled", ...scope, includeLegacy: true }), 1);
 });
 
 test("shared episode edges associate orthogonal meanings without crossing observer or episode boundaries", async (t) => {
   const coordinates: Record<string, number[]> = { marigold: [1, 0, 0, 0], submarine: [0, 1, 0, 0], glacier: [0, 0, 1, 0], volcano: [0, 0, 0, 1] };
   const embedder: Embedder = { model: "orthogonal-test", async embed(texts) { return texts.map((text) => new Float32Array(coordinates[text]!)); }, async embedImages(images) { return images.map(() => null); } };
-  const { store, db } = fixture(t, embedder);
+  const { store, db } = await fixture(t, embedder);
   const episode = { episodeId: "episode:shared" };
-  store.addFacts([{ text: "marigold" }], context("episode-a", {}, episode));
-  store.addFacts([{ text: "submarine" }], context("episode-b", {}, episode));
-  store.addFacts([{ text: "glacier" }], context("episode-other"));
+  await store.addFacts([{ text: "marigold" }], context("episode-a", {}, episode));
+  await store.addFacts([{ text: "submarine" }], context("episode-b", {}, episode));
+  await store.addFacts([{ text: "glacier" }], context("episode-other"));
+  await store.flushEmbeddings();
   const beforeRejectedEpisode = snapshot(db);
-  assert.throws(() => store.addFacts([{ text: "volcano" }], context("episode-other-observer", { observerId: "agent:b" }, episode)), /scope|observer/i);
+  await assert.rejects(() => store.addFacts([{ text: "volcano" }], context("episode-other-observer", { observerId: "agent:b" }, episode)), /scope|observer/i);
   assert.deepEqual(snapshot(db), beforeRejectedEpisode, "one episode cannot silently mix observers");
-  store.addFacts([{ text: "marigold" }], context("same-cue-other-observer", { observerId: "agent:b" }));
+  await store.addFacts([{ text: "marigold" }], context("same-cue-other-observer", { observerId: "agent:b" }));
   await store.flushEmbeddings();
   assert.equal(jaccard(tokenize("marigold"), tokenize("submarine")), 0);
   const id = fact(store, "marigold").id;
@@ -452,321 +434,6 @@ test("shared episode edges associate orthogonal meanings without crossing observ
   assert.deepEqual(store.associationsOf([id], scope).get(id)?.map((row) => row.id), [neighbor]);
   assert.deepEqual(store.spread([id], at(BASE + DAY), scope).map((row) => row.id), [neighbor]);
   assert.deepEqual(snapshot(db), before);
-});
-
-test("outbox persists through projection outage and SQLite close/reopen, then replays all four tables", async (t) => {
-  const projection = new ProjectionDouble();
-  projection.fail = true;
-  const f = fixture(t, fallbackEmbedder(), projection);
-  f.store.addFacts([{ text: "durable local fact" }], context("durable"));
-  const id = fact(f.store, "durable local fact").id;
-  const pending = f.store.pendingProjectionCount;
-  assert.ok(pending >= 5);
-  await assert.rejects(f.store.flushProjection(), /outage/);
-  assert.equal(f.store.projectionCommitUnconfirmed, false, "generic doubles retain the ordinary retry contract");
-  assert.equal(count(f.db, "memory_projection_guard"), 0);
-  assert.equal(f.store.pendingProjectionCount, pending);
-  assert.equal(projection.batches.length, 1, "no autonomous busy retry");
-  assert.ok(f.db.prepare("SELECT attempts FROM memory_projection_outbox").all().every((row) => row.attempts === 1));
-  assert.equal(f.store.retrieve("durable local fact", 5, at(BASE), scope)[0]?.id, id);
-  f.close(f.store);
-  const restarted = f.open();
-  assert.equal(restarted.pendingProjectionCount, pending);
-  projection.fail = false;
-  await restarted.flushProjection();
-  assert.equal(restarted.pendingProjectionCount, 0);
-  assert.equal(projection.remote.get(`memory_trace:${id}`)?.text, "durable local fact");
-  assert.deepEqual(new Set(projection.batches.flat().map((record) => record.table)), new Set(["memory_trace", "memory_evidence", "memory_episode", "memory_relation"]));
-  const batches = projection.batches.length;
-  await restarted.flushProjection();
-  assert.equal(projection.batches.length, batches, "empty replay does not call the transport");
-});
-
-test("lost remote acknowledgement replays the same durable IDs after restart without duplicates", async (t) => {
-  const remote = new ProjectionDouble();
-  let loseAcknowledgement = true;
-  const projection: MemoryProjection = {
-    async apply(records) {
-      await remote.apply(records);
-      if (loseAcknowledgement) {
-        loseAcknowledgement = false;
-        throw new Error("response lost after remote commit");
-      }
-    },
-  };
-  const f = fixture(t, fallbackEmbedder(), projection);
-  f.store.addFacts([{ text: "remote already committed" }], context("lost-ack"));
-  const pending = f.store.pendingProjectionCount;
-  await assert.rejects(f.store.flushProjection(), /response lost/);
-  assert.equal(f.store.pendingProjectionCount, pending);
-  const committed = structuredClone([...remote.remote]);
-  f.close(f.store);
-  const restarted = f.open();
-  await restarted.flushProjection();
-  assert.equal(restarted.pendingProjectionCount, 0);
-  assert.equal(remote.batches.length, 2);
-  assert.deepEqual(remote.batches[1], remote.batches[0], "local outbox replays stable graph identifiers");
-  assert.deepEqual([...remote.remote], committed, "idempotent upserts leave one copy of each object");
-});
-
-test("a later batch failure retains that batch and never retries already acknowledged batches", async (t) => {
-  const remote = new ProjectionDouble();
-  let calls = 0;
-  const projection: MemoryProjection = {
-    async apply(records) {
-      calls++;
-      if (calls === 2) throw new Error("second batch unavailable");
-      await remote.apply(records);
-    },
-  };
-  const f = fixture(t, fallbackEmbedder(), projection);
-  f.store.addFacts(Array.from({ length: 45 }, (_, i) => ({ text: `batch memory ${i}` })), context("many-batches"));
-  const total = f.store.pendingProjectionCount;
-  assert.ok(total > 100 && total < 200);
-  await assert.rejects(f.store.flushProjection(), /second batch/);
-  assert.equal(calls, 2);
-  assert.equal(f.store.pendingProjectionCount, total - 100);
-  const committedIds = new Set(remote.batches[0]!.map((record) => `${record.table}:${record.id}`));
-  const remaining = f.db.prepare("SELECT table_name, object_id, attempts FROM memory_projection_outbox").all();
-  assert.ok(remaining.every((row) => row.attempts === 1));
-  assert.ok(remaining.every((row) => !committedIds.has(`${row.table_name}:${row.object_id}`)));
-  f.close(f.store);
-  const restarted = f.open();
-  await restarted.flushProjection();
-  assert.equal(calls, 3);
-  assert.equal(restarted.pendingProjectionCount, 0);
-  assert.equal(remote.remote.size, total);
-});
-
-test("disabled projection retains a durable outbox without publishing legacy records", async (t) => {
-  const f = fixture(t);
-  f.store.addFacts([{ text: "unscoped legacy" }]);
-  assert.equal(f.store.pendingProjectionCount, 0);
-  f.store.addFacts([{ text: "opt-in scoped" }], context("disabled"));
-  const pending = f.store.pendingProjectionCount;
-  assert.ok(pending > 0);
-  await f.store.flushProjection();
-  assert.equal(f.store.pendingProjectionCount, pending);
-  f.close(f.store);
-  const projection = new ProjectionDouble();
-  const configured = f.open(projection);
-  await configured.flushProjection();
-  assert.equal(configured.pendingProjectionCount, 0);
-  assert.equal([...projection.remote.values()].some((record) => record.text === "unscoped legacy"), false);
-});
-
-test("in-flight acknowledgement cannot erase a newer outbox version", async (t) => {
-  const projection = new ProjectionDouble();
-  const entered = gate();
-  const finish = gate();
-  projection.beforeApply = async () => { entered.release(); await finish.promise; };
-  const { store, db } = fixture(t, fallbackEmbedder(), projection);
-  store.addFacts([{ text: "versioned" }], context("versioned"));
-  const id = fact(store, "versioned").id;
-  const flushing = store.flushProjection();
-  try {
-    await entered.promise;
-    store.recordActivation({ turnId: "new-version", ids: [id], now: at(BASE + 30 * DAY), mode: "recalled", ...scope });
-    const newer = db.prepare("SELECT version FROM memory_projection_outbox WHERE table_name='memory_trace' AND object_id=?").get(id)!.version;
-    finish.release();
-    await flushing;
-    assert.equal(store.pendingProjectionCount, 1);
-    assert.equal(db.prepare("SELECT version FROM memory_projection_outbox WHERE object_id=?").get(id)!.version, newer);
-    assert.equal(projection.remote.get(`memory_trace:${id}`)?.accessCount, 0);
-    projection.beforeApply = null;
-    await store.flushProjection();
-    assert.equal(store.pendingProjectionCount, 0);
-    assert.equal(projection.remote.get(`memory_trace:${id}`)?.accessCount, 1);
-  } finally {
-    finish.release();
-    await flushing.catch(() => {});
-  }
-});
-
-test("forget during projection flight preserves tombstones until the remote deletion is acknowledged", async (t) => {
-  const projection = new ProjectionDouble();
-  const entered = gate();
-  const finish = gate();
-  projection.beforeApply = async () => { entered.release(); await finish.promise; };
-  const { store, db } = fixture(t, fallbackEmbedder(), projection);
-  store.addFacts([{ text: "delete while projecting" }], context("projection-delete"));
-  const id = fact(store, "delete while projecting").id;
-  const flushing = store.flushProjection();
-  try {
-    await entered.promise;
-    assert.equal(store.forget(id), true);
-    finish.release();
-    await flushing;
-    assert.equal(count(db, "memories"), 0);
-    assert.equal(db.prepare("SELECT data FROM memory_projection_outbox WHERE table_name='memory_trace' AND object_id=?").get(id)!.data, null);
-    projection.beforeApply = null;
-    await store.flushProjection();
-    assert.equal(store.pendingProjectionCount, 0);
-    assert.equal(projection.remote.has(`memory_trace:${id}`), false);
-    assert.ok([...projection.remote.values()].every((record) => record.from !== id && record.to !== id));
-    assert.equal(count(db, "memory_evidence"), 1, "source retention is separate from cognitive forgetting");
-  } finally {
-    finish.release();
-    await flushing.catch(() => {});
-  }
-});
-
-test("two stores sharing a SQLite path refresh reads and serialize projection drains", async (t) => {
-  const projection = new ProjectionDouble();
-  const entered = gate();
-  const finish = gate();
-  projection.beforeApply = async () => { entered.release(); await finish.promise; };
-  const f = fixture(t, fallbackEmbedder(), projection);
-  const other = f.open();
-  f.store.addFacts([{ text: "shared database" }], context("shared-db"));
-  const id = fact(f.store, "shared database").id;
-  assert.equal(fact(other, "shared database").id, id, "already-open second store observes new rows");
-  const firstFlush = f.store.flushProjection();
-  let secondFlush: Promise<void> | undefined;
-  try {
-    await entered.promise;
-    other.recordActivation({ turnId: "other-session", ids: [id], now: at(BASE + 30 * DAY), mode: "recalled", ...scope });
-    secondFlush = other.flushProjection();
-    await Promise.resolve();
-    assert.equal(projection.batches.length, 1, "second handle cannot overtake an older remote write");
-    finish.release();
-    await Promise.all([firstFlush, secondFlush]);
-    assert.equal(projection.remote.get(`memory_trace:${id}`)?.accessCount, 1);
-    assert.equal(f.store.pendingProjectionCount, 0);
-    assert.equal(fact(f.store, "shared database").accessCount, 1);
-    other.forget(id);
-    assert.equal(f.store.retrieve("shared database", 5, at(BASE + 30 * DAY), scope).length, 0);
-    assert.equal(f.store.facts.length, 0);
-  } finally {
-    finish.release();
-    await Promise.allSettled([firstFlush, ...(secondFlush ? [secondFlush] : [])]);
-  }
-});
-
-test("a guarded projection persists its barrier before sending and clears it only with successful local acknowledgement", async (t) => {
-  const projection = new GuardedProjectionDouble();
-  const entered = gate();
-  const finish = gate();
-  projection.beforeApply = async () => { entered.release(); await finish.promise; };
-  const { store, db } = fixture(t, fallbackEmbedder(), projection);
-  store.addFacts([{ text: "guarded success" }], context("guard-success"));
-  assert.equal(store.projectionCommitUnconfirmed, false);
-  assert.equal(count(db, "memory_projection_guard"), 0);
-  const flushing = store.flushProjection();
-  try {
-    await entered.promise;
-    assert.equal(store.projectionCommitUnconfirmed, true);
-    const guard = db.prepare("SELECT id, started_at FROM memory_projection_guard").get()!;
-    assert.equal(guard.id, 1);
-    assert.ok(Number(guard.started_at) > 0);
-    assert.ok(store.pendingProjectionCount > 0, "outbox is retained throughout the remote request");
-    finish.release();
-    await flushing;
-    assert.equal(store.pendingProjectionCount, 0);
-    assert.equal(store.projectionCommitUnconfirmed, false);
-    assert.equal(count(db, "memory_projection_guard"), 0);
-    const calls = projection.batches.length;
-    await store.flushProjection();
-    assert.equal(projection.batches.length, calls, "an empty flush neither sends nor creates a barrier");
-    assert.equal(store.projectionCommitUnconfirmed, false);
-  } finally {
-    finish.release();
-    await flushing.catch(() => {});
-  }
-});
-
-test("a guarded failure blocks already-queued stores and remains blocked across new stores and projection instances", async (t) => {
-  const projection = new GuardedProjectionDouble();
-  projection.fail = true;
-  const queuedProjection = new GuardedProjectionDouble();
-  const entered = gate();
-  const finish = gate();
-  projection.beforeApply = async () => { entered.release(); await finish.promise; };
-  const f = fixture(t, fallbackEmbedder(), projection);
-  const queuedStore = f.open(queuedProjection);
-  f.store.addFacts([{ text: "guarded uncertainty" }], context("guard-failure"));
-  const id = fact(f.store, "guarded uncertainty").id;
-  const pending = f.store.pendingProjectionCount;
-  const firstRejected = assert.rejects(f.store.flushProjection(), /outage/);
-  let queuedRejected: Promise<void> | undefined;
-  try {
-    await entered.promise;
-    queuedRejected = assert.rejects(queuedStore.flushProjection());
-    f.store.recordActivation({ turnId: "newer-local-state", ids: [id], now: at(BASE + 30 * DAY), mode: "recalled", ...scope });
-    assert.equal(fact(f.store, "guarded uncertainty").accessCount, 1, "local SQLite work remains available");
-    finish.release();
-    await Promise.all([firstRejected, queuedRejected]);
-    assert.equal(projection.batches.length, 1);
-    assert.equal(queuedProjection.batches.length, 0, "queued drain must recheck the durable barrier when it starts");
-    assert.equal(f.store.pendingProjectionCount, pending);
-    assert.equal(f.store.projectionCommitUnconfirmed, true);
-    assert.equal(queuedStore.projectionCommitUnconfirmed, true);
-    assert.equal(count(f.db, "memory_projection_guard"), 1);
-    const guard = f.db.prepare("SELECT * FROM memory_projection_guard").get();
-    projection.fail = false;
-    await assert.rejects(f.store.flushProjection());
-    assert.equal(projection.batches.length, 1, "no automatic retry even if the transport recovers");
-    f.close(f.store);
-    f.close(queuedStore);
-    const replacement = new GuardedProjectionDouble();
-    const reopened = f.open(replacement);
-    assert.equal(reopened.projectionCommitUnconfirmed, true);
-    assert.equal(reopened.pendingProjectionCount, pending);
-    await assert.rejects(reopened.flushProjection());
-    assert.equal(replacement.batches.length, 0, "restarting a store is not confirmation that remote work stopped");
-    const plainProjection = new ProjectionDouble();
-    const changedTransport = f.open(plainProjection);
-    await assert.rejects(changedTransport.flushProjection());
-    assert.equal(plainProjection.batches.length, 0, "changing projection type cannot bypass an existing barrier");
-    assert.deepEqual(f.db.prepare("SELECT * FROM memory_projection_guard").get(), guard);
-  } finally {
-    finish.release();
-    await Promise.allSettled([firstRejected, ...(queuedRejected ? [queuedRejected] : [])]);
-  }
-});
-
-test("a persisted pre-send guard survives close/reopen and prevents dispatch without any in-memory failure history", async (t) => {
-  const projection = new GuardedProjectionDouble();
-  const f = fixture(t, fallbackEmbedder(), projection);
-  f.store.addFacts([{ text: "crash after durable guard" }], context("guard-crash-window"));
-  const pending = f.store.pendingProjectionCount;
-  // Simulate process interruption after the durable fence but before a response.
-  // No actual request is needed: restart cannot distinguish this from one still running remotely.
-  f.db.prepare("INSERT INTO memory_projection_guard(id, started_at) VALUES (1, ?)").run(BASE);
-  f.close(f.store);
-  const reopened = f.open();
-  assert.equal(reopened.projectionCommitUnconfirmed, true);
-  await assert.rejects(reopened.flushProjection());
-  assert.equal(projection.batches.length, 0);
-  assert.equal(reopened.pendingProjectionCount, pending);
-  assert.equal(count(f.db, "memory_projection_guard"), 1);
-  assert.equal(f.db.prepare("SELECT started_at FROM memory_projection_guard WHERE id=1").get()!.started_at, BASE);
-});
-
-test("remote success followed by a local acknowledgement failure retains the guard and outbox", async (t) => {
-  const projection = new GuardedProjectionDouble();
-  const { store, db } = fixture(t, fallbackEmbedder(), projection);
-  store.addFacts([{ text: "remote committed but ack failed" }], context("guard-ack-failure"));
-  const pending = store.pendingProjectionCount;
-  const id = fact(store, "remote committed but ack failed").id;
-  db.exec(`CREATE TRIGGER fail_local_projection_ack BEFORE DELETE ON memory_projection_outbox
-    WHEN OLD.table_name = 'memory_trace'
-    BEGIN SELECT RAISE(ABORT, 'forced local projection acknowledgement failure'); END`);
-  try {
-    await assert.rejects(store.flushProjection(), /forced local projection acknowledgement failure/);
-    assert.equal(projection.batches.length, 1);
-    assert.equal(projection.remote.get(`memory_trace:${id}`)?.text, "remote committed but ack failed");
-    assert.equal(store.pendingProjectionCount, pending);
-    assert.equal(store.projectionCommitUnconfirmed, true);
-    assert.equal(count(db, "memory_projection_guard"), 1);
-    db.exec("DROP TRIGGER fail_local_projection_ack");
-    await assert.rejects(store.flushProjection());
-    assert.equal(projection.batches.length, 1, "repairing the local database is not an automatic barrier reset");
-    assert.equal(store.pendingProjectionCount, pending);
-    assert.equal(store.projectionCommitUnconfirmed, true);
-  } finally {
-    db.exec("DROP TRIGGER IF EXISTS fail_local_projection_ack");
-  }
 });
 
 test("failed query embeddings retry the same query and successful vectors alone are cached", async (t) => {
@@ -782,8 +449,8 @@ test("failed query embeddings retry the same query and successful vectors alone 
     },
     async embedImages(images) { return images.map(() => null); },
   };
-  const { store } = fixture(t, embedder);
-  store.addFacts([{ text: "marigold" }], context("query-retry"));
+  const { store } = await fixture(t, embedder);
+  await store.addFacts([{ text: "marigold" }], context("query-retry"));
   await store.flushEmbeddings();
   await store.prepareQuery("semantic alias");
   assert.equal(store.retrieve("semantic alias", 5, at(BASE), scope).length, 0, "failed query uses lexical fallback, not fabricated semantic matches");
@@ -794,158 +461,338 @@ test("failed query embeddings retry the same query and successful vectors alone 
   assert.equal(queries, 2, "a successful vector may be reused");
 });
 
-test("forget during embedding flight cannot resurrect traces, vectors, links or projection upserts", async (t) => {
-  const entered = gate();
-  const finish = gate();
-  const embedder: Embedder = {
-    model: "delayed-test",
-    async embed(texts) { entered.release(); await finish.promise; return texts.map(() => new Float32Array([1, 0])); },
-    async embedImages(images) { return images.map(() => null); },
-  };
-  const projection = new ProjectionDouble();
-  const { store, db } = fixture(t, embedder, projection);
-  store.addFacts([{ text: "pending embedding" }], context("embedding-delete"));
-  const id = fact(store, "pending embedding").id;
-  try {
-    await entered.promise;
-    assert.equal(store.forget(id), true);
-    finish.release();
-    await store.flushEmbeddings();
-    assert.equal(count(db, "memories"), 0);
-    assert.equal(count(db, "memory_bindings"), 0);
-    assert.equal(count(db, "memory_relations"), 0);
-    assert.equal(store.linkCount, 0);
-    assert.equal(store.facts.length, 0);
-    await store.flushProjection();
-    assert.equal(projection.remote.has(`memory_trace:${id}`), false);
-    assert.ok(projection.batches.flat().filter((record) => record.table === "memory_trace").every((record) => record.data === null));
-  } finally {
-    finish.release();
-    await store.flushEmbeddings();
-  }
-});
-
-test("an in-flight embedding cannot revive a record deleted through another SQLite handle", async (t) => {
-  const entered = gate();
-  const finish = gate();
-  const embedder: Embedder = {
-    model: "cross-handle-delayed-test",
-    async embed(texts) { entered.release(); await finish.promise; return texts.map(() => new Float32Array([1, 0])); },
-    async embedImages(images) { return images.map(() => null); },
-  };
-  const projection = new ProjectionDouble();
-  const f = fixture(t, embedder, projection);
-  const other = f.open();
-  f.store.addFacts([{ text: "deleted by another session" }], context("cross-handle-delete"));
-  const id = fact(f.store, "deleted by another session").id;
-  try {
-    await entered.promise;
-    assert.equal(other.forget(id), true);
-    finish.release();
-    await f.store.flushEmbeddings();
-    assert.equal(count(f.db, "memories"), 0);
-    assert.equal(count(f.db, "memory_bindings"), 0);
-    assert.equal(count(f.db, "memory_relations"), 0);
-    assert.equal(f.store.facts.length, 0);
-    await f.store.flushProjection();
-    assert.equal(projection.remote.has(`memory_trace:${id}`), false);
-    assert.ok(projection.batches.flat().filter((record) => record.table === "memory_trace").every((record) => record.data === null));
-  } finally {
-    finish.release();
-    await Promise.all([f.store.flushEmbeddings(), other.flushEmbeddings()]);
-  }
-});
-
-test("an outbox-trigger abort rolls back embedding memory mirrors as well as SQLite, and retry succeeds", async (t) => {
-  const entered = gate();
-  const finish = gate();
-  let embeddingCalls = 0;
-  const embedder: Embedder = {
-    model: "rollback-vector-test",
-    async embed(texts) {
-      embeddingCalls++;
-      entered.release();
-      await finish.promise;
-      return texts.map(() => new Float32Array([1, 0]));
-    },
-    async embedImages(images) { return images.map(() => null); },
-  };
-  const { store, db } = fixture(t, embedder);
-  store.addFacts([{ text: "atomic vector" }], context("atomic-vector"));
-  const id = fact(store, "atomic vector").id;
-  const internal = store as unknown as {
-    db: DatabaseSync;
-    rows: Array<{ id: string; embedding: Float32Array | null; embeddingModel: string | null }>;
-  };
-  try {
-    await entered.promise;
-    // Use the writer's own handle: a separate handle would invalidate row references
-    // via PRAGMA data_version before the trigger can exercise the mutation rollback.
-    internal.db.exec(`CREATE TRIGGER fail_vector_outbox BEFORE INSERT ON memory_projection_outbox
-      WHEN NEW.table_name = 'memory_trace' AND json_extract(NEW.data, '$.embedding') IS NOT NULL
-      BEGIN SELECT RAISE(ABORT, 'forced vector outbox failure'); END`);
-    finish.release();
-    await store.flushEmbeddings();
-    assert.ok(embeddingCalls >= 1);
-    assert.equal(db.prepare("SELECT embedding FROM memories WHERE id=?").get(id)!.embedding, null);
-    assert.equal(internal.rows.find((row) => row.id === id)?.embedding, null, "do not refresh via another API before inspecting the mirror");
-    assert.equal(internal.rows.find((row) => row.id === id)?.embeddingModel, null);
-    const failedPayload = JSON.parse(String(db.prepare("SELECT data FROM memory_projection_outbox WHERE table_name='memory_trace' AND object_id=?").get(id)!.data)) as { embedding: unknown };
-    assert.equal(failedPayload.embedding, null);
-    const failedCalls = embeddingCalls;
-    internal.db.exec("DROP TRIGGER fail_vector_outbox");
-    await store.flushEmbeddings();
-    assert.ok(embeddingCalls > failedCalls, "rolled-back state remains eligible for reindexing");
-    assert.ok(db.prepare("SELECT embedding FROM memories WHERE id=?").get(id)!.embedding instanceof Uint8Array);
-    assert.deepEqual(internal.rows.find((row) => row.id === id)?.embedding, new Float32Array([1, 0]));
-    assert.equal(internal.rows.find((row) => row.id === id)?.embeddingModel, embedder.model);
-    const successfulPayload = JSON.parse(String(db.prepare("SELECT data FROM memory_projection_outbox WHERE table_name='memory_trace' AND object_id=?").get(id)!.data)) as { embedding: number[] };
-    assert.deepEqual(successfulPayload.embedding, [1, 0]);
-  } finally {
-    internal.db.exec("DROP TRIGGER IF EXISTS fail_vector_outbox");
-    finish.release();
-    await store.flushEmbeddings();
-  }
-});
-
-test("image replay is idempotent and deleting its parent cascades through children, links and projections", async (t) => {
-  const projection = new ProjectionDouble();
-  const { store, db } = fixture(t, fallbackEmbedder(), projection);
+test("image replay is idempotent and deleting its parent cascades through children, links and typed relations", async (t) => {
+  const { store, db } = await fixture(t);
   const episode = { episodeId: "image:episode" };
-  store.addFacts([{ text: "orange cat" }], context("image-fact", {}, episode));
+  await store.addFacts([{ text: "orange cat" }], context("image-fact", {}, episode));
   const factId = fact(store, "orange cat").id;
   const ctx = context("image-evidence", { modality: "image" }, episode);
   const input = { caption: "orange cat", concepts: [{ text: "orange fur" }, { text: "window" }], vImage: new Float32Array([1, 0]) };
-  const id = store.addImageMemory(input, ctx);
-  assert.equal(store.addImageMemory(input, ctx), id);
+  const id = await store.addImageMemory(input, ctx);
+  assert.equal(await store.addImageMemory(input, ctx), id);
   const element = { label: "cat shape", box: [0, 0, 10, 10] as [number, number, number, number], weight: 0.7, vec: new Float32Array([1, 0]) };
-  assert.equal(store.addImageElements(id, [element]), 1);
-  assert.equal(store.addImageElements(id, [element]), 0);
-  const children = db.prepare("SELECT id FROM memories WHERE group_id=?").all(id).map((row) => String(row.id));
+  assert.equal(await store.addImageElements(id, [element]), 1);
+  assert.equal(await store.addImageElements(id, [element]), 0);
+  const children = db.rows("memory_trace").filter((row) => row.groupId === id).map((row) => String(row.id));
   assert.equal(children.length, 3);
   for (const child of children) {
-    const binding = JSON.parse(String(db.prepare("SELECT body FROM memory_bindings WHERE memory_id=?").get(child)!.body)) as { scopeId: string; evidenceIds: string[] };
+    const binding = db.get("memory_binding", child) as { scopeId: string; evidenceIds: string[] };
     assert.equal(binding.scopeId, scope.scopeId);
     assert.deepEqual(binding.evidenceIds, ["image-evidence"]);
   }
   assert.ok(store.linkCount > 0);
-  store.recordActivation({ turnId: "image-child", ids: children, now: new Date(Date.now() + 1000), mode: "associated", ...scope });
-  await store.flushProjection();
-  assert.ok(projection.remote.has(`memory_trace:${id}`));
-  assert.equal(store.forget(id), true);
-  assert.equal(count(db, "memories"), 1);
+  await store.recordActivation({ turnId: "image-child", ids: children, now: new Date(Date.now() + 1000), mode: "associated", ...scope });
+  assert.equal(await store.forget(id), true);
+  assert.equal(count(db, "memory_trace"), 1);
   assert.equal(store.facts[0]?.id, factId);
   assert.equal(store.linkCount, 0);
   for (const removed of [id, ...children]) {
-    assert.equal(db.prepare("SELECT id FROM memories WHERE id=?").get(removed), undefined);
-    assert.equal(db.prepare("SELECT memory_id FROM memory_bindings WHERE memory_id=?").get(removed), undefined);
-    assert.equal(db.prepare("SELECT memory_id FROM memory_activations WHERE memory_id=?").get(removed), undefined);
-    assert.equal(db.prepare("SELECT id FROM memory_relations WHERE from_id=? OR to_id=?").get(removed, removed), undefined);
+    assert.equal(db.get("memory_trace", removed), undefined);
+    assert.equal(db.get("memory_binding", removed), undefined);
+    assert.equal(db.rows("memory_activation").find((row) => row.memoryId === removed), undefined);
+    assert.equal(db.rows("memory_relation").find((row) => row.from === removed || row.to === removed), undefined);
   }
   assert.equal(store.recallImage(id, scope).main, null);
-  assert.equal(store.addImageElements(id, [element]), 0, "late image work cannot reinsert orphan children");
-  await store.flushProjection();
-  for (const removed of [id, ...children]) assert.equal(projection.remote.has(`memory_trace:${removed}`), false);
-  assert.equal(projection.remote.has(`memory_trace:${factId}`), true);
+  assert.equal(await store.addImageElements(id, [element]), 0, "late image work cannot reinsert orphan children");
   assert.equal(count(db, "memory_evidence"), 2);
+});
+
+test("a held commit exposes only the previous snapshot and serializes later mutations", async (t) => {
+  const { store, db } = await fixture(t);
+  await store.addFacts([{ text: "acknowledged" }], context("ack"));
+  const before = snapshot(db);
+  const entered = gate();
+  const finish = gate();
+  db.beforeCommit = async () => { entered.release(); await finish.promise; };
+  const first = store.addFacts([{ text: "private draft" }], context("draft"));
+  await entered.promise;
+  const second = store.addFacts([{ text: "queued after draft" }], context("queued"));
+  try {
+    assert.deepEqual(store.facts.map((r) => r.text), ["acknowledged"]);
+    assert.deepEqual(store.retrieve("private draft", 10, at(BASE), scope), []);
+    assert.deepEqual(snapshot(db), before);
+    assert.equal(db.attempts.length, 2, "second mutation has not dispatched against the uncommitted draft");
+  } finally {
+    db.beforeCommit = null;
+    finish.release();
+    await Promise.all([first, second]);
+  }
+  assert.deepEqual(store.facts.map((r) => r.text), ["acknowledged", "private draft", "queued after draft"]);
+  assert.equal(new Set(db.attempts.map((c) => c.operationId)).size, 3);
+  assert.deepEqual(db.attempts.map((c) => c.expectedRevision), [0, 1, 2]);
+});
+
+test("failed commits discard every draft record, block uncertain writes, and recover only at refresh", async (t) => {
+  const { store, db } = await fixture(t);
+  await store.addFacts([{ text: "original" }], context("original"));
+  const before = snapshot(db);
+  const cache = store.facts;
+  db.fail = true;
+  await assert.rejects(store.addImageMemory({ caption: "original", concepts: [{ text: "detail" }] }, context("failed-image", { modality: "image" })), /commit outage/);
+  assert.deepEqual(snapshot(db), before);
+  assert.deepEqual(store.facts, cache);
+  assert.equal(store.linkCount, 0);
+  db.fail = false;
+  const attempts = db.attempts.length;
+  await assert.rejects(store.addFacts([{ text: "blocked" }]), /unconfirmed/);
+  assert.equal(db.attempts.length, attempts, "no blind retry of an uncertain transaction");
+  await store.refresh();
+  await store.addFacts([{ text: "recovered" }], context("recovered"));
+  assert.deepEqual(store.facts.map((r) => r.text), ["original", "recovered"]);
+  assert.equal(db.get("memory_evidence", "failed-image"), undefined);
+});
+
+test("flush rejects unresolved direct commit failures without missing vectors until explicit refresh", async (t) => {
+  for (const failAfterCommit of [false, true]) {
+    const { store, db } = await fixture(t);
+    await store.addFacts([{ text: "acknowledged vector" }], context("flush-acknowledged"));
+    await store.flushEmbeddings();
+    assert.ok(db.rows("memory_trace").every((row) => Array.isArray(row.embedding)));
+    db.fail = !failAfterCommit;
+    db.failAfterCommit = failAfterCommit;
+    await assert.rejects(store.addFacts([{ text: "uncertain direct write" }], context("flush-uncertain")),
+      failAfterCommit ? /acknowledgement/ : /commit outage/);
+    const attempts = db.attempts.length;
+    db.fail = false;
+    db.failAfterCommit = false;
+    await assert.rejects(store.flushEmbeddings(), /unconfirmed/);
+    await assert.rejects(store.flushEmbeddings(), /unconfirmed/, "observing the error must not acknowledge the transaction");
+    assert.equal(db.attempts.length, attempts, "flush cannot silently retry an uncertain primary mutation");
+    assert.deepEqual(store.facts.map((row) => row.text), ["acknowledged vector"]);
+    await store.refresh();
+    await store.flushEmbeddings();
+    assert.equal(store.factCount, failAfterCommit ? 2 : 1, "only refresh reconciles whether the uncertain write committed");
+    assert.equal(db.attempts.length, attempts);
+  }
+});
+
+test("failed revision, activation, forgetting and deletion preserve committed semantics", async (t) => {
+  const { store, db } = await fixture(t);
+  await store.addFacts([{ text: "orange cat", importance: 0.2 }], context("rollback-original"));
+  const id = fact(store, "orange cat").id;
+  const image = await store.addImageMemory({ caption: "orange cat", concepts: [{ text: "orange whiskers" }] }, context("rollback-image", { modality: "image" }));
+  const mutations = [
+    () => store.reviseFact(id, { text: "silver cat" }, context("rollback-revision")),
+    () => store.recordActivation({ turnId: "rollback-activation", ids: [id], now: at(BASE + DAY), mode: "recalled", ...scope }),
+    () => store.applyForgetting(at(BASE + 10000 * DAY)),
+    () => store.forget(image),
+  ];
+  for (const mutate of mutations) {
+    const before = snapshot(db);
+    const cache = store.facts;
+    const links = store.linkCount;
+    db.fail = true;
+    await assert.rejects(mutate(), /commit outage/);
+    assert.deepEqual(snapshot(db), before);
+    assert.deepEqual(store.facts, cache);
+    assert.equal(store.linkCount, links);
+    assert.equal(store.recallImage(image, scope).main?.id, image);
+    db.fail = false;
+    await store.refresh();
+  }
+});
+
+test("validation failure rolls back preceding rows of one logical addFacts mutation", async (t) => {
+  const { store, db } = await fixture(t);
+  const before = snapshot(db);
+  await assert.rejects(store.addFacts([{ text: "must roll back" }, { text: null as unknown as string }], context("invalid-batch")));
+  assert.deepEqual(snapshot(db), before);
+  assert.deepEqual(store.facts, []);
+  assert.equal(db.attempts.length, 0, "invalid domain drafts never reach the repository");
+  await store.addFacts([{ text: "validation retry" }], context("valid-batch"));
+  assert.equal(store.factCount, 1, "known pre-dispatch failures do not block later mutations");
+});
+
+test("cross-session reads stay pure; conflicts reload and reject without silently retrying", async (t) => {
+  const f = await fixture(t);
+  const other = await f.open();
+  await f.store.addFacts([{ text: "winner" }], context("winner"));
+  assert.equal(other.factCount, 0, "sync reads do not fetch newer storage state");
+  await assert.rejects(other.addFacts([{ text: "stale loser" }], context("loser")), MemoryConflictError);
+  assert.deepEqual(other.facts.map((r) => r.text), ["winner"], "a CAS rejection reloads the authoritative snapshot");
+  assert.equal(f.db.get("memory_evidence", "loser"), undefined);
+  assert.equal(f.db.attempts.length, 2, "no automatic conflict retry");
+  await other.addFacts([{ text: "explicit retry" }], context("retry"));
+  assert.equal(f.store.factCount, 1);
+  await f.store.prepareQuery("explicit retry");
+  assert.equal(f.store.factCount, 2, "prepareQuery is an explicit refresh boundary");
+});
+
+test("lost acknowledgement never publishes a draft until refresh reconciles the committed transaction", async (t) => {
+  const f = await fixture(t);
+  f.db.failAfterCommit = true;
+  await assert.rejects(f.store.addFacts([{ text: "committed without acknowledgement" }], context("lost-ack")), /acknowledgement/);
+  assert.equal(f.store.factCount, 0);
+  assert.equal(count(f.db, "memory_trace"), 1);
+  await assert.rejects(f.store.forget("unknown"), /unconfirmed/);
+  f.db.failAfterCommit = false;
+  await f.store.refresh();
+  assert.equal(f.store.factCount, 1);
+  assert.deepEqual(await f.store.addFacts([{ text: "committed without acknowledgement" }], context("lost-ack")), { added: 0, merged: 1 });
+  assert.equal(count(f.db, "memory_trace"), 1);
+  assert.equal(f.db.attempts.length, 1, "replayed evidence is a domain no-op, not another commit");
+  const reopened = await f.open();
+  assert.deepEqual(reopened.facts, f.store.facts);
+});
+
+test("a late uncertain request cannot overwrite a newer reconciled commit", async (t) => {
+  class LateRepository extends RepositoryDouble {
+    deferNext = true;
+    completeLate!: () => Promise<number>;
+    override async commit(commit: MemoryCommit): Promise<number> {
+      if (this.deferNext) {
+        this.deferNext = false;
+        const original = structuredClone(commit);
+        this.completeLate = () => super.commit(original);
+        throw new Error("request timed out while server may still commit");
+      }
+      return super.commit(commit);
+    }
+  }
+  const repository = new LateRepository("late-request");
+  const { store } = await fixture(t, fallbackEmbedder(), repository);
+  await assert.rejects(store.addFacts([{ text: "late old request" }], context("late-old")), /timed out/);
+  await assert.rejects(store.addFacts([{ text: "must remain blocked" }]), /unconfirmed/);
+  await store.refresh();
+  await store.addFacts([{ text: "new acknowledged request" }], context("late-new"));
+  await assert.rejects(repository.completeLate(), MemoryConflictError);
+  await store.refresh();
+  assert.deepEqual(store.facts.map((row) => row.text), ["new acknowledged request"]);
+  assert.equal(repository.get("memory_evidence", "late-old"), undefined);
+});
+
+test("refresh and prepareQuery never schedule missing-vector writes", async (t) => {
+  const { store, db } = await fixture(t);
+  await store.addFacts([{ text: "missing vector" }], context("missing-vector"));
+  const id = fact(store, "missing vector").id;
+  await db.commit({ expectedRevision: db.view.revision, operationId: "remove-vector", changes: [{
+    table: "memory_trace", id, data: { ...db.get("memory_trace", id)!, embedding: null, embeddingModel: null },
+  }] });
+  const before = snapshot(db);
+  await store.refresh();
+  await store.prepareQuery("missing vector");
+  assert.equal(store.retrieve("missing vector", 5, at(BASE), scope)[0]?.id, id);
+  assert.deepEqual(snapshot(db), before);
+  assert.equal(fact(store, "missing vector").embeddingModel, null);
+});
+
+function delayedEmbedder(entered: ReturnType<typeof gate>, finish: ReturnType<typeof gate>): Embedder {
+  return {
+    model: "transactional-vector-test",
+    async embed(texts) { entered.release(); await finish.promise; return texts.map(() => new Float32Array([1, 0])); },
+    async embedImages(images) { return images.map(() => null); },
+  };
+}
+
+test("forget during embedding flight cannot resurrect traces, vectors, bindings or links", async (t) => {
+  const entered = gate(); const finish = gate();
+  const { store, db } = await fixture(t, delayedEmbedder(entered, finish));
+  await store.addFacts([{ text: "pending embedding" }], context("embedding-delete"));
+  const id = fact(store, "pending embedding").id;
+  try {
+    await entered.promise;
+    assert.equal(await store.forget(id), true);
+  } finally { finish.release(); }
+  await store.flushEmbeddings();
+  assert.equal(store.factCount, 0);
+  for (const table of ["memory_trace", "memory_binding", "memory_relation", "memory_link"] as const) assert.equal(count(db, table), 0);
+  assert.equal(count(db, "memory_evidence"), 1, "raw evidence has its own retention policy");
+});
+
+test("an embedding racing another session's deletion conflicts rather than resurrecting it", async (t) => {
+  const entered = gate(); const finish = gate();
+  const f = await fixture(t, delayedEmbedder(entered, finish));
+  const other = await f.open();
+  await f.store.addFacts([{ text: "deleted in another session" }], context("other-delete"));
+  const id = fact(f.store, "deleted in another session").id;
+  try {
+    await entered.promise;
+    await other.refresh();
+    assert.equal(await other.forget(id), true);
+  } finally { finish.release(); }
+  await assert.rejects(f.store.flushEmbeddings(), MemoryConflictError);
+  assert.equal(f.store.factCount, 0);
+  assert.equal(count(f.db, "memory_trace"), 0);
+  assert.equal(count(f.db, "memory_binding"), 0);
+  assert.equal(count(f.db, "memory_relation"), 0);
+});
+
+test("asynchronous vector writes publish after durable ACK and keep arrays and epoch seconds", async (t) => {
+  const entered = gate(); const finish = gate();
+  const f = await fixture(t, delayedEmbedder(entered, finish));
+  await f.store.addFacts([{ text: "durable vector" }], context("vector"));
+  const id = fact(f.store, "durable vector").id;
+  const writing = gate(); const ack = gate();
+  try {
+    await entered.promise;
+    f.db.beforeCommit = async () => { writing.release(); await ack.promise; };
+    finish.release();
+    await writing.promise;
+    assert.equal(fact(f.store, "durable vector").embeddingModel, null);
+    assert.equal(f.db.get("memory_trace", id)!.embedding, null);
+    assert.equal(f.db.get("memory_trace", id)!.createdAt, BASE);
+  } finally { f.db.beforeCommit = null; finish.release(); ack.release(); }
+  await f.store.flushEmbeddings();
+  assert.deepEqual(f.db.get("memory_trace", id)!.embedding, [1, 0]);
+  assert.equal(fact(f.store, "durable vector").embeddingModel, "transactional-vector-test");
+  assert.equal(f.db.get("memory_trace", id)!.updatedAt, BASE);
+  const reopened = await f.open();
+  assert.equal(fact(reopened, "durable vector").embeddingModel, "transactional-vector-test");
+});
+
+test("background persistence failure is handled, surfaced by flush, and retry requires reconciliation", async (t) => {
+  const entered = gate(); const finish = gate();
+  const { store, db } = await fixture(t, delayedEmbedder(entered, finish));
+  const unhandled: unknown[] = [];
+  const onUnhandled = (error: unknown) => { unhandled.push(error); };
+  process.on("unhandledRejection", onUnhandled);
+  t.after(() => process.off("unhandledRejection", onUnhandled));
+  await store.addFacts([{ text: "atomic vector" }], context("atomic-vector"));
+  const id = fact(store, "atomic vector").id;
+  await entered.promise;
+  db.fail = true;
+  finish.release();
+  await assert.rejects(store.flushEmbeddings(), /commit outage/);
+  assert.equal(db.get("memory_trace", id)!.embedding, null);
+  assert.equal(fact(store, "atomic vector").embeddingModel, null);
+  db.fail = false;
+  const attempts = db.attempts.length;
+  await assert.rejects(store.flushEmbeddings(), /unconfirmed/, "later flushes stay blocked after surfacing the original embedding error");
+  assert.equal(db.attempts.length, attempts);
+  await assert.rejects(store.addFacts([{ text: "still blocked" }]), /unconfirmed/);
+  await store.refresh();
+  await store.flushEmbeddings();
+  assert.deepEqual(db.get("memory_trace", id)!.embedding, [1, 0]);
+  assert.deepEqual(unhandled, []);
+});
+
+test("durable link metadata and activation rows survive reload and public reads cannot mutate the cache", async (t) => {
+  const f = await fixture(t);
+  await f.store.addFacts([{ text: "orange cat" }], context("metadata-fact"));
+  const id = fact(f.store, "orange cat").id;
+  const vector = new Float32Array([1, 0]);
+  const image = await f.store.addImageMemory({ caption: "orange cat", vImage: vector }, context("metadata-image", { modality: "image" }));
+  const link = f.db.view.records.find((r) => r.table === "memory_link")!;
+  assert.ok(link);
+  await f.db.commit({ expectedRevision: f.db.view.revision, operationId: "seed-link-metadata", changes: [{ ...link,
+    data: { ...link.data, createdAt: BASE - DAY, lastAccessedAt: BASE, accessCount: 7, strength: 0.99 } }] });
+  await f.store.refresh();
+  await f.store.linkFactToImages(id);
+  const preserved = f.db.get("memory_link", link.id)!;
+  assert.equal(preserved.createdAt, BASE - DAY);
+  assert.equal(preserved.lastAccessedAt, BASE);
+  assert.equal(preserved.accessCount, 7);
+  assert.ok(Number(preserved.strength) >= 0.99);
+  await f.store.recordActivation({ turnId: "durable-turn", ids: [id], mode: "recalled", now: at(BASE + DAY), ...scope });
+  assert.deepEqual(f.db.rows("memory_activation"), [{ turnId: "durable-turn", memoryId: id, mode: "recalled", at: BASE + DAY }]);
+  const leaked = fact(f.store, "orange cat");
+  leaked.keywords!.push("not durable");
+  leaked.binding!.evidenceIds.push("not durable");
+  f.store.imageVector(image)![0] = 99;
+  assert.equal(fact(f.store, "orange cat").keywords!.includes("not durable"), false);
+  assert.deepEqual(fact(f.store, "orange cat").binding!.evidenceIds, ["metadata-fact"]);
+  assert.deepEqual(f.store.imageVector(image), vector);
+  const reopened = await f.open();
+  assert.equal(await reopened.recordActivation({ turnId: "durable-turn", ids: [id], mode: "recalled", now: at(BASE + 2 * DAY), ...scope }), 0);
+  assert.equal(reopened.linkCount, 1);
 });

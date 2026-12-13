@@ -134,8 +134,10 @@ let sending = false;
 /** 还在队列里等着的回合数（含正在跑的那一轮）。轮询用它报告"她正在忙"。 */
 let queuedTurns = 0;
 let turnChain: Promise<void> = Promise.resolve();
+let shuttingDown = false;
 
 function enqueueTurn(run: () => Promise<void>): void {
+  if (shuttingDown) return;
   queuedTurns++;
   turnChain = turnChain
     .then(run)
@@ -173,6 +175,8 @@ if (!chatlog.listConversations().some((c) => c.id === CHATLOG_MIRROR_CONV)) {
 //   "她是谁"，记忆/状态/聊天记录都留在像里。不同像之间完全分开。
 const currentAvatar = resolveCurrentAvatar(RESOLVED_PERSONA);
 const sessions = new Map<string, Session>();
+// 已排队请求仍可能持有被替换的 Session；关机也必须等它们的后台写回。
+const allSessions = new Set<Session>();
 /** 每个像一个 bot 参与者（跨人格稳定）：默认像沿用老的 chVirgo */
 const botIds = new Map<string, string>([[PERSONA_ID, chVirgo.id]]);
 
@@ -189,10 +193,10 @@ function convIdFor(avatarId: string): string {
   return avatarId === PERSONA_ID ? CHATLOG_CONV : `main:${avatarId}`;
 }
 
-function sessionFor(personaId: string, avatarId: string): Session {
+function sessionFor(personaId: string, avatarId: string, fresh = false): Session {
   const key = `${avatarId}:${personaId}`;
   const existing = sessions.get(key);
-  if (existing) return existing;
+  if (!fresh && existing) return existing;
   const bot = botIdFor(avatarId);
   const convId = convIdFor(avatarId);
   if (!chatlog.listConversations().some((c) => c.id === convId)) {
@@ -218,12 +222,14 @@ function sessionFor(personaId: string, avatarId: string): Session {
   // 翻记录动作由 /api/since 的 problem 通道外的普通轮询反映，
   // 不再单独推送。保留回调便于以后接别的通知方式。
   s.onRecall = () => {};
-  sessions.set(key, s);
+  if (!fresh) sessions.set(key, s);
+  allSessions.add(s);
   return s;
 }
 
 /** 当前在用的 Session（换人格/换像时整体替换；记忆目录不变则记忆连贯） */
 let session = sessionFor(currentAvatar.currentPersona, currentAvatar.id);
+await session.ready();
 
 /** 人格的"设定摘要"——给人设面板看的（类型标签/作息/性格分/情绪基线） */
 function personaDetails(rec: {
@@ -263,15 +269,17 @@ function swapSessionTo(avatarId: string, personaId: string, avatarName: string):
   enqueueTurn(async () => {
     const old = session;
     await old.flush();
-    sessions.delete(`${currentAvatar.id}:${currentAvatar.currentPersona}`);
+    // 同人格编辑也必须新建；新快照准备成功前保留旧会话和缓存映射。
+    const next = sessionFor(personaId, avatarId, true);
+    await next.ready();
+    next.rebaselineMood();
+    sessions.set(`${avatarId}:${personaId}`, next);
     currentAvatar.id = avatarId;
     currentAvatar.name = avatarName;
     currentAvatar.currentPersona = personaId;
     currentAvatar.personas.length = 0;
     currentAvatar.personas.push(...(getAvatar(avatarId)?.personas ?? [personaId]));
-    session = sessionFor(personaId, avatarId);
-    // 人格换了，情绪基线跟新人设走；记忆/亲密度等关系状态保持
-    session.rebaselineMood();
+    session = next;
   });
 }
 
@@ -355,7 +363,7 @@ async function pushMessages(messages: string[], sender: Session): Promise<void> 
 
   // 记忆抽取在后台跑；等它结束再让状态可查，
   // 否则界面上"她记得的事"要刷新页面才更新。
-  void sender.flush().catch(() => {});
+  void sender.flush().catch(() => reportProblem("后台记忆写入失败或未确认，请检查 SurrealDB；不能视为已经记住"));
 }
 
 async function handleSend(req: IncomingMessage, res: ServerResponse): Promise<void> {
@@ -467,6 +475,11 @@ async function handleSend(req: IncomingMessage, res: ServerResponse): Promise<vo
   const turnAvatarId = currentAvatar.id;
   const turnConversationId = convIdFor(turnAvatarId);
   const turnScopeId = `${persona}:${turnConversationId}`;
+  await s.ready();
+  if (shuttingDown) {
+    json(res, 503, { error: "服务正在退出，本次消息尚未接收，请稍后重试" });
+    return;
+  }
 
   // ── 图片消息：落盘 + 视觉转述，她"看"的是转述文字 ──
   if (image) {
@@ -489,6 +502,8 @@ async function handleSend(req: IncomingMessage, res: ServerResponse): Promise<vo
     json(res, 202, { ok: true });
 
     enqueueTurn(async () => {
+      await s.flush();
+      await s.memory.refresh();
       // ★ ① 编码（docs/feature-image-memory.md §2）：图 → 向量 + 概念清单。
       //   向量与概念一起进图像记忆（原图不参与记忆存储）；
       //   这轮结束图片 base64 即弃（文件本体作为聊天附件留在 uploads/，UI 显示用）。
@@ -525,7 +540,7 @@ async function handleSend(req: IncomingMessage, res: ServerResponse): Promise<vo
         const conceptRows = [...concepts.objects, ...concepts.palette].map(
           (text) => ({ text }),
         );
-        const imageMemoryId = s.memory.addImageMemory({
+        const imageMemoryId = await s.memory.addImageMemory({
           caption: concepts.caption || "他给我看过一张照片",
           concepts: conceptRows,
           vImage,
@@ -560,7 +575,7 @@ async function handleSend(req: IncomingMessage, res: ServerResponse): Promise<vo
           (images) => s.memory.embedImages(images),
         );
         if (encoded.length > 0) {
-          s.memory.addImageElements(
+          await s.memory.addImageElements(
             imageMemoryId,
             encoded.map((el) => ({
               label: el.label,
@@ -942,7 +957,22 @@ document.getElementById("f").addEventListener("submit", async (e) => {
   return false;
 }
 
+const activeRequests = new Set<Promise<void>>();
 const server = createServer((req, res) => {
+  const request = handleRequest(req, res).catch((error: unknown) => {
+    reportProblem(error instanceof Error ? error.message : "请求失败");
+    if (!res.headersSent) json(res, 503, { error: "请求未完成，请检查服务状态；记忆写入不能视为成功" });
+    else if (!res.writableEnded) res.end();
+  });
+  activeRequests.add(request);
+  void request.then(() => activeRequests.delete(request), () => activeRequests.delete(request));
+});
+
+async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
+  if (shuttingDown) {
+    json(res, 503, { error: "服务正在退出，请稍后重试" });
+    return;
+  }
   const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
 
   // 健康检查放在认证之前，方便容器和反代探活
@@ -953,7 +983,7 @@ const server = createServer((req, res) => {
 
   // 登录：用用户名密码换会话令牌
   if (req.method === "POST" && url.pathname === "/api/login") {
-    void (async () => {
+    await (async () => {
     const raw = await readBody(req);
     let user = "";
     let password = "";
@@ -1080,9 +1110,12 @@ const server = createServer((req, res) => {
   //   按聊天消息 id 找到图像记忆 → 聚合存活概念 → 文生图重绘 → 语义相似度（不代表细节保真）。
   //   没配 GEN_* 时只有文字回想；生成失败同理。
   if (req.method === "POST" && url.pathname === "/api/recall-image") {
-    const recallMemory = session.memory;
+    const recallSession = session;
+    const recallMemory = recallSession.memory;
     const recallOptions = { scopeId: `${currentAvatar.currentPersona}:${convIdFor(currentAvatar.id)}`, includeLegacy: true };
-    void (async () => {
+    await recallSession.ready();
+    await recallMemory.refresh();
+    await (async () => {
       let messageId = "";
       try {
         const body = JSON.parse(await readBody(req)) as { messageId?: unknown };
@@ -1137,18 +1170,9 @@ const server = createServer((req, res) => {
         .filter((l) => l.kind === "fact")
         .map((l) => ({ text: l.text, strength: Number(l.strength.toFixed(3)) }));
 
-      let activationCount = 0;
-      try {
-        activationCount = recallMemory.recordActivation({
-          turnId: `image-recall:${randomUUID()}`, ids: [imageId], now: new Date(), mode: "recalled", ...recallOptions,
-        });
-      } catch { reportProblem("本次回想的强化未能写入；已保存的记忆不受影响"); }
-      try { await recallMemory.flushProjection(); }
-      catch {
-        reportProblem(recallMemory.projectionCommitUnconfirmed
-          ? "远端提交未确认，记忆图同步已暂停，需人工对账后恢复；本地回想不受影响"
-          : "记忆图同步暂未完成，待后续重试；本地回想不受影响");
-      }
+      const activationCount = await recallMemory.recordActivation({
+        turnId: `image-recall:${randomUUID()}`, ids: [imageId], now: new Date(), mode: "recalled", ...recallOptions,
+      });
       json(res, 200, {
         caption: main.text,
         details,
@@ -1168,10 +1192,13 @@ const server = createServer((req, res) => {
   //   给一张图（image dataUrl，或已有图片消息的 messageId）→ 检测要素 →
   //   与库里全部要素行比余弦 → 返回"哪张照片、哪个要素、相似度"。
   if (req.method === "POST" && url.pathname === "/api/find-similar") {
-    const searchMemory = session.memory;
+    const searchSession = session;
+    const searchMemory = searchSession.memory;
     const searchConversationId = convIdFor(currentAvatar.id);
     const searchOptions = { scopeId: `${currentAvatar.currentPersona}:${searchConversationId}`, includeLegacy: true };
-    void (async () => {
+    await searchSession.ready();
+    await searchMemory.refresh();
+    await (async () => {
       let b64 = "";
       let mime = "image/jpeg";
       try {
@@ -1314,6 +1341,8 @@ const server = createServer((req, res) => {
     // ?persona= 指定人格（默认当前像的当前人格）—— 每个人格的状态各自独立
     const pid = url.searchParams.get("persona") ?? currentAvatar.currentPersona;
     const s = sessionFor(pid, currentAvatar.id);
+    await s.ready();
+    await s.memory.refresh();
     json(res, 200, {
       persona: pid,
       state: s.stateSummary(),
@@ -1336,7 +1365,7 @@ const server = createServer((req, res) => {
   if (req.method === "POST" && url.pathname === "/api/personas/create") {
     // ★ 在本像内新增人格：随机生成，加入当前像并切换过去 ——
     //   记忆/状态/聊天记录保持连贯，只有"她是谁"换成新人设。
-    void (async () => {
+    await (async () => {
       const raw = await readBody(req);
       let name = "";
       try {
@@ -1376,7 +1405,7 @@ const server = createServer((req, res) => {
 
   if (req.method === "POST" && url.pathname === "/api/personas/custom") {
     // ★ 自定义人设：用户自己选名字/标签/作息/性格分/情绪基线/描述。
-    void (async () => {
+    await (async () => {
       const raw = await readBody(req);
       let body: Record<string, unknown> = {};
       try {
@@ -1478,7 +1507,7 @@ const server = createServer((req, res) => {
   if (req.method === "POST" && url.pathname === "/api/personas/update") {
     // ★ 改现有人格的设定：名字/标签/作息/性格分/情绪基线/描述。
     //   人格改了，像与记忆不变（当前人格被改时重新加载会话）。
-    void (async () => {
+    await (async () => {
       const raw = await readBody(req);
       let body: Record<string, unknown> = {};
       try {
@@ -1563,7 +1592,7 @@ const server = createServer((req, res) => {
   }
 
   if (req.method === "POST" && url.pathname === "/api/personas/active") {
-    void (async () => {
+    await (async () => {
       const raw = await readBody(req);
       let id = "";
       try {
@@ -1574,7 +1603,7 @@ const server = createServer((req, res) => {
       }
       try {
         setActivePersona(id);
-        sessionFor(id, currentAvatar.id); // 预热：不存在也会在这里报错之前把人格建起来
+        await sessionFor(id, currentAvatar.id).ready(); // 远端不可用不能假称预热成功
         json(res, 200, { ok: true, active: id });
       } catch (error) {
         json(res, 404, { error: (error as Error).message });
@@ -1584,12 +1613,12 @@ const server = createServer((req, res) => {
   }
 
   if (req.method === "POST" && url.pathname === "/api/send") {
-    void handleSend(req, res);
+    await handleSend(req, res);
     return;
   }
 
   if (req.method === "POST" && url.pathname === "/api/forget") {
-    void (async () => {
+    await (async () => {
       const raw = await readBody(req);
       let id = "";
       try {
@@ -1599,7 +1628,7 @@ const server = createServer((req, res) => {
         return;
       }
       const s = sessionFor(url.searchParams.get("persona") ?? currentAvatar.currentPersona, currentAvatar.id);
-      const removed = s.forget(id);
+      const removed = await s.forget(id);
       json(res, removed ? 200 : 404, { ok: removed });
       // 删掉的事实会在下一次 /api/state 轮询里反映出来
     })();
@@ -1608,6 +1637,7 @@ const server = createServer((req, res) => {
 
   if (req.method === "POST" && url.pathname === "/api/reset") {
     const s = sessionFor(url.searchParams.get("persona") ?? currentAvatar.currentPersona, currentAvatar.id);
+    await s.ready();
     s.resetContext();
     json(res, 200, { ok: true });
     return;
@@ -1636,7 +1666,7 @@ const server = createServer((req, res) => {
   }
 
   if (req.method === "POST" && url.pathname === "/api/avatars/switch") {
-    void (async () => {
+    await (async () => {
       const raw = await readBody(req);
       let avatarId = "";
       let personaId = "";
@@ -1673,7 +1703,7 @@ const server = createServer((req, res) => {
   }
 
   if (req.method === "POST" && url.pathname === "/api/avatars/create") {
-    void (async () => {
+    await (async () => {
       const raw = await readBody(req);
       let name = "";
       try {
@@ -1721,7 +1751,7 @@ const server = createServer((req, res) => {
   }
 
   if (req.method === "POST" && url.pathname === "/api/avatars/add-persona") {
-    void (async () => {
+    await (async () => {
       const raw = await readBody(req);
       let personaId = "";
       try {
@@ -1742,7 +1772,7 @@ const server = createServer((req, res) => {
 
   res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
   res.end("404");
-});
+}
 
 server.on("error", (error: NodeJS.ErrnoException) => {
   if (error.code === "EADDRINUSE") {
@@ -1805,6 +1835,8 @@ async function browseIfTime(): Promise<void> {
   const browsePersonaConfig = loadPersona(personaId).config;
   const browseMemoryDir = personaMemoryDir(avatarId);
   try {
+    await browsingSession.ready();
+    await browsingSession.memory.refresh();
     // ★ 与 Session 共用 PYGMALION_NOW 锚点（session.clock 同款）：
     //   冒烟测试把时间固定到 15:00，夜里跑测试时若用真实时钟，
     //   "她这个点基本是睡着的"会让浏览静默跳过，§14 稳定挂掉。
@@ -1812,7 +1844,7 @@ async function browseIfTime(): Promise<void> {
     const now = pinned ? new Date(pinned) : new Date();
     const gate = shouldBrowse(browseMemoryDir, browsePersonaConfig, now);
     if (!gate.should) return; // 没到时刻：每 10 分钟检查一次，不值得刷屏
-    // ★ 与对话共用同一个 MemoryStore 实例：印象进 jsonl，记忆进 sqlite，
+    // ★ 与对话共用同一个 MemoryStore 实例：印象进 jsonl，记忆进 SurrealDB，
     //   写完后当轮检索就能想起（不会出现"记了却想不起来"的错位）。
     const eventId = `${scopeId}:browse:${now.toISOString()}`;
     const result = await browseOnce(llm, browsingSession.memory, browseMemoryDir, browsePersonaConfig, now, {
@@ -1850,16 +1882,27 @@ if (process.env["PYGMALION_BROWSE_ON_BOOT"] === "1") {
   enqueueTurn(browseIfTime);
 }
 
-let shuttingDown = false;
 for (const signal of ["SIGINT", "SIGTERM"] as const) {
   process.on(signal, () => {
     if (shuttingDown) return;
     shuttingDown = true;
+    server.close();
     console.log("\n[pygmalion] 保存中…");
-    // ★ 每个人格各自保存（多人格并存后，不能只存启动时那一个）
-    void Promise.allSettled([...sessions.values()].map((s) => s.shutdown())).finally(() => {
-      console.log(`[pygmalion] 已保存。共 ${sessions.size} 个人格。`);
+    void (async () => {
+      // 已进入的 HTTP handler 可能仍在等待远端写入，先让它们完成/明确失败。
+      await Promise.all([...activeRequests]);
+      await turnChain;
+      // 已替换但仍被排队请求持有的会话也要排空，不能丢掉它们的后台写回。
+      const results = await Promise.allSettled([...allSessions].map((s) => s.shutdown()));
+      if (results.some((result) => result.status === "rejected")) {
+        console.error("[pygmalion] 记忆持久化失败或未确认，不能确认全部已保存。请检查 SurrealDB 后重新加载核对。");
+        process.exit(1);
+      }
+      console.log(`[pygmalion] 已保存。共 ${sessions.size} 个会话。`);
       process.exit(0);
+    })().catch(() => {
+      console.error("[pygmalion] 退出时未能确认持久化，不能确认全部已保存。");
+      process.exit(1);
     });
   });
 }

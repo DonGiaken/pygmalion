@@ -16,12 +16,10 @@
  *   node --env-file=.env --experimental-strip-types scripts/measure-latency.ts [--turns=8]
  */
 
-import { join } from "node:path";
-import { cpSync, mkdirSync, rmSync } from "node:fs";
+import { basename, dirname, join, resolve } from "node:path";
+import { cpSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 
-import { readLlmConfig } from "../src/llm.ts";
-import { personaDir } from "../src/paths.ts";
-import { Session, interMessageDelayMs, thinkDelayMs } from "../src/session.ts";
+import { assertNotRealData, personaDir, personasRoot } from "../src/paths.ts";
 
 const PROMPTS = [
   "在吗",
@@ -34,20 +32,54 @@ const PROMPTS = [
   "随便聊聊吧",
 ];
 
-const DIR = "/Users/chenjiaqing/work/agent/pygmalion/_lat";
+
+// 演示只借用源人格文件；记忆使用进程内 test repository，绝不接触远端 owner。
+let temporaryDir: string | undefined;
+let session: import("../src/session.ts").Session | undefined;
+function createTestPersona(): string {
+  const source = personaDir("virgo");
+  process.env["PYGMALION_TEST"] = "1";
+  process.env["PYGMALION_NO_CHATLOG"] = "1";
+  mkdirSync(personasRoot(), { recursive: true });
+  const root = realpathSync(personasRoot());
+  const dir = mkdtempSync(join(root, "_lat-"));
+  temporaryDir = dir;
+  assertNotRealData(dir);
+  for (const file of ["config.json", "persona.md", "behavior.json"]) cpSync(join(source, file), join(dir, file));
+  return dir;
+}
+async function cleanup(): Promise<void> {
+  try {
+    if (session) {
+      await session.flush();
+      await session.memory.flushEmbeddings();
+    }
+  } finally {
+    if (temporaryDir) {
+      const target = resolve(temporaryDir);
+      const root = realpathSync(personasRoot());
+      assertNotRealData(target);
+      if (dirname(target) !== root || !basename(target).startsWith("_lat-")
+        || lstatSync(target).isSymbolicLink() || realpathSync(target) !== target) {
+        throw new Error(`拒绝删除未验证的测试目录：${target}`);
+      }
+      rmSync(target, { recursive: true });
+      temporaryDir = undefined;
+    }
+  }
+}
 
 async function main(): Promise<void> {
   const tArg = process.argv.find((a) => a.startsWith("--turns="));
   const n = Math.min(tArg ? Number(tArg.split("=")[1]) : 8, PROMPTS.length);
 
-  rmSync(DIR, { recursive: true, force: true });
-  mkdirSync(DIR, { recursive: true });
-  for (const f of ["config.json", "persona.md", "behavior.json"]) {
-    cpSync(join(personaDir("virgo"), f), `${DIR}/${f}`);
-  }
+  const dir = createTestPersona();
+  const { readLlmConfig } = await import("../src/llm.ts");
+  const { Session, interMessageDelayMs, thinkDelayMs } = await import("../src/session.ts");
 
   process.env["PYGMALION_NOW"] ??= "2026-11-24T15:00:00";
-  const session = new Session("_lat", readLlmConfig());
+  session = new Session(basename(dir), readLlmConfig());
+  await session.ready();
 
   console.log(`跑 ${n} 轮，测端到端耗时\n`);
   const totals: number[] = [];
@@ -95,11 +127,9 @@ async function main(): Promise<void> {
         : "\n→ 偏慢：超过 13 秒会让人觉得卡住。",
   );
 
-  rmSync(DIR, { recursive: true, force: true });
 }
 
-main().catch((e) => {
+main().finally(cleanup).catch((e) => {
   console.error(`[错误] ${(e as Error).message}`);
   process.exitCode = 1;
-  rmSync(DIR, { recursive: true, force: true });
 });

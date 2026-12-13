@@ -147,7 +147,7 @@ export interface BrowseResult {
 /**
  * 出去看一圈：抓取 B 站热门 → LLM 压成印象 + 记忆 → 落盘。
  *
- * ★ 印象进 impressions.jsonl（情绪层），记忆进 memories.sqlite3
+ * ★ 印象进 impressions.jsonl（情绪层），记忆进 SurrealDB
  *   （facts 层，source="browse"，低置信度）—— 浏览不能只留下
  *   几天就蒸发的心情，还要有"外面发生了什么事"。
  *
@@ -207,7 +207,7 @@ export async function browseOnce(
   const memories = coerceBrowseMemories(record["memories"]);
   if (memories.length > 0) {
     // source="browse"：memory.addFacts 会再把 confidence/importance 夹进低档
-    memory.addFacts(
+    await memory.addFacts(
       memories.map((m) => ({
         text: m.text,
         confidence: m.confidence,

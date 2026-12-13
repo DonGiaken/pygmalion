@@ -5,7 +5,7 @@
 import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import { memoryStoreId, testMemoryRepository } from "../src/memory/repository.ts";
 import type { Fact, PersonaConfig } from "../src/types.ts";
 import type { MemoryWriteContext } from "../src/memory/model.ts";
 import type { PromptContext } from "../src/prompt.ts";
@@ -66,7 +66,7 @@ try {
     legacy?: boolean;
     episodeId?: string;
   }
-  function build(opts: {
+  async function build(opts: {
     seeds?: Seed[];
     query?: string;
     scopeId?: string;
@@ -77,8 +77,8 @@ try {
     canRecall?: boolean;
   } = {}) {
     const dir = join(root, `memory-${fixtureNo++}`);
-    const memory = new MemoryStore(dir, fallbackEmbedder(), () => 0, null);
-    memory.load();
+    const memory = new MemoryStore(dir, fallbackEmbedder(), () => 0);
+    await memory.load();
     for (const [i, seed] of (opts.seeds ?? []).entries()) {
       const source = seed.source ?? "user";
       const input = { text: seed.text, source, confidence: source === "browse" ? 0.5 : 0.7,
@@ -94,7 +94,7 @@ try {
         subjectIds: seed.subjectIds ?? ["participant:user"],
         representation: "semantic", epistemic: seed.epistemic ?? "reported",
       };
-      memory.addFacts([input], seed.legacy ? undefined : context);
+      await memory.addFacts([input], seed.legacy ? undefined : context);
     }
     const ctx: PromptContext = {
       persona: persona(), personaId, baseline: "BASELINE-BLOCK", memory,
@@ -107,20 +107,13 @@ try {
     return { text: buildSystemPrompt(ctx), ctx, memory, dir };
   }
 
-  function snapshot(dir: string): string {
-    const db = new DatabaseSync(join(dir, "memories.sqlite3"), { readOnly: true });
-    try {
-      return JSON.stringify({
-        rows: db.prepare("SELECT * FROM memories ORDER BY id").all(),
-        activations: db.prepare("SELECT * FROM memory_activations ORDER BY turn_id, memory_id").all(),
-        outbox: db.prepare("SELECT * FROM memory_projection_outbox ORDER BY seq").all(),
-      });
-    } finally { db.close(); }
+  async function snapshot(dir: string): Promise<string> {
+    return JSON.stringify(await testMemoryRepository(memoryStoreId(dir)).load());
   }
 
   console.log("\n── 基本块与三段式分离 ──");
   {
-    const { text, ctx } = build({ seeds: [{ text: "最近经常失眠" }] });
+    const { text, ctx } = await build({ seeds: [{ text: "最近经常失眠" }] });
     check("含表达基线", text.includes("BASELINE-BLOCK"));
     check("含人格正文", text.includes("她是谁") && text.includes("话不多"));
     check("有人格分节标题", text.includes("# 你是谁"));
@@ -142,7 +135,7 @@ try {
 
   console.log("\n── 主体绑定与认识边界 ──");
   {
-    const { text, memory } = build({ seeds: [
+    const { text, memory } = await build({ seeds: [
       { text: "最近经常失眠", subjectIds: [] },
       { text: "小林说自己最近失眠", subjectIds: ["person:xiaolin"] },
       { text: "她在失眠时画画", subjectIds: ["person:friend"] },
@@ -157,7 +150,7 @@ try {
     eq("第三人的 typed binding 未被覆盖", memory.facts.find((f) => f.text.startsWith("小林"))?.binding?.subjectIds, ["person:xiaolin"]);
   }
   {
-    const { text } = build({ seeds: [
+    const { text } = await build({ seeds: [
       { text: "失眠原因尚待确认", epistemic: "inferred", source: "inference" },
       { text: "失眠主题的虚构故事", epistemic: "generated", source: "inference" },
       { text: "观察到失眠主题的手写便签", epistemic: "observed" },
@@ -177,40 +170,40 @@ try {
       { text: "失眠时听本地的雨声", scopeId: localScope },
       { text: "失眠时听旧档案的风声", legacy: true },
     ];
-    const current = build({ seeds, scopeId });
+    const current = await build({ seeds, scopeId });
     check("只召回当前 persona:conversation 域", current.text.includes("本会话的白噪声"));
     check("不同会话与人格不泄漏", !current.text.includes("另一会话的钢琴") && !current.text.includes("另一人格的笛子"));
     check("显式 conversation 域不读 local 域", !current.text.includes("本地的雨声"));
     check("legacy 默认不召回", !current.text.includes("旧档案的风声"));
-    const optedIn = build({ seeds, scopeId, includeLegacyMemory: true });
+    const optedIn = await build({ seeds, scopeId, includeLegacyMemory: true });
     check("仅 includeLegacyMemory=true 时旧事实恢复兼容主语", optedIn.text.includes("他失眠时听旧档案的风声"));
     check("legacy opt-in 不放宽 typed 域隔离", !optedIn.text.includes("另一会话的钢琴") && !optedIn.text.includes("另一人格的笛子"));
-    const local = build({ seeds });
+    const local = await build({ seeds });
     check("未传 scope 默认 persona:local", local.text.includes("本地的雨声") && !local.text.includes("本会话的白噪声"));
     eq("selection 只含当前域实际展示的直接事实", current.ctx.memorySelection?.directIds,
       current.memory.facts.filter((f) => f.binding?.scopeId === scopeId).map((f) => f.id));
   }
   {
     const seeds: Seed[] = [{ text: "他说过失眠时想换工作", legacy: true }];
-    const { text } = build({ seeds, includeLegacyMemory: true });
+    const { text } = await build({ seeds, includeLegacyMemory: true });
     check("显式 legacy 已有主语不重复补", text.includes("他说过失眠时想换工作") && !text.includes("他他说过"));
   }
 
   console.log("\n── 无关与空查询不填充背景事实 ──");
   {
     const seeds: Seed[] = [{ text: "最近经常失眠" }, { text: "养了一只叫团子的猫" }];
-    const unrelated = build({ seeds, query: "量子纠缠" });
+    const unrelated = await build({ seeds, query: "量子纠缠" });
     check("非相关 query 不填最近或高置信度事实", !unrelated.text.includes("最近经常失眠") && !unrelated.text.includes("叫团子的猫"));
     eq("非相关 query 无实际选择", unrelated.ctx.memorySelection, { directIds: [], associatedIds: [] });
-    const empty = build({ seeds, query: "   " });
+    const empty = await build({ seeds, query: "   " });
     eq("空查询不进行无提示召回", empty.ctx.memorySelection, { directIds: [], associatedIds: [] });
     check("空查询不填无关事实", !empty.text.includes("最近经常失眠") && !empty.text.includes("叫团子的猫"));
-    check("空记忆明确不假装记得", build().text.includes("不要假装记得"));
+    check("空记忆明确不假装记得", (await build()).text.includes("不要假装记得"));
   }
 
   console.log("\n── 浏览见闻与个人记忆分开 ──");
   {
-    const { text } = build({ seeds: [
+    const { text } = await build({ seeds: [
       { text: "最近经常失眠" },
       { text: "最近有款新游戏PV大家都在讨论", source: "browse", epistemic: "observed", subjectIds: [] },
     ], query: "游戏" });
@@ -220,66 +213,66 @@ try {
     check("浏览见闻标注认识边界", text.includes("observed · 观察所得"));
     check("不为了填用户块召回无关失眠事实", !text.includes("最近经常失眠"));
     check("浏览见闻不是用户经历", text.includes("不是关于他"));
-    check("无浏览命中不出现该块", !build({ seeds: [{ text: "最近经常失眠" }] }).text.includes("## 你在外面知道的事"));
+    check("无浏览命中不出现该块", !(await build({ seeds: [{ text: "最近经常失眠" }] })).text.includes("## 你在外面知道的事"));
   }
 
   console.log("\n── 组装纯读，实际选择由调用方显式激活 ──");
   {
-    const { ctx, memory, dir } = build({ seeds: [
+    const { ctx, memory, dir } = await build({ seeds: [
       { text: "玄武岩标本", episodeId: "shared-episode" },
       { text: "午饭选了番茄面", episodeId: "shared-episode", subjectIds: ["person:friend"] },
       { text: "另一会话的玄武岩标本", scopeId: `${personaId}:other` },
     ], query: "玄武岩标本" });
     const direct = memory.facts.find((f) => f.text === "玄武岩标本")!;
     const associated = memory.facts.find((f) => f.text === "午饭选了番茄面")!;
-    const before = snapshot(dir);
+    const before = await snapshot(dir);
     const rendered = buildContextPrompt(ctx);
     buildSystemPrompt(ctx);
-    eq("反复组装不写访问次数/强化/激活/outbox", snapshot(dir), before);
+    eq("反复组装不写访问次数/强化/激活/远端版本", await snapshot(dir), before);
     check("episode 联想真实进入资料块", rendered.includes("午饭选了番茄面"));
     eq("直接选择不混入间接记忆", ctx.memorySelection?.directIds, [direct.id]);
     eq("联想选择去重且不跨域", ctx.memorySelection?.associatedIds, [associated.id]);
     eq("候选检索没有悄悄访问计数", memory.facts.map((f) => f.accessCount), [0, 0, 0]);
     const next = new Date(now.getTime() + 86_400_000);
-    eq("显式 recalled 写回并对重复 id 去重", memory.recordActivation({
+    eq("显式 recalled 写回并对重复 id 去重", await memory.recordActivation({
       turnId: "turn-1", ids: [direct.id, direct.id], now: next, mode: "recalled", scopeId: localScope,
     }), 1);
-    eq("同轮换 mode 也不重复强化", memory.recordActivation({
+    eq("同轮换 mode 也不重复强化", await memory.recordActivation({
       turnId: "turn-1", ids: [direct.id], now: next, mode: "attended", scopeId: localScope,
     }), 0);
-    eq("跨轮一小时内仍冷却", memory.recordActivation({
+    eq("跨轮一小时内仍冷却", await memory.recordActivation({
       turnId: "turn-2", ids: [direct.id], now: new Date(next.getTime() + 30 * 60_000), mode: "recalled", scopeId: localScope,
     }), 0);
-    eq("跨轮间隔一小时后可有效激活", memory.recordActivation({
+    eq("跨轮间隔一小时后可有效激活", await memory.recordActivation({
       turnId: "turn-3", ids: [direct.id], now: new Date(next.getTime() + 61 * 60_000), mode: "recalled", scopeId: localScope,
     }), 1);
     eq("明确激活次数只计有效回忆", memory.facts.find((f) => f.id === direct.id)?.accessCount, 2);
     eq("激活不抬高事实置信度", memory.facts.find((f) => f.id === direct.id)?.confidence, direct.confidence);
-    const after = snapshot(dir);
+    const after = await snapshot(dir);
     buildContextPrompt(ctx);
-    eq("激活后再次渲染仍只读", snapshot(dir), after);
+    eq("激活后再次渲染仍只读", await snapshot(dir), after);
   }
 
   console.log("\n── 条件块与档案边界 ──");
   {
-    check("没有余念时无余念块", !build().text.includes("你之前留在心里的事"));
-    const thoughts = build({ thoughts: ["你把「撑不住」说得很轻松"] }).text;
+    check("没有余念时无余念块", !(await build()).text.includes("你之前留在心里的事"));
+    const thoughts = (await build({ thoughts: ["你把「撑不住」说得很轻松"] })).text;
     check("有余念时出现余念块", thoughts.includes("你之前留在心里的事"));
     check("余念原文保留", thoughts.includes("你把「撑不住」说得很轻松"));
     check("余念不冒充用户的话", thoughts.includes("这些是你自己的念头，不是他说的话"));
-    check("没给倾向不出现倾向", !build().text.includes("条数：1 条"));
-    check("给了倾向原样插入", build({ directive: "条数：1 条" }).text.includes("条数：1 条"));
+    check("没给倾向不出现倾向", !(await build()).text.includes("条数：1 条"));
+    check("给了倾向原样插入", (await build({ directive: "条数：1 条" })).text.includes("条数：1 条"));
     const directive = renderDirective({
       acts: {} as never, probabilities: {} as never, messageCount: 1, sentenceChars: 20,
       verbosity: 0.3, signals: [], barePunctuation: false,
     });
-    check("真实 renderDirective 标题保留", build({ directive }).text.includes("## 这一轮"));
-    check("主动搭话才有主动块", build({ proactive: true }).text.includes("这次是你先开口的") && !build().text.includes("这次是你先开口的"));
-    const recall = build({ canRecall: true }).text;
+    check("真实 renderDirective 标题保留", (await build({ directive })).text.includes("## 这一轮"));
+    check("主动搭话才有主动块", (await build({ proactive: true })).text.includes("这次是你先开口的") && !(await build()).text.includes("这次是你先开口的"));
+    const recall = (await build({ canRecall: true })).text;
     check("能翻记录时明确最近原文窗口", recall.includes("最近 12 轮对话原文"));
     check("自动记忆摘要不冒充聊天原文", recall.includes("不等于聊天原文") && recall.includes("调用 recall"));
     check("不能因为窗口外就断言没发生过", recall.includes("尤其不要直接说「没提过」「没说过」"));
-    check("未启用 recall 时不谎称有档案工具", !build().text.includes("- recall ——"));
+    check("未启用 recall 时不谎称有档案工具", !(await build()).text.includes("- recall ——"));
   }
 } finally {
   cleanup();

@@ -2,7 +2,9 @@
 
 > *eburnea virgo* — 象牙少女
 
-情感陪伴型机器人。**长期关系型**，单用户，数据本地。
+情感陪伴型机器人。**长期关系型**，单用户。记忆以 SurrealDB 为唯一主库，聊天记录/人格注册表仍使用 SQLite；是否本地部署由配置决定。
+
+> **记忆存储已切换**：不再提供 SQLite 记忆回退或可选投影。已有数据必须显式迁移，见[部署与迁移指南](<docs/memory-surreal-migration.md>)。本次开发没有读取或迁移真实数据。
 
 > 想先看现状？读 [docs/STATUS.md](docs/STATUS.md) —— 一页读完，数字、边界、已知缺陷。
 > 想知道卡在哪？读 [docs/DECISIONS.md](docs/DECISIONS.md) —— 需要你拍板的事。
@@ -31,7 +33,8 @@
 
 ```bash
 pnpm install
-cp .env.example .env     # 填写 LLM_BASE_URL / LLM_API_KEY / LLM_MODEL
+cp .env.example .env     # 填写 LLM_* 和四个 PYGMALION_MEMORY_SURREAL_* 项
+# 先部署 SurrealDB 4.x；已有记忆先按迁移指南停写、备份、dry-run、显式导入
 pnpm web                 # 网页版 → http://127.0.0.1:8787
 ```
 
@@ -101,18 +104,15 @@ PYGMALION_PORT=8788 pnpm web
 
 ### 测试与真实记忆是隔离的
 
-```
-virgo/memory/      ← 你的真实记忆。任何测试都不碰
-_smoke/            ← 冒烟测试自己生成的人格，跑完即删
+```bash
+pnpm typecheck
+pnpm test:memory                # 8 个隔离套件，无真实凭证/服务
+pnpm test:memory:integration    # 显式可选：一次性 Docker SurrealDB 4.0.2
 ```
 
-`scripts/smoke-test.sh` 会：
-1. 用 `new-persona` 现生成一个 `_smoke` 人格（**完全不读 `virgo` 的任何文件**）
-2. 跑完全部检查
-3. 校验 `virgo/memory` 的指纹没变（第 10 节），不符就报错
+普通测试在临时目录运行，清空继承的 API 凭证，使用进程内仓储替身，不打开真实记忆库、不自动连接 SurrealDB。真实协议集成仅连接它自己创建的 loopback 容器，无数据卷、无部署配置，结束清理。
 
-> 历史上出过一次事故：测试把「是产品经理」「最近经常失眠」写进了真实记忆，
-> 而那是我 mock 里的测试语料。第 10 节那个指纹校验就是为此加的。
+[旧 smoke 入口](<scripts/smoke-test.sh>) 现在只包装类型检查与隔离回归，**不再代表旧版整套 HTTP E2E/跨进程持久性测试**。历史直接 SQL 操作记忆库的检查已退役，不能通过给生产添加 SQLite 回退来维持它们。
 
 ### 纠正她记错的东西
 
@@ -123,11 +123,11 @@ _smoke/            ← 冒烟测试自己生成的人格，跑完即删
 
 ```bash
 pnpm new-persona <id> [--seed=N] [--force]   # 生成一个新的她
-bash scripts/smoke-test.sh                    # 26 项端到端检查
+bash scripts/smoke-test.sh                 # 类型检查 + 隔离记忆回归（非完整 HTTP E2E）
 node --experimental-strip-types scripts/check-expression.ts   # 采样回归
 ```
 
-没有 API key 也能验证整条链路：
+没有 LLM API key 时可手动使用 mock；以下仍是正常 Web 运行，**需要配置好的 SurrealDB，会写入其配置的 owner**。验证请使用独立测试数据根和测试库，不能指向真实数据：
 
 ```bash
 node scripts/mock-llm.mjs &              # 冒充接口
@@ -186,7 +186,7 @@ virgo/                         默认人格
 
 scripts/
   mock-llm.mjs                 开发用 mock 接口（无需 API key）
-  smoke-test.sh                端到端冒烟测试（26 项）
+  smoke-test.sh                类型检查 + 隔离记忆回归兼容入口
   check-expression.ts          采样分布回归（防止退化成常数）
 
 src/
@@ -274,7 +274,7 @@ src/
 
 - **印象层（impressions）只有 schema，没有生产者** —— 它来自社交互动，社交未实现
 - **大五问卷未接入** —— 目前人格是纯随机生成，`docs/feature-personality-init.md` 的匹配流程还没做
-- **没有向量检索** —— 用字符二元组 + 时间衰减 + 重要性加权。事实多了以后需要升级
+- **记忆全量快照检索** —— 已有同模型/同维数的向量检索与字面降级，SurrealDB 为权威存储；暂未实现远端 ANN、分页加载或大规模性能验证
 - **守卫层未实现** —— 没有"她今天不像她"的检测
 - **情绪只有效价，没有唤醒度**
 - **网页版没有鉴权** —— 绑定 `0.0.0.0` 时同网络任何人都能打开；要在不可信网络用，需要 SSH 转发

@@ -8,7 +8,7 @@
  *   1. 解析语料（src/corpus.ts）→ 用户消息（带时间戳）
  *   2. L3 实测风格特征 → behavior.json 的可测量参数（src/mira-persona.ts）
  *   3. LLM 反推人格（prompts/mira-persona.md）→ config.json + persona.md
- *   4. LLM 抽取事实（prompts/mira-facts.md）→ memories.sqlite3（原始时间戳）
+ *   4. LLM 抽取事实（prompts/mira-facts.md）→ SurrealDB memory_trace（原始时间戳）
  *   5. LLM 生成自我叙事（prompts/mira-self-narrative.md）→ self_narrative.md
  *   6. 初始化 mind.json / affect.json（在意话题由事实推导）
  *
@@ -23,10 +23,10 @@
  *   --id=mira        目标人格 id（默认 mira）
  *   --limit=N        只处理前 N 条用户消息（调试/省钱用）
  *   --batch=N        事实抽取每批多少条（默认 15）
- *   --force          允许覆盖已存在的人格（人格不换原则，默认拒绝）
+ *   --force          仅允许覆盖人格文件；目标记忆非空仍拒绝，请使用新的 --id
  */
 
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 
 import { caresFromFacts, loadAffect, saveAffect } from "../src/affect.ts";
@@ -34,6 +34,8 @@ import { parseCorpusFile, splitTurns } from "../src/corpus.ts";
 import { coerceExtraction, parseJsonLoose } from "../src/extract.ts";
 import { chat, readLlmConfig } from "../src/llm.ts";
 import { MemoryStore, type NewFactInput } from "../src/memory.ts";
+import { createMemoryRepository } from "../src/memory/surreal.ts";
+import type { MemoryRepository } from "../src/memory/repository.ts";
 import { loadMind, saveMind } from "../src/mind.ts";
 import { buildMiraProfile } from "../src/mira.ts";
 import {
@@ -45,7 +47,7 @@ import {
   type MiraTraits,
 } from "../src/mira-persona.ts";
 import { generatePersona } from "../src/persona/index.ts";
-import { personaDir, personaMemoryDir, PROJECT_ROOT } from "../src/paths.ts";
+import { personaDir, personaMemoryDir, personasRoot, PROJECT_ROOT } from "../src/paths.ts";
 import { syncPersonaFromDisk } from "../src/registry.ts";
 import { extractStyle, formatStyleReport, type StyledMessage } from "../src/style.ts";
 
@@ -74,6 +76,9 @@ async function main(): Promise<void> {
     return;
   }
 
+  if (!/^[A-Za-z0-9_-]+$/.test(ID)) throw new Error("--id 必须是合法的人格 id");
+  if (!Number.isSafeInteger(BATCH) || BATCH < 1) throw new Error("--batch 必须是正整数");
+  if (LIMIT !== Infinity && (!Number.isSafeInteger(LIMIT) || LIMIT < 1)) throw new Error("--limit 必须是正整数");
   const all = parseCorpusFile(corpusArg);
   const user = all.filter((m) => m.role === "user");
   if (user.length === 0) {
@@ -130,7 +135,7 @@ async function main(): Promise<void> {
       "config.json      五维人格参数（LLM 反推）",
       "behavior.json    行为参数（实测特征映射）",
       "persona.md       人格说明书（LLM 反推，附真实原句）",
-      "memory/memories.sqlite3   事实记忆（语料抽取，原始时间戳）",
+      "SurrealDB owner          事实记忆与图记录（语料抽取，原始时间戳）",
       "memory/history.jsonl      对话史（角色翻转后的语料）",
       "memory/self_narrative.md  第一人称自我叙事",
       "memory/mind.json          余念状态（空）",
@@ -138,10 +143,14 @@ async function main(): Promise<void> {
     ]) {
       console.log(`  ${f}`);
     }
-    console.log("\n确认无误后加 --yes 真跑（需要 .env 里的 LLM 配置）。");
+    console.log("\n确认无误后加 --yes 真跑（需要 LLM 与 SurrealDB 配置；历史 SQLite 不自动迁移）。");
     return;
   }
 
+  for (const path of [personasRoot(), targetDir, memoryDir,
+    ...["config.json", "persona.md", "behavior.json"].map((name) => join(targetDir, name))]) {
+    if (existsSync(path) && lstatSync(path).isSymbolicLink()) throw new Error(`拒绝向符号链接目标写入：${path}`);
+  }
   // ── 人格不换：已存在则拒绝覆盖
   if (existsSync(join(targetDir, "config.json")) && !FORCE) {
     console.error(
@@ -151,8 +160,33 @@ async function main(): Promise<void> {
     return;
   }
 
+  // --force 仅允许替换人格文件，不允许混合/覆盖任何已有权威记忆。
+  // 本地文件缺失也不代表远端 owner 为空，必须先检查 SurrealDB。
+  const repository = createMemoryRepository(memoryDir);
+  const snapshot = await repository.load();
+  if (snapshot.records.length > 0 || snapshot.revision !== 0
+    || (existsSync(memoryDir) && readdirSync(memoryDir).length > 0)) {
+    throw new Error(`目标 ${ID} 已有记忆/状态（含可能的历史 SQLite）。请用新的 --id 做 staging；--force 不会重置 SurrealDB，也不自动迁移旧库。`);
+  }
   const llm = readLlmConfig();
   mkdirSync(memoryDir, { recursive: true });
+  let revision = snapshot.revision;
+  let firstLoad = true;
+  const stagingRepository: MemoryRepository = {
+    storeId: repository.storeId,
+    async load() {
+      if (firstLoad) { firstLoad = false; return structuredClone(snapshot); }
+      const current = await repository.load();
+      if (current.revision !== revision) throw new Error("目标被其他写入者修改；拒绝混合已有记忆，请改用新的 --id");
+      return current;
+    },
+    async commit(operation) {
+      revision = await repository.commit(operation);
+      return revision;
+    },
+  };
+  const memory = new MemoryStore(memoryDir, undefined, undefined, stagingRepository);
+  await memory.load();
 
   // ── 1. 人格反推
   console.log("\n── 人格反推 ──");
@@ -208,10 +242,8 @@ async function main(): Promise<void> {
   syncPersonaFromDisk(ID);
   console.log(`  已写 config.json / behavior.json / persona.md（并同步注册表）`);
 
-  // ── 3. 事实抽取 → memories.sqlite3
+  // ── 3. 事实抽取 → SurrealDB
   console.log("\n── 记忆抽取 ──");
-  const memory = new MemoryStore(memoryDir);
-  memory.load();
   const factsPrompt = promptOf("mira-facts.md");
   let added = 0;
   let merged = 0;
@@ -222,6 +254,7 @@ async function main(): Promise<void> {
     const payload = batch
       .map((m, j) => `${j + 1}. ${m.content}`)
       .join("\n");
+    let inputs: NewFactInput[] = [];
     try {
       const raw = await chat(
         llm,
@@ -237,23 +270,29 @@ async function main(): Promise<void> {
       const last = batch[batch.length - 1];
       const sec = last && last.atMs > 0 ? Math.floor(last.atMs / 1000) : undefined;
       if (result.facts.length > 0) {
-        const inputs: NewFactInput[] = result.facts.map((f) => ({
+        inputs = result.facts.map((f) => ({
           ...f,
           createdAt: sec,
           updatedAt: sec,
         }));
-        const r = memory.addFacts(inputs);
-        added += r.added;
-        merged += r.merged;
       }
     } catch (error) {
       failed++;
       console.error(`  批 ${i + 1}/${batches.length} 失败：${(error as Error).message.slice(0, 100)}`);
     }
+    // 抽取失败可以汇总，但持久化/CAS/不明提交结果必须立即停止，绝不自动重试。
+    if (inputs.length > 0) {
+      const result = await memory.addFacts(inputs);
+      added += result.added;
+      merged += result.merged;
+    }
     if ((i + 1) % 5 === 0 || i === batches.length - 1) {
       console.log(`  进度 ${i + 1}/${batches.length} · 新增 ${added} · 合并 ${merged} · 失败 ${failed}`);
     }
   }
+  await memory.flushEmbeddings();
+  await stagingRepository.load();
+  if (failed > 0) process.exitCode = 1;
   console.log(`  记忆抽取完成：新增 ${added} 条 · 合并 ${merged} 条 · 失败 ${failed} 批。`);
 
   // ── 4. 对话史（角色翻转：他说的话是"她"的话）

@@ -14,7 +14,6 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { DatabaseSync } from "node:sqlite";
 
 import { bigramVector, normalize, type Embedder } from "../src/embed.ts";
 import { makeRng } from "../src/rng.ts";
@@ -46,10 +45,10 @@ function cleanup(dir: string): void {
   temporaryDirs.delete(target);
 }
 
-function fresh(embedder?: Embedder, rng?: () => number): { store: MemoryStore; dir: string } {
+async function fresh(embedder?: Embedder, rng?: () => number): Promise<{ store: MemoryStore; dir: string }> {
   const dir = temporaryDir("pyg-mem-");
   const store = new MemoryStore(dir, embedder, rng);
-  store.load();
+  await store.load();
   return { store, dir };
 }
 
@@ -79,16 +78,16 @@ eq("完全不同 Jaccard = 0", jaccard(["a"], ["z"]), 0);
 
 console.log("\n── 去重：同一件事说两遍 ──");
 {
-  const { store, dir } = fresh();
-  const r1 = store.addFacts([{ text: "养了一只叫团子的猫" }]);
+  const { store, dir } = await fresh();
+  const r1 = await store.addFacts([{ text: "养了一只叫团子的猫" }]);
   eq("第一次是新增", r1, { added: 1, merged: 0 });
 
-  const r2 = store.addFacts([{ text: "养了一只叫团子的猫" }]);
+  const r2 = await store.addFacts([{ text: "养了一只叫团子的猫" }]);
   eq("完全重复才按身份去重", r2, { added: 0, merged: 1 });
   eq("合并后仍然只有一条", store.facts.length, 1);
   eq("重复提到不提升置信度", store.facts[0]?.confidence, 0.7);
 
-  const r3 = store.addFacts([{ text: "住在上海" }]);
+  const r3 = await store.addFacts([{ text: "住在上海" }]);
   eq("不同的事是新增", r3, { added: 1, merged: 0 });
   eq("两条事实", store.facts.length, 2);
   cleanup(dir);
@@ -96,12 +95,12 @@ console.log("\n── 去重：同一件事说两遍 ──");
 
 console.log("\n── 相似度不是事实身份或改口证据 ──");
 {
-  const { store, dir } = fresh();
-  store.addFacts([{ text: "我住在上海浦东" }]);
-  const near = store.addFacts([{ text: "我住在上海浦东新区" }]);
+  const { store, dir } = await fresh();
+  await store.addFacts([{ text: "我住在上海浦东" }]);
+  const near = await store.addFacts([{ text: "我住在上海浦东新区" }]);
   eq("相似文本仍是新增", near, { added: 1, merged: 0 });
   eq("高重合不自动标记 revision", store.facts[1]?.revision, 1);
-  store.addFacts([{ text: "我住在上海徐汇区" }]);
+  await store.addFacts([{ text: "我住在上海徐汇区" }]);
   eq("三条原始表述均保留", store.facts.length, 3);
   eq("低重合也不自动标记 revision", store.facts[2]?.revision, 1);
   eq("相似度不能制造冲突", store.detectConflicts(store.facts), []);
@@ -112,8 +111,8 @@ console.log("\n── 相似度不是事实身份或改口证据 ──");
 
 console.log("\n── 语义向量：存储、模型标识、全局检索 ──");
 {
-  const { store, dir } = fresh();
-  store.addFacts([
+  const { store, dir } = await fresh();
+  await store.addFacts([
     { text: "养了一只叫团子的猫", importance: 0.8 },
     { text: "住在上海", importance: 0.3 },
     { text: "最近经常失眠", importance: 0.9 },
@@ -138,14 +137,14 @@ console.log("\n── 语义向量：存储、模型标识、全局检索 ──
 
 console.log("\n── 读取只读，显式激活才记账 ──");
 {
-  const { store, dir } = fresh();
-  store.addFacts([{ text: "养了一只叫团子的猫" }]);
+  const { store, dir } = await fresh();
+  await store.addFacts([{ text: "养了一只叫团子的猫" }]);
   const now = new Date(Date.now() + 1000);
   const hits = store.retrieve("团子", 5, now);
   eq("候选检索不增加访问计数", store.facts[0]?.accessCount, 0);
-  eq("显式激活一次", store.recordActivation({ turnId: "turn-1", ids: hits.map((f) => f.id), now, mode: "recalled" }), 1);
+  eq("显式激活一次", await store.recordActivation({ turnId: "turn-1", ids: hits.map((f) => f.id), now, mode: "recalled" }), 1);
   eq("激活后访问计数 +1", store.facts[0]?.accessCount, 1);
-  eq("同轮重复激活不再记账", store.recordActivation({ turnId: "turn-1", ids: hits.map((f) => f.id), now, mode: "recalled" }), 0);
+  eq("同轮重复激活不再记账", await store.recordActivation({ turnId: "turn-1", ids: hits.map((f) => f.id), now, mode: "recalled" }), 0);
   cleanup(dir);
 }
 
@@ -153,25 +152,25 @@ console.log("\n── 读取只读，显式激活才记账 ──");
 
 console.log("\n── 遗忘 ──");
 {
-  const { store, dir } = fresh();
-  store.addFacts([{ text: "养了一只叫团子的猫" }, { text: "住在上海" }]);
+  const { store, dir } = await fresh();
+  await store.addFacts([{ text: "养了一只叫团子的猫" }, { text: "住在上海" }]);
   const id = store.facts[0]?.id ?? "";
-  eq("删除成功", store.forget(id), true);
+  eq("删除成功", await store.forget(id), true);
   eq("删完剩一条", store.facts.length, 1);
-  eq("删除不存在的返回 false", store.forget("nope"), false);
+  eq("删除不存在的返回 false", await store.forget("nope"), false);
   cleanup(dir);
 }
 
 console.log("\n── 持久化：重开还记得，向量也从库里回来 ──");
 {
-  const { store, dir } = fresh();
-  store.addFacts([
+  const { store, dir } = await fresh();
+  await store.addFacts([
     { text: "养了一只叫团子的猫", importance: 0.8 },
     { text: "住在上海", importance: 0.3 },
   ]);
 
   const reopened = new MemoryStore(dir);
-  reopened.load();
+  await reopened.load();
   eq("重开后还在", reopened.facts.length, 2);
   if (reopened.facts[0]?.text.includes("团子")) ok("内容正确");
   else bad("内容正确", String(reopened.facts[0]?.text));
@@ -184,20 +183,17 @@ console.log("\n── 持久化：重开还记得，向量也从库里回来 ─
 
 console.log("\n── 归档：旧的不重要记忆淡出但仍在 ──");
 {
-  const { store, dir } = fresh();
-  store.addFacts([{ text: "养了一只叫团子的猫", importance: 0.05 }]);
+  const { store, dir } = await fresh();
+  await store.addFacts([{ text: "养了一只叫团子的猫", importance: 0.05 }]);
   const now = new Date("2026-11-24T15:00:00Z");
 
-  // 把时间拨到 400 天前（直接改库，模拟真实老化）
-  const { DatabaseSync } = await import("node:sqlite");
-  const db = new DatabaseSync(join(dir, "memories.sqlite3"));
-  const archived_db = db.prepare("UPDATE memories SET updated_at = ? WHERE text LIKE ?");
-  archived_db.run(now.getTime() / 1000 - 400 * 86400, "%团子%");
-  db.close();
-  // 直改库后重载：生产环境是进程重启，测试里等价于重新 load()
-  store.load();
+  // Use the supported historical timestamp input; persistence is not a SQLite side channel.
+  const old = store.facts[0]!.id;
+  await store.forget(old);
+  const stamp = now.getTime() / 1000 - 400 * 86400;
+  await store.addFacts([{ text: "养了一只叫团子的猫", importance: 0.05, createdAt: stamp, updatedAt: stamp }]);
 
-  const archived = store.applyForgetting(now);
+  const archived = await store.applyForgetting(now);
   eq("归档了 1 条", archived, 1);
   eq("活跃事实数为 0", store.factCount, 0);
   eq("归档后 retrieve 不再返回", store.retrieve("团子", 5, now).length, 0);
@@ -206,7 +202,7 @@ console.log("\n── 归档：旧的不重要记忆淡出但仍在 ──");
 
 // ---------------------------------------------------------------- 迁移与降级
 
-console.log("\n── 迁移：旧 facts.jsonl 一次性进 sqlite ──");
+console.log("\n── 旧 facts.jsonl 必须显式迁移，不可自动导入或改名 ──");
 {
   const dir = temporaryDir("pyg-migrate-");
   const { writeFileSync, existsSync } = await import("node:fs");
@@ -229,95 +225,45 @@ console.log("\n── 迁移：旧 facts.jsonl 一次性进 sqlite ──");
   );
 
   const store = new MemoryStore(dir);
-  store.load();
-  eq("旧数据迁入", store.facts.length, 1);
-  eq("旧文件改名（数据不删）", existsSync(join(dir, "facts.jsonl")), false);
-  eq("改名后的备份还在", existsSync(join(dir, "facts.jsonl.migrated")), true);
-
-  // 迁移进来的行也要有向量（兜底模式同步补齐）
-  const hit = store.retrieve("团子", 5, new Date("2026-11-24T15:00:00Z"));
-  eq("迁移后的记忆可被语义检索", hit.length, 1);
+  await assert.rejects(store.load(), /migration/i);
+  eq("旧文件保持原样", existsSync(join(dir, "facts.jsonl")), true);
+  eq("不会暗中改名", existsSync(join(dir, "facts.jsonl.migrated")), false);
   cleanup(dir);
 }
 
 console.log("\n── 云端模式：写后异步补算 + 失败降级 ──");
 {
   const cloud = stubCloudEmbedder("stub-cloud-v1");
-  const { store, dir } = fresh(cloud);
+  const { store, dir } = await fresh(cloud);
 
   // 云端 embed 是异步的：addFacts 返回时行已落库但向量可能还没算完
-  const r = store.addFacts([{ text: "养了一只叫团子的猫" }, { text: "住在上海" }]);
+  const r = await store.addFacts([{ text: "养了一只叫团子的猫" }, { text: "住在上海" }]);
   eq("云端模式写入不阻塞", r, { added: 2, merged: 0 });
 
   // flushEmbeddings 等补算落地
   await store.flushEmbeddings();
 
   const reopened = new MemoryStore(dir, cloud);
-  reopened.load();
+  await reopened.load();
   const hit = reopened.retrieve("团子", 1, new Date("2026-11-24T15:00:00Z"));
   eq("补算后语义检索生效", hit[0]?.text.includes("团子"), true);
 
   // 换模型 = 换向量空间：重开时旧模型向量全部重算成新模型
   const cloud2 = stubCloudEmbedder("stub-cloud-v2");
   const swapped = new MemoryStore(dir, cloud2);
-  swapped.load();
+  await swapped.load();
   await swapped.flushEmbeddings();
   const hit2 = swapped.retrieve("团子", 1, new Date("2026-11-24T15:00:00Z"));
   eq("换模型后自动重算并仍可检索", hit2[0]?.text.includes("团子"), true);
   cleanup(dir);
 }
 
-// ---------------------------------------------------------------- 旧库升级
-
-console.log("\n── 旧库升级：无 meta/group_id 列的老表必须能启动 ──");
-{
-  const dir = temporaryDir("pyg-mem-");
-  // 模拟部署前的老 schema（图像记忆上线前的表结构，没有 meta / group_id）
-  const legacy = new DatabaseSync(join(dir, "memories.sqlite3"));
-  legacy.exec(`
-CREATE TABLE memories (
-  id TEXT PRIMARY KEY,
-  kind TEXT NOT NULL DEFAULT 'fact',
-  text TEXT NOT NULL,
-  embedding BLOB,
-  embedding_model TEXT,
-  strength REAL NOT NULL DEFAULT 1,
-  importance REAL NOT NULL DEFAULT 0.5,
-  confidence REAL NOT NULL DEFAULT 0.7,
-  valence REAL,
-  intensity REAL,
-  keywords TEXT NOT NULL DEFAULT '[]',
-  source TEXT NOT NULL DEFAULT 'user',
-  revision INTEGER NOT NULL DEFAULT 1,
-  superseded_by TEXT,
-  archived_at REAL,
-  created_at REAL NOT NULL,
-  updated_at REAL NOT NULL,
-  last_accessed_at REAL,
-  access_count INTEGER NOT NULL DEFAULT 0
-);
-`);
-  legacy
-    .prepare("INSERT INTO memories (id, kind, text, created_at, updated_at) VALUES (?, ?, ?, ?, ?)")
-    .run("old-1", "fact", "养了一只叫团子的猫", 1, 1);
-  legacy.close();
-
-  const store = new MemoryStore(dir);
-  store.load(); // ★ 回归守卫：这里曾抛 no such column: group_id（索引先于 ALTER 执行）
-  eq("旧库能正常打开", store.facts.length, 1);
-  eq("旧数据还在", store.facts[0]?.text, "养了一只叫团子的猫");
-  const id = store.addImageMemory({
-    caption: "他给我看过一张照片，一只猫蹲在阳台",
-    concepts: [{ text: "猫" }],
-  });
-  eq("升级后能写图像记忆", store.recallImage(id).main !== null, true);
-  cleanup(dir);
-}
+// SQLite import/schema-upgrade coverage now belongs to the explicit migration tests.
 
 console.log("\n── 图像记忆：主行 + 概念行、回想聚合、参与检索 ──");
 {
-  const { store, dir } = fresh();
-  const id = store.addImageMemory({
+  const { store, dir } = await fresh();
+  const id = await store.addImageMemory({
     caption: "他给我看过一张照片，橘猫蹲在窗台上",
     concepts: [{ text: "橘猫" }, { text: "窗台" }, { text: "夕阳" }],
     meta: { mood: "安静" },
@@ -329,7 +275,7 @@ console.log("\n── 图像记忆：主行 + 概念行、回想聚合、参与�
   eq("meta 可读回", recall.meta?.["mood"], "安静");
 
   // 图像主行参与检索（与文字事实同池）
-  store.addFacts([{ text: "他最近在练吉他" }]);
+  await store.addFacts([{ text: "他最近在练吉他" }]);
   const imgHit = store.retrieve("橘猫蹲在窗台", 3, new Date("2026-11-24T15:00:00Z"));
   eq("图记忆可被语义检索", imgHit.some((f) => f.id === id), true);
   // 概念行不单独出池
@@ -337,12 +283,12 @@ console.log("\n── 图像记忆：主行 + 概念行、回想聚合、参与�
 
   // 遗忘覆盖新 kind：细节行 importance 低 → 先归档；主行后归档。
   // 归档阈值 strength <0.02：7 天半衰期细节约 40 天，30 天主行约 170 天。
-  store.applyForgetting(new Date(Date.now() + 60 * 86_400_000));
+  await store.applyForgetting(new Date(Date.now() + 60 * 86_400_000));
   const recall2 = store.recallImage(id);
   eq("细节先忘（回想剩 0/3 条概念）", recall2.details.length, 0);
   eq("主行还在（核心后忘）", recall2.main !== null, true);
   // 再往后：主行也归档 = 她彻底忘了这张图
-  store.applyForgetting(new Date(Date.now() + 330 * 86_400_000));
+  await store.applyForgetting(new Date(Date.now() + 330 * 86_400_000));
   eq("主行最终也归档", store.recallImage(id).main, null);
   cleanup(dir);
 }
@@ -351,16 +297,16 @@ console.log("\n── 图像记忆：主行 + 概念行、回想聚合、参与�
 
 console.log("\n── 联觉：文字事实 ↔ 图像记忆自动关联 ──");
 {
-  const { store, dir } = fresh();
+  const { store, dir } = await fresh();
   // 图先来（此时还没有相关事实 → 0 条链接）
-  const imgId = store.addImageMemory({
+  const imgId = await store.addImageMemory({
     caption: "他给我看过一张照片，一只猫蹲在阳台",
     concepts: [{ text: "猫" }, { text: "阳台" }],
   });
   eq("没有事实时不产生链接", store.linkCount, 0);
 
   // 相关事实落库 → 自动链接（降级路径 Jaccard ≥ LINK_JAC）
-  store.addFacts([{ text: "一只猫蹲在阳台" }, { text: "他喜欢上海外滩的夜景" }]);
+  await store.addFacts([{ text: "一只猫蹲在阳台" }, { text: "他喜欢上海外滩的夜景" }]);
   eq("相关事实自动链接到图", store.linkCount, 1);
 
   const assoc = store.associationsOf([imgId]).get(imgId) ?? [];
@@ -369,7 +315,7 @@ console.log("\n── 联觉：文字事实 ↔ 图像记忆自动关联 ──"
   eq("不相关的事实不链接", assoc.some((a) => a.text.includes("外滩")), false);
 
   // 反向：新图落库自动链到已有事实
-  const img2 = store.addImageMemory({
+  const img2 = await store.addImageMemory({
     caption: "他给我看过一张照片，上海外滩的夜景",
     concepts: [{ text: "外滩" }],
   });
@@ -384,7 +330,7 @@ console.log("\n── 联觉：文字事实 ↔ 图像记忆自动关联 ──"
   eq("联想的图是阳台那张", factAssoc[0]?.kind, "image");
 
   // 归档后的图不再"闪过"（她忘了的，不联想）
-  store.applyForgetting(new Date(Date.now() + 330 * 86_400_000));
+  await store.applyForgetting(new Date(Date.now() + 330 * 86_400_000));
   eq("归档后联想消失", (store.associationsOf([factId]).get(factId) ?? []).length, 0);
   cleanup(dir);
 }
@@ -393,14 +339,14 @@ console.log("\n── 联觉：文字事实 ↔ 图像记忆自动关联 ──"
 
 console.log("\n── 要素级：addImageElements / searchElements ──");
 {
-  const { store, dir } = fresh();
-  const imgId = store.addImageMemory({
+  const { store, dir } = await fresh();
+  const imgId = await store.addImageMemory({
     caption: "他给我看过一张照片，一只猫蹲在阳台",
     concepts: [{ text: "猫" }],
   });
   const vecCat = bigramVector("img:cat-crop");
   const vecPlant = bigramVector("img:plant-crop");
-  const n = store.addImageElements(imgId, [
+  const n = await store.addImageElements(imgId, [
     { label: "猫", box: [100, 200, 500, 600], weight: 0.8, vec: vecCat },
     { label: "绿萝", box: [700, 700, 900, 900], weight: 0.3, vec: vecPlant },
   ]);
@@ -422,7 +368,7 @@ console.log("\n── 要素级：addImageElements / searchElements ──");
   eq("要素 box 正确", JSON.stringify(recall.elements?.[0]?.box), JSON.stringify([100, 200, 500, 600]));
 
   // 遗忘覆盖要素行：主行归档后要素查不到
-  store.applyForgetting(new Date(Date.now() + 330 * 86_400_000));
+  await store.applyForgetting(new Date(Date.now() + 330 * 86_400_000));
   eq("主行归档后要素查不到", store.searchElements(vecCat, 5).length, 0);
   cleanup(dir);
 }
@@ -433,15 +379,15 @@ console.log("\n── 印象动力学：艾宾浩斯衰减与回忆强化 ──
   eq("半衰期分档：普通 30 天", halfLifeDays(0.5), 30);
   eq("半衰期分档：琐碎 7 天", halfLifeDays(0.1), 7);
 
-  const { store, dir } = fresh();
+  const { store, dir } = await fresh();
   const now = new Date("2026-11-24T15:00:00Z");
   const createdAt = now.getTime() / 1000 - 60 * 86400;
-  store.addFacts([{ text: "养了一只叫团子的猫", importance: 0.5, createdAt, updatedAt: createdAt }]);
+  await store.addFacts([{ text: "养了一只叫团子的猫", importance: 0.5, createdAt, updatedAt: createdAt }]);
   const id = store.facts[0]?.id ?? "";
   eq("两个真实半衰期后剩四分之一", store.strengthOf(id, now), 0.25);
   store.retrieve("团子", 5, now);
   eq("候选读取不改变印象分", store.strengthOf(id, now), 0.25);
-  store.recordActivation({ turnId: "spaced-recall", ids: [id], now, mode: "recalled" });
+  await store.recordActivation({ turnId: "spaced-recall", ids: [id], now, mode: "recalled" });
   const boosted = store.strengthOf(id, now) ?? -1;
   eq("显式回忆强化 +0.08", boosted, 0.33);
   eq("有效间隔回忆增长稳定性", (store.facts[0]?.stability ?? 0) > 30, true);
@@ -451,9 +397,9 @@ console.log("\n── 印象动力学：艾宾浩斯衰减与回忆强化 ──
 
 console.log("\n── 不把相似表述拼接成新的事实 ──");
 {
-  const { store, dir } = fresh();
-  store.addFacts([{ text: "养了一只叫团子的猫" }]);
-  const r = store.addFacts([{ text: "养了一只叫团子的猫的" }]);
+  const { store, dir } = await fresh();
+  await store.addFacts([{ text: "养了一只叫团子的猫" }]);
+  const r = await store.addFacts([{ text: "养了一只叫团子的猫的" }]);
   eq("高度重合但不相同 → 新增", r, { added: 1, merged: 0 });
   eq("原表述不被覆盖", store.facts[0]?.text, "养了一只叫团子的猫");
   eq("新表述单独保留", store.facts[1]?.text, "养了一只叫团子的猫的");
@@ -485,13 +431,13 @@ console.log("\n── 联想扩散：1~2 跳、概率采样、印象分加权 �
     },
   };
 
-  const { store, dir } = fresh(embedder, makeRng(42));
-  store.addFacts([
+  const { store, dir } = await fresh(embedder, makeRng(42));
+  await store.addFacts([
     { text: "他经常戴耳机听歌" },
     { text: "他买了降噪耳机" },
     { text: "无关的事" },
   ]);
-  store.addImageMemory({ caption: "一张自拍，脖子上挂着耳机", vImage: normalize(new Float32Array(space["一张自拍，脖子上挂着耳机"])) });
+  await store.addImageMemory({ caption: "一张自拍，脖子上挂着耳机", vImage: normalize(new Float32Array(space["一张自拍，脖子上挂着耳机"])) });
   await store.flushEmbeddings();
 
   const now = new Date("2026-11-24T15:00:00Z");
@@ -509,13 +455,8 @@ console.log("\n── 联想扩散：1~2 跳、概率采样、印象分加权 �
   const imgId = related[0]?.id ?? "";
   eq("扩散读取不改变印象分", store.strengthOf(imgId, now), 1);
   store.recallImage(imgId);
-  const db = new DatabaseSync(join(dir, "memories.sqlite3"), { readOnly: true });
-  const acc = db.prepare("SELECT access_count FROM memories WHERE id = ?").get(imgId) as
-    | { access_count: number }
-    | undefined;
-  db.close();
-  eq("扩散和图像预览不增加访问计数", acc?.access_count, 0);
-  store.recordActivation({ turnId: "associated-image", ids: [imgId], now: new Date(Date.now() + 1000), mode: "associated" });
+  eq("扩散和图像预览不增加访问计数", store.recallImage(imgId).main?.accessCount, 0);
+  await store.recordActivation({ turnId: "associated-image", ids: [imgId], now: new Date(Date.now() + 1000), mode: "associated" });
   eq("显式联想激活后访问计数 +1", store.recallImage(imgId).main?.accessCount, 1);
   cleanup(dir);
 }
@@ -524,10 +465,10 @@ console.log("\n── 联想扩散：1~2 跳、概率采样、印象分加权 �
 
 console.log("\n── 浏览见闻：低置信度、跨来源不合并、独立检索 ──");
 {
-  const { store, dir } = fresh();
+  const { store, dir } = await fresh();
 
   // 1. 写入时夹进低档区间，source 标记 browse
-  const r = store.addFacts([
+  const r = await store.addFacts([
     { text: "最近有款新游戏PV大家都在讨论", confidence: 0.99, importance: 0.9, source: "browse" },
   ]);
   eq("browse 来源正常落库", r, { added: 1, merged: 0 });
@@ -537,13 +478,13 @@ console.log("\n── 浏览见闻：低置信度、跨来源不合并、独立�
   eq("source 标记 browse", b?.source, "browse");
 
   // 2. 跨来源不合并：一模一样的话，用户事实和浏览事实是两件事
-  store.addFacts([{ text: "最近在学吉他" }]);
-  const cross = store.addFacts([{ text: "最近在学吉他", source: "browse" }]);
+  await store.addFacts([{ text: "最近在学吉他" }]);
+  const cross = await store.addFacts([{ text: "最近在学吉他", source: "browse" }]);
   eq("跨来源不合并（新增）", cross, { added: 1, merged: 0 });
   eq("库里两条同名事实共存", store.facts.length, 3);
 
   // 3. browse → browse 重复合并，置信度封顶 0.6
-  const again = store.addFacts([
+  const again = await store.addFacts([
     { text: "最近有款新游戏PV大家都在讨论", confidence: 0.6, source: "browse" },
   ]);
   eq("browse 内重复合并", again, { added: 0, merged: 1 });
