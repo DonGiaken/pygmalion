@@ -8,6 +8,7 @@
     "chat": "node --env-file=.env --experimental-strip-types src/index.ts",
     "new-persona": "node --experimental-strip-types src/new-persona.ts",
     "typecheck": "tsc --noEmit",
+    "test:memory": "node --no-warnings --experimental-strip-types scripts/test-memory-suite.ts",
     "web": "node --env-file=.env --experimental-strip-types src/server.ts",
     "mira": "node --experimental-strip-types scripts/mira.ts",
     "chatlog": "node --no-warnings --experimental-strip-types scripts/chatlog.ts",

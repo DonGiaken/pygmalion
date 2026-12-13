@@ -41,6 +41,37 @@ function withSubject(text: string): string {
   return `他${trimmed}`;
 }
 
+interface MemoryHint {
+  id: string;
+  text: string;
+  kind: string;
+  strength: number;
+  binding?: Fact["binding"];
+  source?: string;
+}
+
+/** 新记忆不靠代词认领主体；认识边界也必须随正文一起给模型。 */
+function memoryText(fact: { text: string; binding?: Fact["binding"]; source?: string }): string {
+  if (!fact.binding) {
+    const text = fact.source === "browse" ? fact.text : withSubject(fact.text);
+    return fact.source === "inference" ? `${text}（inferred · 旧推断，未核实）` : text;
+  }
+  const boundaries = {
+    reported: "reported · 对方陈述，未独立核实",
+    observed: "observed · 观察所得，不等于已确认解释",
+    inferred: "inferred · 推断，未核实",
+    generated: "generated · 模型生成，不是用户证实的事实或共同经历",
+  };
+  const subject = fact.binding.subjectIds.length === 0 ? "；主体未确认，不要自行认领为用户或自己" : "";
+  return `${fact.text.trim()}（${boundaries[fact.binding.epistemic]}${subject}）`;
+}
+
+/** 仅报告本次实际放进资料块的记忆；调用方决定生成成功后是否写回激活。 */
+export interface MemorySelection {
+  directIds: string[];
+  associatedIds: string[];
+}
+
 export interface LoadedPersona {
   config: PersonaConfig;
   personaText: string;
@@ -153,12 +184,12 @@ export function buildMemoryBlock(
   facts: readonly Fact[],
   conflicts: ReadonlyArray<[Fact, Fact]>,
   now: Date,
-  hints?: ReadonlyMap<string, Array<{ id: string; text: string; kind: string; strength: number }>>,
+  hints?: ReadonlyMap<string, readonly MemoryHint[]>,
   related?: readonly Fact[],
 ): string {
   if (facts.length === 0) {
     return [
-      "## 你记得的关于他的事",
+      "## 你此刻想起的事",
       "",
       "（还不多。不要假装记得什么。）",
     ].join("\n");
@@ -169,27 +200,29 @@ export function buildMemoryBlock(
     const when =
       age < 1 ? "今天" : age < 3 ? "前几天" : age < 30 ? `${Math.round(age)} 天前` : `${Math.round(age / 30)} 个月前`;
     const unsure = fact.confidence < 0.6 ? "（不太确定）" : "";
-    const base = `- ${withSubject(fact.text)}${unsure} — ${when}`;
+    const base = `- ${memoryText(fact)}${unsure} — ${when}`;
     // 联觉（docs/feature-image-memory.md §10）：说到事 → 闪过图，想到图 → 带出事。
     const linkLines = (hints?.get(fact.id) ?? []).map((h) => {
+      if (h.binding) return `    ↳ 顺带想起：${memoryText(h)}`;
       if (h.kind === "image") {
         const subject = h.text
           .replace(/^他给我看过一张照片[，,]\s*/, "")
           .trim();
         return `    ↳ 眼前闪过他给你看过的一张照片：${subject}`;
       }
-      return `    ↳ 顺带想起：${withSubject(h.text)}`;
+      return `    ↳ 顺带想起：${memoryText(h)}`;
     });
     return [base, ...linkLines].join("\n");
   });
 
   const blocks = [
-    "## 你记得的关于他的事",
+    "## 你此刻想起的事",
     "",
     ...lines,
     "",
-    "★ 上面每一条都是**关于他**的，不是关于你的。",
-    "  提他说过的事时，把主语归到他；不要把他做过的事说成你做的。",
+    "★ 按每条的来源、主体和认识边界理解，不要把第三人的经历认作用户或自己的。",
+    "  reported 只是对方的陈述；inferred 是推断；generated 是模型生成，不能当作用户事实。",
+    "  没有绑定信息的旧记录沿用旧主语，仍须谨慎，不要据此编造共同经历。",
     "",
     "这些是**你的记忆**，不是需要复述的清单。",
     "自然的时候可以提，不要一条条念出来，也不要每次都提。",
@@ -206,7 +239,7 @@ export function buildMemoryBlock(
       "",
       "★ 你对下面这几件事的记忆**可能对不上**。如果需要，可以问一下，不要自己改口：",
       ...conflicts.map(
-        ([a, b]) => `- 「${a.text}」 vs 「${b.text}」`,
+        ([a, b]) => `- 「${memoryText(a)}」 vs 「${memoryText(b)}」`,
       ),
     );
   }
@@ -217,6 +250,7 @@ export function buildMemoryBlock(
     const lines = related
       .filter((r) => !seen.has(r.id))
       .map((r) => {
+        if (r.binding) return `- 顺带想起：${memoryText(r)}`;
         if (r.kind === "image") {
           const subject = r.text.replace(/^他给我看过一张照片[，,]\s*/, "").trim();
           return `- 眼前闪过他给你看过的一张照片：${subject}`;
@@ -225,7 +259,7 @@ export function buildMemoryBlock(
         if (r.source === "browse") {
           return `- 顺带想起（在外面刷到的）：${r.text}`;
         }
-        return `- 顺带想起：${withSubject(r.text)}`;
+        return `- 顺带想起：${memoryText(r)}`;
       });
     if (lines.length > 0) {
       blocks.push(
@@ -245,7 +279,7 @@ export function buildMemoryBlock(
 /**
  * 浏览见闻块 —— 她在外面刷到、留下来的**低置信度记忆**。
  *
- * ★ 与"关于他的事"分开渲染（2026-12 用户拍板"浏览也要有记忆"）：
+ * ★ 外部浏览与用户陈述分开渲染，保留来源及认识边界：
  *   不补「他」主语、不参与改口检测，明确标注不是关于他、也不是亲身经历。
  *   细节记不清，只记得大概 —— 与印象层同一口径。
  */
@@ -256,7 +290,7 @@ export function buildBrowseBlock(facts: readonly Fact[], now: Date): string {
     const when =
       age < 1 ? "今天" : age < 3 ? "前几天" : age < 30 ? `${Math.round(age)} 天前` : `${Math.round(age / 30)} 个月前`;
     const unsure = fact.confidence < 0.5 ? "（也不太确定）" : "";
-    return `- ${fact.text}${unsure} — ${when}`;
+    return `- ${fact.binding ? memoryText(fact) : fact.text}${unsure} — ${when}`;
   });
   return [
     "## 你在外面知道的事",
@@ -274,6 +308,12 @@ export interface PromptContext {
   personaId: string;
   baseline: string;
   memory: MemoryStore;
+  /** 人格 + conversation 的隔离域；未传时仅使用该人格的 local 域。 */
+  scopeId?: string;
+  /** 仅当前单联系人产品的迁移兼容 opt-in，不适用于未来多联系人。默认不召回旧记录。 */
+  includeLegacyMemory?: boolean;
+  /** 纯读组装的输出；不能在这里强化记忆。 */
+  memorySelection?: MemorySelection;
   affect: Affect;
   /** 当前用户输入，用于检索 */
   query: string;
@@ -388,9 +428,15 @@ export function nowLine(now: Date): string {
 export function buildContextPrompt(context: PromptContext): string {
   const { persona, memory, affect, query, now } = context;
 
-  let facts = memory.retrieve(query, 12, now, { sources: ["user", "inference"] });
-  // ★ 浏览见闻单独召回（低置信度、独立分组渲染），不与"关于他的事"抢名额
-  const browseFacts = memory.retrieve(query, 4, now, { sources: ["browse"] });
+  const recallOptions = {
+    scopeId: context.scopeId ?? `${context.personaId}:local`,
+    includeLegacy: context.includeLegacyMemory === true,
+  };
+  const personalOptions = { ...recallOptions, sources: ["user", "inference"] };
+  // 组装只读候选；同一过滤域也传给关联查询，不能从邻居绕过来源/作用域限制。
+  let facts = memory.retrieve(query, 12, now, personalOptions);
+  // ★ 浏览见闻单独召回（低置信度、独立分组渲染），不与用户记忆抢名额
+  const browseFacts = memory.retrieve(query, 4, now, { ...recallOptions, sources: ["browse"] });
   // ★ 主动搭话时打散顺序：列表顺序就是权重，固定顺序会让她每次都挑同一条说
   //   （实测 6 次里 4 次都在问同一个话题）
   if (context.proactive && facts.length > 1) {
@@ -398,11 +444,12 @@ export function buildContextPrompt(context: PromptContext): string {
   }
   const conflicts = memory.detectConflicts(facts);
   // 联觉：检索到的记忆（含图像行）各带哪几条"眼前闪过 / 顺带想起"
-  const hints = memory.associationsOf(facts.map((f) => f.id));
+  const hints = memory.associationsOf(facts.map((f) => f.id), personalOptions);
   // 语义扩散（1~2 跳，概率）：印象分越高越容易被带出来
   const related = memory.spread(
     facts.map((f) => f.id),
     now,
+    personalOptions,
   );
 
   const blocks: string[] = [
@@ -418,7 +465,7 @@ export function buildContextPrompt(context: PromptContext): string {
   // ★ 时间问题：把要说的那句话原样写好，让她照抄。
   //   只给时间戳她抄不对（实测：22:37 回成十点二十三/十点四十一）；
   //   给一句完整的话让她原样说，才对。
-  if (asksTime(query)) {
+  if (!context.proactive && asksTime(query)) {
     blocks.push(
       `他问的是时间。这一轮你的回复就写这一句，一个字都不改：`,
       `${timeWords(now)}。`,
@@ -431,6 +478,19 @@ export function buildContextPrompt(context: PromptContext): string {
   const browseBlock = buildBrowseBlock(browseFacts, now);
   if (browseBlock) {
     blocks.push("", "---", "", browseBlock);
+  }
+
+  if (context.memorySelection) {
+    const direct = new Set([...facts, ...browseFacts].map((f) => f.id));
+    // buildMemoryBlock 在没有直接命中时不渲染联想；只收实际展示的 id。
+    const associated = facts.length > 0
+      ? new Set([
+          ...facts.flatMap((f) => (hints.get(f.id) ?? []).map((h) => h.id)),
+          ...related.map((f) => f.id),
+        ].filter((id) => !direct.has(id)))
+      : new Set<string>();
+    context.memorySelection.directIds = [...direct];
+    context.memorySelection.associatedIds = [...associated];
   }
 
   blocks.push("", "---", "", buildStateBlock(persona.config, affect, now));
@@ -458,10 +518,11 @@ export function buildContextPrompt(context: PromptContext): string {
       "",
       "# 关于记忆",
       "",
-      `你只看得到最近 ${context.recentTurns ?? "十几"} 轮对话。更早的事你**不记得**。`,
+      `你直接看得到最近 ${context.recentTurns ?? "十几"} 轮对话原文；更早的事仍可能通过上面的自动记忆想起。`,
+      "自动记忆是带来源和不确定性的摘要，不等于聊天原文，也不保证完整。",
       "",
-      "所以：他问起以前的事、或者你不确定某件事有没有发生过时，",
-      "**去翻记录**（调用 recall），不要凭印象回答。",
+      "他问起具体说法、先后顺序，或你不确定某件事有没有发生过时，",
+      "**去翻记录**（调用 recall）核对原文，不要把自动记忆当逐字记录。",
       "**尤其不要直接说「没提过」「没说过」** —— 那可能只是你没看见。",
       "翻完再回答：找到了就说，翻不到就说记不清。",
     );

@@ -21,14 +21,14 @@ import { join } from "node:path";
 import { parseJsonLoose } from "./extract.ts";
 import { addImpression } from "./impression.ts";
 import { chat, traceEvent, type LlmConfig } from "./llm.ts";
-import { BROWSE_CONF_RANGE, BROWSE_IMP_RANGE, type MemoryStore } from "./memory.ts";
+import { BROWSE_CONF_RANGE, BROWSE_IMP_RANGE, type MemoryStore, type MemoryWriteContext } from "./memory.ts";
 import { PROJECT_ROOT } from "./paths.ts";
 import { nowLine } from "./prompt.ts";
 import { fetchBilibili } from "./social.ts";
 import { energyAt } from "./state.ts";
 import type { PersonaConfig } from "./types.ts";
 
-/** 每个时刻最多看多少条（用户拍板：多点） */
+/** 每个时刻最多看多少条；当前工程预算，可另行调整。 */
 const BROWSE_LIMIT = Number(process.env["PYGMALION_BROWSE_LIMIT"] ?? 10);
 /** 每个时刻最多留多少条印象 */
 const MAX_IMPRESSIONS = 3;
@@ -110,7 +110,7 @@ export function coerceBrowseImpressions(
 /**
  * 把 LLM 输出的浏览记忆归一化（防御：坏输出 = 空）。
  *
- * ★ 2026-12 用户拍板"浏览也要有记忆"：刷到的东西落进 facts 层，
+ * ★ 浏览摘要可进入记忆表征层，但必须标注来源与未核实状态；
  *   但 confidence / importance 永远夹在低档（BROWSE_*_RANGE），
  *   与"用户说过的"权重隔离。落库时 memory.addFacts 还会再夹一次。
  */
@@ -162,6 +162,7 @@ export async function browseOnce(
   dir: string,
   config: PersonaConfig,
   now: Date,
+  context?: MemoryWriteContext,
 ): Promise<BrowseResult> {
   const gate = shouldBrowse(dir, config, now);
   if (!gate.should) return { fetched: 0, kept: 0, memorized: 0, skippedReason: gate.reason };
@@ -213,6 +214,7 @@ export async function browseOnce(
         importance: m.importance,
         source: "browse" as const,
       })),
+      context,
     );
   }
 

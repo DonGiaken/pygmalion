@@ -25,6 +25,10 @@ export type {
  * ★ 这是"快变量"，可自动写回。见 docs/spec-subject.md §1.4
  */
 export interface Fact {
+  /** 可变半衰期（天），回忆稳定性不等于真实性。 */
+  stability?: number;
+  /** 有明确来源的新记录；旧记录缺失，不伪造身份或证据。 */
+  binding?: import("./memory/model.ts").MemoryBinding;
   id: string;
   /** 记忆种类：fact 文字事实 / image 图像主行 / image-detail 概念 / image-element 要素 */
   kind?: string;

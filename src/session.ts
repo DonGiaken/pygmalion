@@ -11,6 +11,7 @@
  *   - 主动搭话的判断
  */
 
+import { randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
@@ -60,6 +61,7 @@ import {
   type Mind,
 } from "./mind.ts";
 import { MemoryStore } from "./memory.ts";
+import type { MemoryWriteContext } from "./memory/model.ts";
 import { PROJECT_ROOT, personaDir, personaMemoryDir } from "./paths.ts";
 import {
   buildContextPrompt,
@@ -69,6 +71,7 @@ import {
   nowLine,
   pureTimeAnswer,
   type LoadedPersona,
+  type MemorySelection,
 } from "./prompt.ts";
 import { rngFromEnv } from "./rng.ts";
 import { describeEnergy, energyAt } from "./state.ts";
@@ -114,6 +117,18 @@ export function trimWindow(messages: ChatMessage[], maxRounds: number): ChatMess
 
 /** 每多少轮用户发言重算一次她的自我描述（网页版不会"退出"，所以不能只靠 shutdown） */
 const NARRATIVE_EVERY_TURNS = 10;
+
+interface RespondOptions {
+  messageId?: string | null;
+  logUserMessage?: boolean;
+  /** 这一条用户消息入聊天库的时间戳；recall 只翻比它更早的记录 */
+  recallBeforeAt?: number;
+  /**
+   * 记忆抽取的输入（发图轮用）：caption 已作为图像记忆落库，这里只抽用户附带的话。
+   * 空字符串 = 没有要抽的文字；不传 = 沿用 userText。
+   */
+  extractInput?: string;
+}
 
 /**
  * 把模型输出切成多条消息。
@@ -268,6 +283,12 @@ export class Session {
   private participantNames = new Map<string, string>();
   private selfParticipantId: string | null = null;
   private userParticipantId: string | null = null;
+  /** 发送层已保存、尚未轮到 respond 的消息；按真实记录 id 复用，不再双写。 */
+  private pendingUserMessages = new Map<string, Message>();
+  /** 后台记忆抽取等写回必须被 flush/shutdown 等到。 */
+  private pendingTasks = new Set<Promise<void>>();
+  /** 仅当前单联系人产品的旧记忆迁移 opt-in；未来多联系人必须关闭或显式迁移。 */
+  private includeLegacyMemory = false;
 
   constructor(
     personaId: string,
@@ -278,6 +299,8 @@ export class Session {
       selfParticipantId: string;
       userParticipantId: string;
       participantNames: Map<string, string>;
+      /** 当前单联系人旧记录兼容；未来多联系人不能沿用。 */
+      includeLegacyMemory?: boolean;
     },
     /**
      * 记忆目录覆盖 —— 「像」用：
@@ -306,6 +329,15 @@ export class Session {
         /* 打不开就算了，不能因为记录功能拖垮对话 */
       }
     }
+    // 当前产品只有一位人类联系人：显式兼容没有 scope 的旧记录。
+    // 这不是多联系人隔离方案；未来增加联系人时必须禁用并迁移 legacy。
+    const singleContact = this.chatlog === null || (
+      this.participantNames.size === 2 &&
+      this.selfParticipantId !== this.userParticipantId &&
+      this.participantNames.has(this.selfParticipantId ?? "") &&
+      this.participantNames.has(this.userParticipantId ?? "")
+    );
+    this.includeLegacyMemory = singleContact && (chatlogOptions?.includeLegacyMemory ?? true);
     this.baseline = loadExpressionBaseline();
 
     this.memoryDir = memoryDirOverride ?? personaMemoryDir(personaId);
@@ -401,7 +433,10 @@ export class Session {
     source: string;
   }> {
     // ★ 面板要能看到全部记忆（含浏览见闻），单独列出 source 便于区分
-    return this.memory.topByImportance(50, ["user", "inference", "browse"]).map((fact) => ({
+    return this.memory.topByImportance(50, ["user", "inference", "browse"], {
+      scopeId: this.memoryScopeId,
+      includeLegacy: this.includeLegacyMemory,
+    }).map((fact) => ({
       id: fact.id,
       text: fact.text,
       confidence: fact.confidence,
@@ -440,15 +475,97 @@ export class Session {
 
   // ------------------------------------------------------------ 抽取
 
+  private get memoryScopeId(): string {
+    return `${this.personaId}:${this.chatlogConversationId ?? "local"}`;
+  }
+
+  /** 在抽取前保存/复用原始消息，所有重试共享同一 evidence / episode。 */
+  private userMemoryContext(
+    text: string,
+    options: { messageId?: string | null; logUserMessage?: boolean; recallBeforeAt?: number },
+    now: Date,
+  ): MemoryWriteContext {
+    let message: Message | null = null;
+    if (options.messageId) {
+      message = this.pendingUserMessages.get(options.messageId) ?? null;
+      if (!message && this.chatlog) {
+        try {
+          message = this.chatlog.getMessage(options.messageId);
+        } catch {
+          /* 记录库故障时仍保留本轮稳定 id，但不伪造已持久化的 sourceRef。 */
+        }
+      }
+    } else if (options.logUserMessage === false) {
+      // 老发送层可能没传服务端生成的 id；只复用已排队的真实消息。
+      message = [...this.pendingUserMessages.values()].find((m) =>
+        m.content === text && (options.recallBeforeAt === undefined || m.createdAt === options.recallBeforeAt),
+      ) ?? null;
+    }
+    if (message && (message.conversationId !== this.chatlogConversationId || message.senderId !== this.userParticipantId)) {
+      message = null;
+    }
+    if (!message && options.logUserMessage !== false) {
+      message = this.logToChatLog(text, true, options.messageId ?? randomUUID());
+    }
+    if (message) this.pendingUserMessages.delete(message.id);
+    const messageId = message?.id ?? options.messageId ?? randomUUID();
+    const scopeId = this.memoryScopeId;
+    const participantIds = [...new Set([this.selfParticipantId, this.userParticipantId]
+      .filter((id): id is string => id !== null))];
+    return {
+      evidence: {
+        id: `${scopeId}:message:${messageId}:user`,
+        scopeId,
+        observerId: this.personaId,
+        participantIds,
+        modality: "text",
+        source: "user",
+        sourceRef: message?.id ?? null,
+        occurredAt: (message?.createdAt ?? now.getTime()) / 1000,
+      },
+      episodeId: `${scopeId}:turn:${messageId}`,
+      // 对方可能说的是第三人；不能把整轮事实盲目认领给发送者。
+      subjectIds: [],
+      representation: "semantic",
+      epistemic: "reported",
+    };
+  }
+
+  private trackTask(task: Promise<unknown>): void {
+    const tracked = task.then(() => {}, () => {
+      traceEvent("background-task-failed", {});
+    });
+    this.pendingTasks.add(tracked);
+    void tracked.then(() => this.pendingTasks.delete(tracked));
+  }
+
+  private activateMemory(selection: MemorySelection, turnId: string, now: Date, scopeId: string): void {
+    try {
+      const context = { turnId, now, scopeId, includeLegacy: this.includeLegacyMemory };
+      // 注入上下文只证明被注意，不声称模型真的复述/确认过事实。
+      this.memory.recordActivation({ ...context, ids: selection.directIds, mode: "attended" });
+      this.memory.recordActivation({ ...context, ids: selection.associatedIds, mode: "associated" });
+    } catch {
+      traceEvent("memory-activation-failed", {});
+    }
+  }
+
   /**
    * 近期记忆的关键词 —— "记忆 → 行为"通道的输入。
    *
    * ★ 只取最重要的 12 条事实的关键词：记忆很大，行为调节只该看
    *   她现在最上心的那部分（和窗口/检索的取舍同一个道理）。
    */
+  private scopedTopFacts(limit: number) {
+    return this.memory.topByImportance(limit, ["user", "inference"], {
+      scopeId: this.memoryScopeId,
+      includeLegacy: this.includeLegacyMemory,
+    });
+  }
+
   private memoryTopicsForSignals(): Set<string> {
     const topics = new Set<string>();
-    for (const fact of this.memory.topByImportance(12)) {
+    for (const fact of this.scopedTopFacts(12)) {
       for (const kw of fact.keywords ?? []) {
         if (kw.trim()) topics.add(kw.trim());
       }
@@ -528,15 +645,25 @@ export class Session {
     })();
   }
 
-  /**
-   * 排空在途任务（兼容旧调用方）。
-   *
-   * ★ 2026-12 两阶段流水线改造后，记忆抽取在回复**之前**同步完成，
-   *   不再有后台抽取链；余念生成是即发即弃，不需要等。
-   *   保留这个方法是为了 shutdown / 旧调用方不破。
-   */
+  private async flushMemoryProjection(): Promise<void> {
+    try {
+      await this.memory.flushProjection();
+    } catch {
+      // 本地记忆已写入；投影 outbox 保留待重试，不能因此阻断聊天。
+      const unconfirmed = this.memory.projectionCommitUnconfirmed;
+      console.warn(unconfirmed
+        ? "[memory] 远端提交未确认，投影已暂停，需人工对账后恢复；本地记忆不受影响。"
+        : "[memory] 投影同步失败，保留待重试；本地记忆不受影响。");
+      traceEvent("memory-projection-flush-failed", { unconfirmed });
+    }
+  }
+
+  /** 排空后台抽取/写回，再提交投影；shutdown 不能越过仍在写记忆的任务。 */
   async flush(): Promise<void> {
-    /* 无在途任务 */
+    while (this.pendingTasks.size > 0) {
+      await Promise.all([...this.pendingTasks]);
+    }
+    await this.flushMemoryProjection();
   }
 
   private save(): void {
@@ -573,7 +700,11 @@ export class Session {
     try {
       // ★ 余念 → 资料：主动搭话时同样把到点的念头交给她（用户要求），
       //   由她决定要不要说。每条只提供一次。
-      const reachNow = new Date();
+      await this.flush();
+      const reachNow = this.clock();
+      const scopeId = this.memoryScopeId;
+      const turnId = `${scopeId}:outreach:${randomUUID()}`;
+      const memorySelection: MemorySelection = { directIds: [], associatedIds: [] };
       this.mind = tickMind(this.mind, reachNow);
       const dueNow = dueThoughts(this.mind, reachNow).slice(0, 3);
       const offeredThoughts: string[] = [];
@@ -586,13 +717,19 @@ export class Session {
         traceEvent("thoughts-offered", { texts: offeredThoughts, proactive: true });
       }
 
+      // 主动搭话也需线索：沿用最近收到的话/到点余念，不无条件扫全库。
+      const cue = offeredThoughts.join("\n") || [...this.messages].reverse().find((m) => m.role === "user")?.content || "";
+      await this.memory.prepareQuery(cue);
       const promptContext = {
         persona: this.persona,
         personaId: this.personaId,
         baseline: this.baseline,
         memory: this.memory,
+        scopeId,
+        includeLegacyMemory: this.includeLegacyMemory,
+        memorySelection,
         affect: this.affect,
-        query: "",
+        query: cue,
         now: reachNow,
         proactive: true,
         thoughts: offeredThoughts,
@@ -610,6 +747,7 @@ export class Session {
 
       const messages = splitMessages(reply);
       if (messages.length === 0) return [];
+      this.activateMemory(memorySelection, turnId, reachNow, scopeId);
 
       this.proactiveSent = true;
       const agentText = messages.join("\n");
@@ -627,6 +765,8 @@ export class Session {
 
       return messages;
     } finally {
+      // 成功/沉默/失败均尝试提交本轮已发生的写入，任务由 flush/shutdown 追踪。
+      this.trackTask(this.flushMemoryProjection());
       this.busy = false;
     }
   }
@@ -658,13 +798,21 @@ export class Session {
     id?: string | null,
   ): Message | null {
     if (!this.chatlog || !this.chatlogConversationId || !this.selfParticipantId) return null;
+    const senderId = fromUser ? this.userParticipantId : this.selfParticipantId;
+    if (!senderId) return null;
     try {
+      if (id) {
+        const existing = this.chatlog.getMessage(id);
+        if (existing) {
+          // 同 id 重试要取原始时间/记录；别将其他会话的消息冒认成本轮证据。
+          return existing.conversationId === this.chatlogConversationId && existing.senderId === senderId
+            ? existing : null;
+        }
+      }
       return this.chatlog.appendMessage({
         ...(id ? { id } : {}),
         conversationId: this.chatlogConversationId,
-        senderId: fromUser
-          ? (this.userParticipantId ?? this.selfParticipantId)
-          : this.selfParticipantId,
+        senderId,
         content,
       });
     } catch {
@@ -698,7 +846,9 @@ export class Session {
    *   那时再记就晚了，所以由发送层先记、respond() 跳过重复记录。
    */
   logUserMessage(text: string, id?: string | null): Message | null {
-    return this.logToChatLog(text, true, id ?? null);
+    const message = this.logToChatLog(text, true, id ?? null);
+    if (message) this.pendingUserMessages.set(message.id, message);
+    return message;
   }
 
   /** 打开默认聊天库并接上（命令行、网页都写同一份记录） */
@@ -727,8 +877,8 @@ export class Session {
    * 生成回复 —— 允许她先"去翻一下以前的记录"。
    *
    * ★ 关键设计：
-   *   她看到的上下文只有窗口内的 HISTORY_REPLAY 条。
-   *   更早的东西她**没有**，想用得自己查（调 recall 工具）。
+   *   对话原文只有窗口内的 HISTORY_REPLAY 轮；更早的内容可能由自动记忆带出。
+   *   自动记忆不是逐字档案，要核对原话/顺序时自己查（调 recall 工具）。
    *   查不到就如实说记不清 —— 不许凭印象编。
    *
    *   最多两轮：先让她决定查不查，查完再生成。
@@ -808,27 +958,24 @@ export class Session {
     return chat(this.llm, convo);
   }
 
-  async respond(
-    userText: string,
-    options: {
-      messageId?: string | null;
-      logUserMessage?: boolean;
-      /** 这一条用户消息入聊天库的时间戳；recall 只翻比它更早的记录 */
-      recallBeforeAt?: number;
-      /**
-       * 记忆抽取的输入（发图轮用）：图片的 caption 已作为图像记忆落库
-       * （kind='image'），不该再被抽成文字事实；这里只抽用户自己附带说的话。
-       * 空字符串 = 本轮没有要抽的文字（纯图），跳过抽取。
-       * 不传 = 沿用 userText（普通文字轮）。
-       */
-      extractInput?: string;
-    } = {},
-  ): Promise<string[]> {
+  async respond(userText: string, options: RespondOptions = {}): Promise<string[]> {
+    try {
+      return await this.respondTurn(userText, options);
+    } finally {
+      // 预抽取即使随后沉默或生成失败也已写入，仍需在本轮边界同步投影。
+      this.trackTask(this.flushMemoryProjection());
+    }
+  }
+
+  private async respondTurn(userText: string, options: RespondOptions): Promise<string[]> {
     this.lastTurnSilent = false;
     await this.flush();
 
     // 允许测试锚定时间，否则同样的配置在白天和半夜测出来的长度差一倍
-  const now = this.clock();
+    const now = this.clock();
+    const writeContext = this.userMemoryContext(userText, options, now);
+    const turnId = writeContext.episodeId;
+    const scopeId = writeContext.evidence.scopeId;
 
     // ★ 纯时间问题：代码直接答，不走模型。
     //   实测 deepseek-flash 在这个复杂提示词里抄不对注入的时间戳
@@ -840,13 +987,13 @@ export class Session {
       const answer = timeAnswer;
       this.memory.appendTurn({ role: "user", content: userText, at: now.toISOString() });
       this.memory.appendTurn({ role: "agent", content: answer, at: now.toISOString() });
-      this.logToChatLog(userText, true, options.messageId ?? null);
       this.logToChatLog(answer, false);
       this.messages.push(
         { role: "user", content: userText },
         { role: "assistant", content: answer },
       );
-      void this.flush();
+      this.messages = trimWindow(this.messages, CONTEXT_WINDOW_ROUNDS);
+      this.memory.saveHistory();
       return [answer];
     }
     // 时间流逝造成的回落，每轮都算一次
@@ -859,9 +1006,10 @@ export class Session {
     const extractSource = options.extractInput === undefined ? userText : options.extractInput;
     if (extractSource.trim().length > 0) {
       try {
-        const extraction = await this.extractor.extract(extractSource, "", this.clock());
+        const extraction = await this.extractor.extract(extractSource, "", now);
         if (extraction.facts.length > 0) {
-          this.memory.addFacts(extraction.facts);
+          // 预提取只表示用户这样说过，不是观察或核实，更不能认领第三人。
+          this.memory.addFacts(extraction.facts.map((fact) => ({ ...fact, source: "user" as const })), writeContext);
           this.affect = applyFactStatus(this.affect, extraction.facts, now);
         }
         if (extraction.moodDelta !== 0) {
@@ -917,11 +1065,15 @@ export class Session {
     //   检索本身保持同步纯函数。
     await this.memory.prepareQuery(userText);
 
+    const memorySelection: MemorySelection = { directIds: [], associatedIds: [] };
     const promptContext = {
       persona: this.persona,
       personaId: this.personaId,
       baseline: this.baseline,
       memory: this.memory,
+      scopeId,
+      includeLegacyMemory: this.includeLegacyMemory,
+      memorySelection,
       affect: this.affect,
       query: userText,
       now,
@@ -940,11 +1092,7 @@ export class Session {
     //   和提示词「你只看得到最近 12 轮」自相矛盾（见 CONTEXT_WINDOW_ROUNDS）。
     this.messages = trimWindow(this.messages, CONTEXT_WINDOW_ROUNDS);
     this.memory.appendTurn({ role: "user", content: userText, at: now.toISOString() });
-    // ★ 默认由 respond 自己记；排队场景下发送层已经先记过（见 logUserMessage），
-    //   这里跳过，否则聊天库会出现两条一模一样的话。
-    if (options.logUserMessage !== false) {
-      this.logToChatLog(userText, true, options.messageId ?? null);
-    }
+    // 原始用户消息已经在抽取前保存/复用，不能在这里再次追加。
 
     // ★ 采样结果是她这轮选择不回复：不调用模型，但消息已读、状态照常更新。
     //   记忆与状态在第①步已经更新过了，这里不需要再补抽取。
@@ -1030,25 +1178,41 @@ export class Session {
         .filter(Boolean);
     }
     const agentText = result.join("\n");
-    // ★ 保存要贪婪（docs/feature-image-memory.md §10）：人类几乎存下一切，难的是回想。
-    //   回复后异步补记"共同时刻"——她话里的共同经历也值得存（importance 压到低档，
-    //   自然衰减）。失败静默，绝不阻塞回复；她没说话（沉默/空回复）就不抽。
-    if (agentText.trim()) {
-      void this.extractor
-        .extract(userText, agentText, this.clock())
-        .then((shared) => {
-          if (shared.facts.length === 0) return;
-          this.memory.addFacts(
-            shared.facts.map((f) => ({
-              ...f,
-              importance: Math.min(0.35, f.importance ?? 0.4),
-            })),
-          );
-          this.save();
-          traceEvent("shared-saved", { n: shared.facts.length });
-        })
-        .catch(() => traceEvent("shared-extract-failed", {}));
-    }
+    // 去标点后也可能只剩空白；没有真正的输出就不强化、不抽取回复。
+    if (!agentText.trim()) return [];
+    // 长度重试只复用同一份 selection / turnId，最终非空回复才提交一次。
+    this.activateMemory(memorySelection, turnId, now, scopeId);
+
+    // 回复中的“共同时刻”只是模型生成材料，绝不能升级成用户事实。
+    // source 的 Fact 枚举仍使用 inference；证据另行标记推断来源。
+    const generatedContext: MemoryWriteContext = {
+      ...writeContext,
+      evidence: {
+        ...writeContext.evidence,
+        id: `${turnId}:generated`,
+        source: "inference",
+        // 这是源消息事件的生成派生：同一消息重放必须保持不可变证据的时间。
+        occurredAt: writeContext.evidence.occurredAt,
+      },
+      epistemic: "generated",
+    };
+    this.trackTask(this.extractor
+      .extract(extractSource, agentText, now)
+      .then((shared) => {
+        if (shared.facts.length === 0) return;
+        this.memory.addFacts(
+          shared.facts.map((f) => ({
+            ...f,
+            source: "inference" as const,
+            importance: Math.min(0.35, f.importance ?? 0.4),
+          })),
+          generatedContext,
+        );
+        this.save();
+        traceEvent("shared-saved", { n: shared.facts.length });
+      })
+      .catch(() => traceEvent("shared-extract-failed", {}))
+      .finally(() => this.flushMemoryProjection()));
     // ★ 上下文里存她**实际发出去的内容**（含拼在前面的溢出句、去标点后的样子），
     //   不能是生成前的原文 —— 否则她看到的自己和人看到的不一样。
     this.messages[this.messages.length - 1] = { role: "assistant", content: agentText };
@@ -1084,7 +1248,9 @@ export class Session {
     const narrative = await generateSelfNarrative(this.llm, {
       now: this.clock(),
       personaText: this.persona.personaText,
-      facts: this.memory.topByImportance(10).map((f) => f.text),
+      facts: this.scopedTopFacts(10).map((f) =>
+        f.binding ? `[${f.binding.epistemic}；主体${f.binding.subjectIds.length ? "已绑定" : "未确认"}] ${f.text}` : f.text,
+      ),
       affectText: [
         `情绪 ${this.affect.mood.toFixed(2)}（基线 ${this.affect.moodBaseline.toFixed(2)}）`,
         `亲密度 ${this.affect.intimacy.toFixed(2)}`,
@@ -1114,5 +1280,6 @@ export class Session {
     this.memory.saveHistory();
     // 退出前把在途的向量补算落地（云端 embedder 是异步的）
     await this.memory.flushEmbeddings();
+    await this.flush();
   }
 }

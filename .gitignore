@@ -6,6 +6,9 @@ node_modules/
 # 见 docs/spec-subject.md：数据本地。
 virgo/memory/
 */memory/
+# Memory implementation is code, not persona data.
+!src/memory/
+!src/memory/**
 _smoke/
 mira/corpus.jsonl
 

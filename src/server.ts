@@ -211,7 +211,7 @@ function sessionFor(personaId: string, avatarId: string): Session {
         [bot, "她"],
       ]),
     },
-    // ★ 像内记忆连贯：不管当前人格是谁，记忆目录都是像的
+    // 同像共享物理目录；新表征按 persona/conversation 过滤，旧窗口/状态尚未分区。
     personaMemoryDir(avatarId),
   );
   // 她开始翻记录时，让前端知道（显示"正在翻记录"）。
@@ -320,19 +320,20 @@ async function maybeReachOut(): Promise<void> {
   }
 
   try {
-    const messages = await session.reachOut();
+    const outreachSession = session;
+    const messages = await outreachSession.reachOut();
     if (messages.length === 0) return;
     reachOutCooldownUntil = Date.now() + 3 * 3_600_000;
     console.log(`[pygmalion] 她先开口了（${decision.reason}）`);
-    await pushMessages(messages, true);
+    await pushMessages(messages, outreachSession);
   } catch (error) {
     console.error(`[pygmalion] 主动搭话失败：${(error as Error).message}`);
   }
 }
 
 /** 按真人节奏逐条推送 */
-async function pushMessages(messages: string[], _proactive = false): Promise<void> {
-  const energy = session.energyNow();
+async function pushMessages(messages: string[], sender: Session): Promise<void> {
+  const energy = sender.energyNow();
   sending = true;
 
   // ★ 先等他打完 —— 他还在敲的时候插话是最不像人的地方
@@ -347,14 +348,14 @@ async function pushMessages(messages: string[], _proactive = false): Promise<voi
     }
     // ★ 记录点在这里：真正"发出去"的那一刻，而不是生成完就写库。
     //   这样界面轮询到的节奏，和她打字发出的节奏一致。
-    session.logAgentMessage(message);
+    sender.logAgentMessage(message);
   }
 
   sending = false;
 
   // 记忆抽取在后台跑；等它结束再让状态可查，
   // 否则界面上"她记得的事"要刷新页面才更新。
-  void session.flush().catch(() => {});
+  void sender.flush().catch(() => {});
 }
 
 async function handleSend(req: IncomingMessage, res: ServerResponse): Promise<void> {
@@ -462,6 +463,10 @@ async function handleSend(req: IncomingMessage, res: ServerResponse): Promise<vo
     addPersonaToAvatar(currentAvatar.id, persona);
   }
   const s = sessionFor(persona, currentAvatar.id);
+  // Capture request identity before a queued turn can outlive a UI avatar switch.
+  const turnAvatarId = currentAvatar.id;
+  const turnConversationId = convIdFor(turnAvatarId);
+  const turnScopeId = `${persona}:${turnConversationId}`;
 
   // ── 图片消息：落盘 + 视觉转述，她"看"的是转述文字 ──
   if (image) {
@@ -474,7 +479,7 @@ async function handleSend(req: IncomingMessage, res: ServerResponse): Promise<vo
     // 聊天库记 type=image，内容是可访问路径 —— 文字描述只进她的上下文
     const logged = chatlog.appendMessage({
       ...(clientId ? { id: clientId } : {}),
-      conversationId: convIdFor(currentAvatar.id),
+      conversationId: turnConversationId,
       senderId: chUser.id,
       content: `uploads/${fileName}`,
       type: "image",
@@ -533,6 +538,17 @@ async function handleSend(req: IncomingMessage, res: ServerResponse): Promise<vo
             // 反查锚：聊天消息 id → 记忆行（回想接口按这个找）
             chatMessageId: logged?.id ?? clientId ?? null,
           },
+        }, {
+          evidence: {
+            id: `${turnScopeId}:message:${logged?.id ?? fileName}:image`,
+            scopeId: turnScopeId, observerId: persona,
+            participantIds: [chUser.id, botIdFor(turnAvatarId)],
+            modality: "image", source: "user",
+            sourceRef: logged ? `chatlog:${logged.id}` : `uploads/${fileName}`,
+            occurredAt: logged ? logged.createdAt / 1000 : Date.now() / 1000,
+          },
+          episodeId: `${turnScopeId}:turn:${logged?.id ?? fileName}`,
+          subjectIds: [], representation: "episodic", epistemic: "inferred",
         });
 
         // ③ 要素级特征（docs §11）：检测 → 裁剪 → 批量 embed → 落库。
@@ -566,7 +582,7 @@ async function handleSend(req: IncomingMessage, res: ServerResponse): Promise<vo
       lastUserText = herView;
       try {
         const messages = await s.respond(herView, {
-          messageId: clientId,
+          messageId: logged?.id ?? clientId,
           logUserMessage: false, // 图片消息已经记过了，别再记一遍
           recallBeforeAt: logged?.createdAt,
           // caption 已作为图像记忆落库，这里只抽用户自己附带说的话（纯图则不抽）
@@ -578,7 +594,7 @@ async function handleSend(req: IncomingMessage, res: ServerResponse): Promise<vo
           reportProblem("她这次没有输出");
           return;
         }
-        await pushMessages(messages);
+        await pushMessages(messages, s);
         traceEvent("sent", { messages });
       } catch (error) {
         sending = false;
@@ -604,7 +620,7 @@ async function handleSend(req: IncomingMessage, res: ServerResponse): Promise<vo
     lastUserText = text;
     try {
       const messages = await s.respond(text, {
-        messageId: clientId,
+        messageId: logged?.id ?? clientId,
         logUserMessage: false, // 上面已经记过了，别再记一遍
         recallBeforeAt: logged?.createdAt,
       });
@@ -615,7 +631,7 @@ async function handleSend(req: IncomingMessage, res: ServerResponse): Promise<vo
         reportProblem("她这次没有输出");
         return;
       }
-      await pushMessages(messages);
+      await pushMessages(messages, s);
       traceEvent("sent", { messages });
     } catch (error) {
       sending = false;
@@ -1061,9 +1077,11 @@ const server = createServer((req, res) => {
   }
 
   // ★ 回想一张图（docs/feature-image-memory.md §5）：
-  //   按聊天消息 id 找到图像记忆 → 聚合存活概念 → 文生图重绘 → 还原度打分。
+  //   按聊天消息 id 找到图像记忆 → 聚合存活概念 → 文生图重绘 → 语义相似度（不代表细节保真）。
   //   没配 GEN_* 时只有文字回想；生成失败同理。
   if (req.method === "POST" && url.pathname === "/api/recall-image") {
+    const recallMemory = session.memory;
+    const recallOptions = { scopeId: `${currentAvatar.currentPersona}:${convIdFor(currentAvatar.id)}`, includeLegacy: true };
     void (async () => {
       let messageId = "";
       try {
@@ -1077,12 +1095,12 @@ const server = createServer((req, res) => {
         json(res, 400, { error: "缺 messageId" });
         return;
       }
-      const imageId = session.memory.findImageByMessageId(messageId);
+      const imageId = recallMemory.findImageByMessageId(messageId, recallOptions);
       if (!imageId) {
         json(res, 404, { error: "这张图没有对应的记忆（可能是在图像记忆上线之前发的）" });
         return;
       }
-      const { main, details, meta, elements } = session.memory.recallImage(imageId);
+      const { main, details, meta, elements } = recallMemory.recallImage(imageId, recallOptions);
       if (!main) {
         json(res, 404, { error: "她记不起这张图了（太久没提，记忆已经归档）" });
         return;
@@ -1099,11 +1117,11 @@ const server = createServer((req, res) => {
           const fileName = `${randomUUID()}.png`;
           writeFileSync(join(GEN_DIR, fileName), Buffer.from(out.b64, "base64"));
           genPath = `gen/${fileName}`;
-          // 还原度 = 生成图再 embed 一次，与记忆向量比余弦（同一空间才有意义）
-          const vImage = session.memory.imageVector(imageId);
+          // Semantic similarity only; this is not evidence of visual reconstruction fidelity.
+          const vImage = recallMemory.imageVector(imageId, recallOptions);
           if (vImage) {
             try {
-              const vGen = await session.memory.embedImageForMemory(
+              const vGen = await recallMemory.embedImageForMemory(
                 `data:image/png;base64,${out.b64}`,
               );
               if (vGen) fidelity = Math.max(0, cosine(vImage, vGen));
@@ -1115,17 +1133,29 @@ const server = createServer((req, res) => {
       }
 
       // 联觉：她想起这张图时，顺带想起的相关事实
-      const links = (session.memory.associationsOf([imageId]).get(imageId) ?? [])
+      const links = (recallMemory.associationsOf([imageId], recallOptions).get(imageId) ?? [])
         .filter((l) => l.kind === "fact")
         .map((l) => ({ text: l.text, strength: Number(l.strength.toFixed(3)) }));
 
+      let activationCount = 0;
+      try {
+        activationCount = recallMemory.recordActivation({
+          turnId: `image-recall:${randomUUID()}`, ids: [imageId], now: new Date(), mode: "recalled", ...recallOptions,
+        });
+      } catch { reportProblem("本次回想的强化未能写入；已保存的记忆不受影响"); }
+      try { await recallMemory.flushProjection(); }
+      catch {
+        reportProblem(recallMemory.projectionCommitUnconfirmed
+          ? "远端提交未确认，记忆图同步已暂停，需人工对账后恢复；本地回想不受影响"
+          : "记忆图同步暂未完成，待后续重试；本地回想不受影响");
+      }
       json(res, 200, {
         caption: main.text,
         details,
         meta,
         links,
         elements,
-        recallCount: main.accessCount,
+        recallCount: (main.accessCount ?? 0) + activationCount,
         prompt,
         fidelity: fidelity === null ? null : Number(fidelity.toFixed(3)),
         image: genPath,
@@ -1138,6 +1168,9 @@ const server = createServer((req, res) => {
   //   给一张图（image dataUrl，或已有图片消息的 messageId）→ 检测要素 →
   //   与库里全部要素行比余弦 → 返回"哪张照片、哪个要素、相似度"。
   if (req.method === "POST" && url.pathname === "/api/find-similar") {
+    const searchMemory = session.memory;
+    const searchConversationId = convIdFor(currentAvatar.id);
+    const searchOptions = { scopeId: `${currentAvatar.currentPersona}:${searchConversationId}`, includeLegacy: true };
     void (async () => {
       let b64 = "";
       let mime = "image/jpeg";
@@ -1148,7 +1181,7 @@ const server = createServer((req, res) => {
         };
         if (typeof body.messageId === "string" && body.messageId.trim()) {
           const msg = chatlog.getMessage(body.messageId.trim());
-          if (!msg || msg.type !== "image") {
+          if (!msg || msg.type !== "image" || msg.conversationId !== searchConversationId || msg.senderId !== chUser.id) {
             json(res, 404, { error: "没有这条图片消息" });
             return;
           }
@@ -1182,7 +1215,7 @@ const server = createServer((req, res) => {
         visionCfg,
         b64,
         mime,
-        (images) => session.memory.embedImages(images),
+        (images) => searchMemory.embedImages(images),
       );
       if (queried.length === 0) {
         json(res, 200, { matches: [], queriedElements: 0 });
@@ -1192,7 +1225,7 @@ const server = createServer((req, res) => {
       const seen = new Set<string>();
       const matches: Array<{ imageId: string; caption: string; label: string; sim: number }> = [];
       for (const el of queried) {
-        for (const m of session.memory.searchElements(el.vec, 5)) {
+        for (const m of searchMemory.searchElements(el.vec, 5, undefined, searchOptions)) {
           if (seen.has(m.imageId)) continue;
           seen.add(m.imageId);
           matches.push({
@@ -1764,10 +1797,13 @@ setInterval(() => {
 //   形成印象 —— 她主动开口和聊天时就有自己的素材（docs/feature-social-browsing.md）。
 //   和回合走同一条串行队列，不会和回复并发踩踏。
 
-const browsePersonaConfig = loadPersona(PERSONA_ID).config;
-const browseMemoryDir = personaMemoryDir(PERSONA_ID);
-
 async function browseIfTime(): Promise<void> {
+  const browsingSession = session;
+  const personaId = currentAvatar.currentPersona;
+  const avatarId = currentAvatar.id;
+  const scopeId = `${personaId}:${convIdFor(avatarId)}`;
+  const browsePersonaConfig = loadPersona(personaId).config;
+  const browseMemoryDir = personaMemoryDir(avatarId);
   try {
     // ★ 与 Session 共用 PYGMALION_NOW 锚点（session.clock 同款）：
     //   冒烟测试把时间固定到 15:00，夜里跑测试时若用真实时钟，
@@ -1778,7 +1814,16 @@ async function browseIfTime(): Promise<void> {
     if (!gate.should) return; // 没到时刻：每 10 分钟检查一次，不值得刷屏
     // ★ 与对话共用同一个 MemoryStore 实例：印象进 jsonl，记忆进 sqlite，
     //   写完后当轮检索就能想起（不会出现"记了却想不起来"的错位）。
-    const result = await browseOnce(llm, session.memory, browseMemoryDir, browsePersonaConfig, now);
+    const eventId = `${scopeId}:browse:${now.toISOString()}`;
+    const result = await browseOnce(llm, browsingSession.memory, browseMemoryDir, browsePersonaConfig, now, {
+      evidence: {
+        id: eventId, scopeId, observerId: personaId, participantIds: [botIdFor(avatarId)],
+        modality: "text", source: "external", sourceRef: "https://www.bilibili.com/v/popular/all",
+        occurredAt: now.getTime() / 1000,
+      },
+      episodeId: eventId, subjectIds: [], representation: "episodic", epistemic: "inferred",
+    });
+    await browsingSession.flush();
     if (result.kept > 0 || result.memorized > 0) {
       console.log(
         `[pygmalion] 她出去看了一圈：读到 ${result.fetched} 条，` +

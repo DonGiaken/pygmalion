@@ -202,7 +202,7 @@
     display: block;
     animation: pop .18s ease-out;
   }
-  /* 你发的图可以点：让她回想（重绘 + 还原度） */
+  /* 你发的图可以点：让她回想（重绘 + 语义相似度） */
   .row.user .img-bubble { cursor: pointer; }
   .recall {
     display: flex;
@@ -457,7 +457,7 @@
    *
    * ★ 两种来源：本地刚选的图（dataURL 直接显示）；
    *   历史/别的设备发来的图（src 是服务端的 "uploads/<name>" 路径）。
-   * ★ 你发的图可以点：让她回想（服务端从抽象记忆重绘 + 还原度打分）。
+   * ★ 你发的图可以点：让她回想（服务端从抽象记忆重绘 + 语义相似度打分）。
    */
   function addImageBubble(src, role, messageId) {
     const row = document.createElement("div");
@@ -476,7 +476,7 @@
     return row;
   }
 
-  /** 让她回想一张图：命中 → 重绘 + 还原度；没有 → 如实提示 */
+  /** 让她回想一张图：命中 → 重绘 + 语义相似度；没有 → 如实提示 */
   async function recallImage(messageId, row, img) {
     if (img.dataset.recalling) return;
     img.dataset.recalling = "1";
@@ -503,7 +503,7 @@
       }
       const note = document.createElement("div");
       note.className = "recall-note";
-      const fidelity = d.fidelity === null ? "" : ` · 还原度 ${d.fidelity}`;
+      const fidelity = d.fidelity === null ? "" : ` · 语义相似度 ${d.fidelity}`;
       const forgot = d.details && d.details.length
         ? ""
         : "（细节已经想不起来了）";
