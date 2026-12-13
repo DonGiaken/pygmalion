@@ -106,3 +106,7 @@ pnpm test:memory
 覆盖纯读数据库快照、精确去重、主体/scope/认识边界、证据不可变与原子性、真实半衰期、激活去重/冷却、修订历史、图像级联、embedding 在途遗忘及故障回滚、同进程双 Store、outbox 重开/失 ACK/跨批次/删除竞态、持久发送屏障与人工恢复边界、会话成功/失败/沉默/重放、档案与独立印象层。HTTP 协议验证使用替身；SQLite 重启验证是关闭句柄后重开，不是外部服务的故障演练。
 
 主要实现：[领域契约](../src/memory/model.ts)、[事务图/outbox](../src/memory/graph.ts)、[MemoryStore](../src/memory.ts)、[Surreal adapter](../src/memory/surreal.ts)、[会话接入](../src/session.ts)、[prompt 边界](../src/prompt.ts)。测试入口：[隔离套件](../scripts/test-memory-suite.ts)。
+
+## 8. 后续讨论（不代表已经实现或批准）
+
+[跨感官记忆讨论稿](discussion-multimodal-binding.md)：区分多感官整合与意识理论，讨论情景绑定、语义对齐、共享工作空间三种桥梁。仅记录研究依据和待讨论建议，不授权实施、模型更换或资料保留策略变更。
