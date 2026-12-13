@@ -52,9 +52,23 @@ validate() {
   unset root_value app_value
 }
 
+prepare_data_dir() {
+  # Bind sources must exist explicitly; Compose must not silently create an empty
+  # database path. Never follow symlinks or change existing data/ permissions.
+  for path in "$ROOT/data" "$ROOT/data/surrealdb"; do
+    [ ! -L "$path" ] || fail 'data directories must not be symlinks.'
+    if [ -e "$path" ]; then
+      [ -d "$path" ] || fail 'data paths must be directories.'
+    else
+      mkdir -- "$path" || fail 'cannot create host database directory.'
+    fi
+  done
+}
+
 if [ -e "$DIR" ] || [ -L "$DIR" ]; then
   validate
-  printf '%s\n' 'Local memory credentials already initialized; unchanged.'
+  prepare_data_dir
+  printf '%s\n' 'Local memory credentials already initialized; unchanged. Host data directory ready.'
   exit 0
 fi
 
@@ -70,4 +84,5 @@ printf 'SURREAL_USER=pygmalion_bootstrap\nSURREAL_PASS=%s\n' "$root_password" > 
 printf 'PYGMALION_MEMORY_SURREAL_USER=pygmalion_memory\nPYGMALION_MEMORY_SURREAL_PASSWORD=%s\n' "$app_password" > "$DIR/app.env" || fail 'app credentials could not be created; partial state was preserved.'
 unset root_password app_password
 validate
-printf '%s\n' 'Local memory credentials initialized. Keep the private credential directory with your database backups.'
+prepare_data_dir
+printf '%s\n' 'Local memory credentials initialized. Host data: data/surrealdb/. Keep the private credential directory with your database backups.'

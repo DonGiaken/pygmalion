@@ -2,7 +2,7 @@
 
 > *eburnea virgo* — 象牙少女
 
-情感陪伴型机器人。**长期关系型**，单用户。记忆以 SurrealDB 为唯一主库，默认 Docker 部署在自己的服务器上、写本机持久卷，不需云账号或手动 token；聊天记录/人格注册表仍使用 SQLite。
+情感陪伴型机器人。**长期关系型**，单用户。记忆以 SurrealDB 为唯一主库，默认 Docker 部署在自己的服务器上、显式绑定宿主机 `./data/surrealdb/` 目录，不需云账号或手动 token；聊天记录/人格注册表仍使用 SQLite。
 
 > **记忆存储已切换**：不再提供 SQLite 记忆回退或可选投影。已有数据必须显式迁移，见[部署与迁移指南](<docs/memory-surreal-migration.md>)。本次开发没有读取或迁移真实数据。
 
@@ -42,7 +42,7 @@ docker compose up -d --build
 # 网页版 → http://127.0.0.1:8791（nginx 仍反代 pygmalion:8787）
 ```
 
-[完整部署](<docs/deploy.md>) · [已有 SQLite 记忆的一组迁移命令](<docs/memory-surreal-migration.md#0-本机-docker服务器上直接用这一套>)。数据库在同机 Docker 私有网络中，不发布端口；持久卷保留重启/重建后的数据，但不能执行 `down -v` 删除卷。
+[完整部署](<docs/deploy.md>) · [已有 SQLite 记忆的一组迁移命令](<docs/memory-surreal-migration.md#0-本机-docker服务器上直接用这一套>)。数据库在同机 Docker 私有网络中，不发布端口。存储挂载为 `./data/surrealdb:/data`，实际文件在宿主机 `data/surrealdb/memory/`；删除/重建容器、`down -v` 都不删除这个绑定目录，但不能手动删除它。停库后连同凭据一起备份，不能热拷数据库文件。已运行上一版命名卷部署的，先按[转移说明](<docs/memory-surreal-migration.md#从上一版命名卷转移仅已运行过旧-compose-时需要>)复制旧数据，不要直接启动空目录。
 
 自行部署数据库并在宿主机配置连接的开发模式仍可使用 `pnpm install && pnpm web` 或命令行版 `pnpm chat`；USER/PASSWORD 与 TOKEN 二选一。它不会自动连接未发布端口的 Compose 数据库。
 
@@ -114,10 +114,10 @@ PYGMALION_PORT=8788 pnpm web
 pnpm typecheck
 pnpm test:memory                # 9 个隔离套件，无真实凭证/服务
 pnpm test:memory:integration    # 显式可选：一次性 Docker SurrealDB 4.0.2 协议验证
-pnpm test:memory:local-integration # 显式可选：隔离 Compose、本机账号/迁移/卷持久性
+pnpm test:memory:local-integration # 显式可选：隔离 Compose、本机账号/迁移/宿主机目录持久性
 ```
 
-普通测试在临时目录运行，清空继承的 API 凭证，使用进程内仓储替身，不打开真实记忆库、不自动连接 SurrealDB。协议集成仅连接自己创建的 loopback 容器；本机部署集成复制 Compose 拓扑到临时项目，使用合成 SQLite、随机凭据和独立测试卷，验证容器重建后数据仍在。两者都不读取真实部署配置/数据，结束只清理自己创建的资源。
+普通测试在临时目录运行，清空继承的 API 凭证，使用进程内仓储替身，不打开真实记忆库、不自动连接 SurrealDB。协议集成仅连接自己创建的 loopback 容器；本机部署集成复制 Compose 拓扑到临时项目，使用合成 SQLite、随机凭据和临时宿主机绑定目录，验证整套容器及卷删除重建后数据仍在、应用不能直接访问底层数据库文件。两者都不读取真实部署配置/数据，结束只清理自己创建的资源。
 
 [旧 smoke 入口](<scripts/smoke-test.sh>) 现在只包装类型检查与隔离回归，**不再代表旧版整套 HTTP E2E/跨进程持久性测试**。历史直接 SQL 操作记忆库的检查已退役，不能通过给生产添加 SQLite 回退来维持它们。
 

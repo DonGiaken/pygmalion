@@ -2,21 +2,24 @@
 
 ## 0. 本机 Docker：服务器上直接用这一套
 
-**无需 SurrealDB 云账号，无需手动 token。** [Compose](<../docker-compose.yml>) 在同一台服务器启动 SurrealDB 4.0.2，记忆写入本机持久卷；数据库只接入私有内部网络，不发布任何宿主机端口、不接入 nginx 网络。应用使用初始化时生成的数据库级账号密码，不依赖短期登录 token。
+**无需 SurrealDB 云账号，无需手动 token。** [Compose](<../docker-compose.yml>) 在同一台服务器启动 SurrealDB 4.0.2，通过 `./data/surrealdb:/data` 把记忆写入宿主机可见目录（实际文件在 `data/surrealdb/memory/`），不使用 Docker 命名卷；数据库只接入私有内部网络，不发布任何宿主机端口、不接入 nginx 网络。应用使用初始化时生成的数据库级账号密码，不依赖短期登录 token。
 
-已有 Docker 部署，在项目目录执行（示例为 `virgo`；源路径和 owner 必须对应实际记忆目录）：
+**已启动过上一版 `surreal-memory` 命名卷方案的，先看本节末尾的转移步骤，不要直接启动一个空目录。**
+
+已有 SQLite Docker 部署，在项目目录执行（示例为 `virgo`；源路径和 owner 必须对应实际记忆目录）：
 
 ```bash
-# 1. 生成本机随机凭据；重复执行只验证并复用，不覆盖旧密码
+# 1. 生成本机随机凭据并准备宿主机 data/surrealdb/；重复执行不覆盖旧内容
 sh deploy/init-memory.sh
 
 # 2. 停止旧应用；其他 CLI/worker/旧投影 writer 也必须停止
 # 此时不要启动新版本应用，否则空目标会触发旧记忆保护
 # 如当前用 systemd/pm2 等部署，改用对应的停服务命令
-docker compose stop pygmalion
+docker compose stop pygmalion surrealdb
 
-# 3. 停写后备份完整目录，包含 WAL/shm；备份放在仓库外
-cp -a data "../pygmalion-data-backup-$(date +%Y%m%d-%H%M%S)"
+# 3. 停写/停库后备份完整目录，包含 WAL/shm；备份放在仓库外
+# Linux 上数据库目录归 UID 65532，备份使用 sudo（已是 root 时可省略）
+sudo cp -a data "../pygmalion-data-backup-$(date +%Y%m%d-%H%M%S)"
 
 # 4. 只起本机数据库及账号初始化，不启动应用
 docker compose up -d memory-init
@@ -41,9 +44,45 @@ docker compose up -d pygmalion
 全新空白部署不需要迁移，只需生成凭据后 `docker compose up -d --build`。仍需原有应用配置（LLM、Web 登录、`NGINX_NETWORK`），但不用填写任何 Surreal token。主机不需要安装 Node/pnpm；凭据初始化需要 `sh`、`openssl` 和常规 POSIX 工具。
 
 - `.local-memory/` 保存随机凭据，权限为目录 0700/文件 0600，已排除 Git 与镜像构建；请在受保护的位置备份，不删除重建来“重置密码”。应用不会获得 root 凭据，初始化只创建缺失账号，不覆盖已有账号。
-- 数据卷名由 Compose 项目名决定（通常 `<项目名>_surreal-memory`）。**不要执行 `docker compose down -v` 或 volume prune**；更换项目名/部署目录可能连接到另一个空卷，不能当作数据搬迁。保留原项目名或显式迁移卷。
-- 数据库重启/容器重建不会删除持久卷。主机损坏仍会丢数据，必须另做备份；只复制应用 `data/` 不再包含新写入的长期记忆。
+- 数据库显式绑定宿主机 `./data/surrealdb` 到容器 `/data`。初始化脚本创建目录并拒绝符号链接；Compose 禁止静默创建缺失的绑定路径。启动时只调整此目录本身为数据库 UID/GID `65532:65532`、权限 0700，不递归修改已有文件，也不改其他应用数据目录。
+- 容器重启、重建甚至 `down -v` 都不会删除宿主机绑定目录；但手动删目录仍会丢库。相同部署目录改 Compose 项目名不会换数据库；**不要用多个项目同时打开同一数据库目录**。更换部署目录仍须迁移文件。
+- 物理备份须先停应用和数据库，再从宿主机完整复制 `data/` 与 `.local-memory/`；Linux 上通常需要 sudo/root。应用容器内的数据库底层目录已被遮蔽，不能从应用容器打包它。主机损坏仍会丢数据，备份必须另存。
 - 直接在宿主机跑 `pnpm web` 不会自动连接这个未发布端口的数据库；本方案的应用、迁移和维护均通过 Compose 执行。
+
+### 从上一版命名卷转移（仅已运行过旧 Compose 时需要）
+
+上一版数据仍在 Docker 命名卷（通常 `<旧项目名>_surreal-memory`），修改挂载不会自动搬数据。**保留原来的 `.local-memory/` 凭据，停止全部 writer 和数据库，确认旧卷名后再复制到空目录；不要删除旧卷或重建密码。** 下列操作不需要重新跑 SQLite 导入：
+
+```bash
+# 先列出并人工确认旧卷名；不要猜、不要使用 volume prune
+docker volume ls --filter name=surreal-memory
+```
+
+```bash
+# 在项目目录执行。整个过程失败即停止；旧卷只读且保留。
+(
+  set -eu
+  OLD_VOLUME='填入你确认的旧卷名'
+  docker volume inspect "${OLD_VOLUME:?}" >/dev/null
+  docker compose stop pygmalion surrealdb
+  # 其他 CLI/worker 也必须停；不要让旧 Compose 项目还在使用此卷
+  sh deploy/init-memory.sh
+  HOST_DATA="$(pwd -P)/data/surrealdb"
+  docker run --rm --network none --user 0:0 \
+    --mount "type=volume,source=${OLD_VOLUME:?},target=/from,readonly" \
+    --mount "type=bind,source=${HOST_DATA:?},target=/to" \
+    node:24-alpine sh -ec '
+      test -d /from/memory
+      test -z "$(ls -A /to)" || { echo "Target is not empty; refusing to overwrite." >&2; exit 1; }
+      cp -a /from/. /to/
+      chown 65532:65532 /to
+      chmod 700 /to
+    '
+  docker compose up -d --build pygmalion
+)
+```
+
+启动后核对原有记忆，再决定旧卷的长期保留策略。复制中途失败会保留部分目标文件，不能跳过空目录检查强行覆盖；先核对两边状态。切换后新增写入只在宿主机目录中，旧卷不能作为无损直接回滚目标。
 
 ## 1. 已实现的边界
 
@@ -154,7 +193,7 @@ node --env-file=.env --experimental-strip-types scripts/migrate-memory-surreal.t
 记忆检查、向量检查、校准、审计和备份的 pnpm 命令会加载项目可选的环境文件（已导出的环境变量优先），以使用与应用相同的连接配置。它们是面向配置目标的维护命令，不是隔离测试。**迁移 CLI 保持例外：不自动加载环境文件，dry-run 无目标连接。**
 
 - `pnpm data:backup` 导出所选 owner 带 schema/owner/revision/records 的完整 SurrealDB 快照；聊天记录和注册表仍做一致 SQLite 备份，同时复制脚本列出的本地状态文件。不是只备份“当前可见事实”，也不是所有 owner/所有上传附件的全站备份。
-- 多个存储之间没有分布式一致性事务。要获得可恢复的整体切点，应暂停 writer；生产还应配置并验证 SurrealDB 自身的备份恢复流程。
+- 多个存储之间没有分布式一致性事务。要获得可恢复的整体切点，应暂停 writer；物理备份还须停止数据库，再从宿主机备份完整 `data/`（包含 `data/surrealdb/`）和 `.local-memory/`。不能热拷 SurrealKV 文件，也不能从已遮蔽底层目录的应用容器打包物理库；命令见[部署备份说明](<deploy.md#六备份>)。生产应演练恢复流程。
 - 诊断和向量检查脚本直接读取仓储快照，不再打开记忆 SQLite，也不触发编码服务。迁移保留原向量；正常应用加载后的缺失向量补算仍遵循原 embedding 配置，和迁移本身分离。
 - `data:rebuild --persona=SOURCE --target=NEW_STAGING_ID` 重放到独立空 staging owner。拒绝原地清库、`--fresh` 和覆盖非空目标；`--resume` 仅接受匹配源摘要/owner/revision 的检查点。它是基于聊天重抽取，**不是历史记忆无损迁移**。
 - 无自动恢复 CLI；备份可读不等于已完成灾难恢复演练。
@@ -166,7 +205,7 @@ pnpm typecheck
 pnpm test:memory
 # 显式选择：需要本机 Docker，固定版本镜像、容器内部临时持久存储，无主机挂载。
 pnpm test:memory:integration
-# 显式选择：复制真实 Compose 拓扑到临时项目，随机凭据/合成数据/一次性持久卷
+# 显式选择：复制真实 Compose 拓扑到临时项目，随机凭据/合成数据/临时宿主机目录
 pnpm test:memory:local-integration
 ```
 
@@ -174,6 +213,6 @@ pnpm test:memory:local-integration
 
 [真实服务集成入口](<../scripts/test-memory-integration.ts>) 仅访问自己创建的 loopback Docker 容器：固定 SurrealDB 4.0.2、随机测试凭证、无主机数据挂载、子进程清空应用配置、合成 SQLite 源，结束删除该容器与临时目录。不连接已有实例、不读取真实数据。本轮已通过：真实 RPC、原生关系/联想边、首次与已有 owner 并发 CAS、原子失败回滚、服务已提交后丢 ACK 与精确重放、SQLite 迁移与回读、UUID/日期样式文本及 Float32 含负零保真。还实际重启了容器内数据库服务，确认图、向量、记录与迁移回执保留。这仍不能替代生产权限、备份恢复、网络分区/崩溃恢复/负载测试。
 
-[本机部署集成入口](<../scripts/test-memory-local-integration.ts>) 从实际 Compose 定义构造独立临时项目，保留数据库/初始化/私有网络/应用凭据与挂载配置，不启动真实 LLM 应用。只使用随机测试凭据、合成 SQLite、测试专用持久卷；验证数据库级 Basic 权限、root 凭据不进入应用、迁移及回读、容器重建与重复初始化后的持久性。数据库无发布端口，清理仅针对本次随机项目标签资源。普通隔离套件还覆盖凭据生成幂等、权限/符号链接拒绝、认证配置和初始化失败不自动重试查询。
+[本机部署集成入口](<../scripts/test-memory-local-integration.ts>) 从实际 Compose 定义构造独立临时项目，保留数据库/初始化/私有网络/应用凭据与挂载配置，不启动真实 LLM 应用。只使用随机测试凭据、合成 SQLite、临时宿主机绑定目录；检查运行中容器的实际 bind 类型和源路径、宿主机目录中的数据库文件，验证数据库级 Basic 权限、root 凭据及底层数据库文件不进入应用、迁移及回读，以及整套 `down --volumes` 后重建并重复初始化的数据持久性。数据库无发布端口，清理仅针对本次随机项目标签资源及已验证的临时目录。普通隔离套件还覆盖凭据生成幂等、权限/符号链接拒绝、认证配置和初始化失败不自动重试查询。
 
 [旧 smoke 入口](<../scripts/smoke-test.sh>) 已改为安全兼容包装器。旧的直接 SQL 修改记忆、重启后检查测试库的整套 HTTP 冒烟不再适用；不能把新包装器通过说成原来的完整 HTTP E2E 覆盖。

@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -23,6 +23,8 @@ async function worker(): Promise<void> {
   assert.equal(process.env["PYGMALION_MEMORY_SURREAL_TOKEN"], "");
   assert.equal(process.env["SURREAL_PASS"], undefined, "application must not receive root credentials");
   assert.ok(!existsSync("/app/.local-memory/root.env"), "project bind must not reveal root credentials");
+  assert.deepEqual(readdirSync("/app/data/surrealdb"), [], "application must not see raw database files");
+  writeFileSync("/app/data/surrealdb/application-only", "tmpfs, not the host database");
   const { createSurrealMemoryRepositoryFromEnv } = await import("../src/memory/surreal.ts");
   const { readLegacyMemory, migrateMemory } = await import("../src/memory/migrate.ts");
   const { DatabaseSync } = await import("node:sqlite");
@@ -54,6 +56,22 @@ async function main(): Promise<void> {
   assert.ok(!process.env.DOCKER_HOST || process.env.DOCKER_HOST === host, "Unset DOCKER_HOST first");
   const parent = realpathSync(tmpdir()), root = mkdtempSync(join(parent, "pyg-local-compose-"));
   const project = `pyg-local-fixture-${randomUUID()}`, network = `${project}-shared`;
+  const databaseDir = join(root, "data/surrealdb");
+  const checkFixturePath = () => {
+    assert.equal(realpathSync(root), root); assert.equal(dirname(root), parent); assert.ok(basename(root).startsWith("pyg-local-compose-"));
+    assert.equal(realpathSync(databaseDir), databaseDir);
+  };
+  // Root is needed only to inspect/clean this fresh 65532-owned test directory on Linux.
+  const hostDirectory = (script: string, readonly = true) => {
+    checkFixturePath();
+    return run("docker", ["run", "--rm", "--network", "none", "--user", "0:0", "--label", `pyg.fixture=${project}`,
+      "--mount", `type=bind,source=${databaseDir},target=/data${readonly ? ",readonly" : ""}`,
+      "node:24-alpine", "node", "-e", script], root, env);
+  };
+  const checkHostFiles = () => hostDirectory(`const fs=require('node:fs'), assert=require('node:assert/strict');
+    assert.ok(fs.readdirSync('/data/memory').length > 0);
+    assert.ok(!fs.existsSync('/data/application-only'));
+    console.log('✓ Database files exist in the host bind directory, isolated from application writes');`);
   let configured = false, networkCreated = false;
   const compose = (...args: string[]) => run("docker", ["compose", "--project-name", project, "-f", "fixture-compose.json", ...args], root, env);
   try {
@@ -72,6 +90,12 @@ async function main(): Promise<void> {
     assert.ok(!config.services.surrealdb.ports?.length, "database must not publish host ports");
     assert.deepEqual(Object.keys(config.services.surrealdb.networks), ["memory"]);
     assert.equal(config.networks.memory.internal, true);
+    assert.equal(config.volumes?.["surreal-memory"], undefined, "memory must not use a Docker-managed named volume");
+    for (const service of ["surrealdb", "memory-volume-init"]) {
+      const mount = config.services[service].volumes.find((v: { target: string }) => v.target === "/data");
+      assert.equal(mount.type, "bind"); assert.equal(mount.source, databaseDir);
+      assert.equal(mount.bind?.create_host_path ?? false, false, "missing host paths must fail, not create an empty database");
+    }
     assert.equal(config.services.pygmalion.environment.SURREAL_PASS, undefined);
     // Keep the exact deployment env/network/mounts, but avoid building/running the LLM application.
     delete config.services.pygmalion.build;
@@ -93,12 +117,21 @@ async function main(): Promise<void> {
       throw new Error(`Fixture bootstrap failed (exit ${initExit}): ${log}`);
     }
     const args = ["run", "--rm", "--no-deps", "pygmalion", "node", "--no-warnings", "--experimental-strip-types", "scripts/test-memory-local-integration.ts", "--worker"];
+    const database = compose("ps", "--quiet", "surrealdb");
+    const mounts = JSON.parse(run("docker", ["inspect", "--format", "{{json .Mounts}}", database], root, env)) as Array<{ Type: string; Source: string; Destination: string }>;
+    const mount = mounts.find((m) => m.Destination === "/data");
+    assert.ok(mount); assert.equal(mount.Type, "bind"); assert.equal(mount.Source, databaseDir);
     console.log(compose(...args));
-    // Recreate (not merely restart) the database container; the named volume must survive.
-    compose("up", "-d", "--no-deps", "--force-recreate", "surrealdb");
-    compose("run", "--rm", "--no-deps", "memory-init");
+    console.log(checkHostFiles());
+    // Destroy all fixture containers/volumes, not just restart. The HOST directory must survive.
+    assert.equal(run("docker", ["inspect", "--format", '{{index .Config.Labels "com.docker.compose.project"}}', database], root, env), project);
+    compose("down", "--volumes");
+    console.log(checkHostFiles());
+    compose("up", "-d", "memory-init");
+    assert.equal(run("docker", ["wait", compose("ps", "--all", "--quiet", "memory-init")], root, env), "0");
     console.log(compose(...args));
-    console.log("PASS: real local Compose topology, scoped authentication, migration and volume persistence");
+    console.log(checkHostFiles());
+    console.log("PASS: host bind mount survives full Compose teardown; scoped auth, migration and raw-file isolation verified");
   } finally {
     if (configured) {
       // Remove ONLY resources carrying this fresh fixture project label. Never use a real project name.
@@ -108,6 +141,16 @@ async function main(): Promise<void> {
       const volumes = run("docker", ["volume", "ls", "--quiet", "--filter", `label=com.docker.compose.project=${project}`], root, env).split(/\s+/u).filter(Boolean);
       for (const volume of volumes) assert.equal(run("docker", ["volume", "inspect", "--format", '{{index .Labels "com.docker.compose.project"}}', volume], root, env), project);
       compose("down", "--volumes", "--remove-orphans");
+      // Native Linux keeps uid 65532 on the host. Remove only this checked fixture's
+      // database files, then restore directory ownership so the host can clean up.
+      hostDirectory(`const fs=require('node:fs'), path=require('node:path'), assert=require('node:assert/strict');
+        assert.equal(fs.realpathSync('/data'), '/data');
+        for (const name of fs.readdirSync('/data')) {
+          const target=path.resolve('/data', name);
+          assert.equal(path.dirname(target), '/data'); assert.equal(fs.realpathSync(target), target);
+          fs.rmSync(target, {recursive:true});
+        }
+        fs.chownSync('/data', ${process.getuid!()}, ${process.getgid!()}); fs.chmodSync('/data', 0o700);`, false);
     }
     if (networkCreated) {
       assert.equal(run("docker", ["network", "inspect", "--format", '{{index .Labels "pyg.fixture"}}', network], root, env), project);

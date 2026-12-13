@@ -25,7 +25,7 @@
 
 ## 一、准备数据
 
-旧版数据在应用数据目录（人格、SQLite 记忆、聊天记录）。**首次迁移先把完整旧数据从 Mac 拷到服务器**；切换后长期记忆位于本机 Docker 持久卷，不能只拷贝这个目录搬迁新部署。
+旧版数据在应用数据目录（人格、SQLite 记忆、聊天记录）。**首次迁移先把完整旧数据从 Mac 拷到服务器**；切换后长期记忆显式绑定在宿主机 `data/surrealdb/`，也在这个数据目录内；搬迁新部署须先停应用与数据库，再连同 `.local-memory/` 凭据一起完整复制，不能热拷数据库。
 
 ```bash
 # 在 Mac 上
@@ -110,12 +110,12 @@ PYGMALION_PASSWORD=换成你自己的密码
 
 ## 四、本机数据库与应用一起启动
 
-**SurrealDB 就部署在这台服务器的 Docker 中，不需要云账号或手动 token。** 记忆落本机 SurrealKV 持久卷；数据库不发布宿主机端口，只接入与应用之间的私有 Docker 网络，不加入 nginx 共享网络。
+**SurrealDB 就部署在这台服务器的 Docker 中，不需要云账号或手动 token。** 记忆通过 `./data/surrealdb:/data` 显式写到宿主机，SurrealKV 实际文件在 `data/surrealdb/memory/`，不使用 Docker 命名卷；数据库不发布宿主机端口，只接入与应用之间的私有 Docker 网络，不加入 nginx 共享网络。
 
 先确保环境配置中的 `NGINX_NETWORK` 与 nginx 实际网络一致，再初始化本机随机数据库密码：
 
 ```bash
-sh deploy/init-memory.sh       # 需要 openssl；只生成一次，不覆盖已有凭据
+sh deploy/init-memory.sh       # 需要 openssl；生成凭据并准备 data/surrealdb/，不覆盖已有内容
 ```
 
 **已有旧记忆：不要直接起应用。** 先按[本机 Docker 迁移步骤](<memory-surreal-migration.md#0-本机-docker服务器上直接用这一套>)停旧 writer、备份、仅起数据库、预检、导入。每个实际 owner 分别迁移，成功后再运行下面的启动命令。全新空白部署可直接启动：
@@ -128,7 +128,7 @@ curl http://127.0.0.1:8791/healthz
 
 初始化凭据在 `.local-memory/`（0700/0600），不要公开或提交；应用只拿数据库级账号，不拿数据库 root 密码，也不需要维护短期登录 token。再次执行初始化只验证复用旧凭据；缺失/损坏时会拒绝，不自动覆盖已有数据库密码。
 
-**不要 `docker compose down -v`，不要清理 `surreal-memory` 卷。** 容器重建不会删除记忆，但删卷会；更改 Compose 项目名会使用不同的卷，不能用改名方式搬数据。
+**宿主机目录 `data/surrealdb/` 就是数据库，不能删除。** 容器重建、删除命名卷或 `down -v` 不删除这个绑定目录。Linux 上目录由数据库 UID/GID `65532:65532` 持有、权限 0700，查看和备份通常需要 sudo/root；只设置目录本身，不递归改历史文件或其他应用数据。应用容器看不到底层数据库文件，只通过 RPC 访问。若已运行上一版命名卷方案，必须先按[旧卷转移步骤](<memory-surreal-migration.md#从上一版命名卷转移仅已运行过旧-compose-时需要>)把数据复制过来，不能直接起空目录。
 
 看到 `{"ok":true,...}` 就成了。
 
@@ -212,7 +212,21 @@ docker inspect nginx --format '{{range $k,$v := .NetworkSettings.Networks}}{{$k}
 
 ## 六、备份
 
-切换后数据分两处：应用的数据目录（聊天记录/注册表/本地状态/附件）和本机 Docker 的 `surreal-memory` 持久卷（长期记忆）。**只打包应用目录不再是完整备份。**
+应用数据与数据库底层文件都落在宿主机 `data/`，其中 `data/surrealdb/` 是长期记忆。凭据另在 `.local-memory/`。**物理备份在宿主机停库后进行**；应用容器为了隔离权限，看不到底层数据库文件。
+
+```bash
+# 还须停止其他 CLI/worker；备份文件放仓库外并限制权限
+(
+  set -eu
+  docker compose stop pygmalion surrealdb
+  BACKUP="../pygmalion-full-$(date +%Y%m%d-%H%M%S).tgz"
+  sudo sh -c 'umask 077; tar czf "$1" data .local-memory' sh "$BACKUP"
+  # 仅备份成功后启动；失败会保留停机状态供检查
+  docker compose up -d pygmalion
+)
+```
+
+保留文件属主/权限，在停服务状态下恢复，并用原凭据、同版本数据库验证后再开放写入。不能把运行中的 SurrealKV 目录直接复制走。下面是另一种按 owner 的**逻辑快照**，不是上面完整物理备份的替代品：
 
 ```bash
 # 一致切点：先停止所有应用 writer，让数据库继续运行
@@ -224,7 +238,7 @@ docker compose run --rm --no-deps pygmalion \
 docker compose up -d pygmalion
 ```
 
-多个 owner 要分别备份；上传附件另行保存。数据库持久卷和 `.local-memory/` 凭据应另有受保护的独立备份，遵循停写/停库或数据库官方一致备份方式，不能热拷 RocksDB 文件。已有快照导出不等于自动恢复工具；恢复演练、跨存储一致性和回滚限制见[迁移指南](<memory-surreal-migration.md#7-备份与维护变化>)。
+逻辑快照中多个 owner 要分别备份，上传附件也须另存；上面的停库物理备份则包含整个宿主机 `data/` 与数据库凭据。所有备份应存到受保护的另一位置，不能只留在同一磁盘。已有快照导出不等于自动恢复工具；恢复演练、跨存储一致性和回滚限制见[迁移指南](<memory-surreal-migration.md#7-备份与维护变化>)。
 
 ---
 

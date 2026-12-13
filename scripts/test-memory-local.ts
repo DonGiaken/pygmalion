@@ -58,7 +58,34 @@ test("initializer creates private independent credentials once, preserves env an
   assert.deepEqual([f.rootFile, f.appFile].map((file) => statSync(file, { bigint: true }).mtimeNs), mtimes);
   assert.equal(readFileSync(env, "utf8"), "SYNTHETIC_SENTINEL=unchanged\n");
   for (const secret of [rootSecret, appSecret]) assert.ok(!output(first).includes(secret) && !output(again).includes(secret));
+  assert.equal(statSync(join(f.root, "data/surrealdb")).mode & 0o777, 0o700);
 }));
+
+test("initializer preserves host database contents and existing data directory permissions", () => fixture((f) => {
+  const data = join(f.root, "data"), database = join(data, "surrealdb");
+  mkdirSync(data, { mode: 0o750 }); mkdirSync(database, { mode: 0o750 });
+  const marker = join(database, "synthetic-sentinel");
+  writeFileSync(marker, "unchanged", { mode: 0o600 });
+  const before = statSync(marker, { bigint: true }).mtimeNs;
+  for (let i = 0; i < 2; i++) assert.equal(f.run().status, 0);
+  assert.equal(statSync(data).mode & 0o777, 0o750);
+  assert.equal(statSync(database).mode & 0o777, 0o750);
+  assert.equal(readFileSync(marker, "utf8"), "unchanged");
+  assert.equal(statSync(marker, { bigint: true }).mtimeNs, before);
+}));
+
+test("initializer refuses redirected or non-directory host database paths", () => {
+  for (const relative of ["data", "data/surrealdb"]) for (const kind of ["symlink", "dangling", "file"]) fixture((f) => {
+    const target = join(f.root, relative), outside = join(f.root, "synthetic-outside");
+    mkdirSync(outside, { mode: 0o750 });
+    if (relative.includes("/")) mkdirSync(dirname(target));
+    if (kind === "file") writeFileSync(target, "preserve");
+    else symlinkSync(kind === "dangling" ? join(outside, "missing") : outside, target);
+    assertRefused(f);
+    assert.equal(statSync(outside).mode & 0o777, 0o750);
+    if (kind === "file") assert.equal(readFileSync(target, "utf8"), "preserve");
+  });
+});
 
 test("initializer refuses empty and partial existing directories without creating credentials", () => {
   fixture((f) => { privateDirectory(f); assertRefused(f); });

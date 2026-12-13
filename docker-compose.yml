@@ -7,11 +7,15 @@ services:
   memory-volume-init:
     image: node:24-alpine
     restart: "no"
-    # 官方数据库镜像使用 nonroot (65532)。仅初始化卷根目录，不递归改历史文件。
+    # 官方数据库镜像使用 nonroot (65532)。仅设置宿主机绑定目录的属主/权限，不递归改历史文件。
     user: "0:0"
     command: ["node", "-e", "const fs=require('node:fs'); fs.chownSync('/data',65532,65532); fs.chmodSync('/data',0o700)"]
     volumes:
-      - surreal-memory:/data
+      - type: bind
+        source: ./data/surrealdb
+        target: /data
+        bind:
+          create_host_path: false
     network_mode: none
 
   surrealdb:
@@ -23,7 +27,11 @@ services:
         condition: service_completed_successfully
     command: ["start", "--bind", "0.0.0.0:8000", "surrealkv:/data/memory"]
     volumes:
-      - surreal-memory:/data
+      - type: bind
+        source: ./data/surrealdb
+        target: /data
+        bind:
+          create_host_path: false
     networks:
       - memory
     healthcheck:
@@ -82,9 +90,10 @@ services:
       - ./:/app
       # sharp 使用镜像中的 Linux 依赖，不能用宿主机 node_modules。
       - /app/node_modules
-    # 上面的整目录挂载不得让应用读到数据库 root 凭据。
+    # 整目录挂载不能暴露数据库 root 凭据或底层存储；应用只经 RPC 访问记忆。
     tmpfs:
       - /app/.local-memory:rw,noexec,nosuid,nodev,size=64k,mode=0700
+      - /app/data/surrealdb:rw,noexec,nosuid,nodev,size=64k,mode=0700
     working_dir: /app
     command: ["sh", "./deploy/entrypoint.sh"]
     networks:
@@ -95,10 +104,6 @@ services:
       options:
         max-size: "10m"
         max-file: "3"
-
-volumes:
-  # 本机 Docker 持久卷；重启/重建容器不删除。禁止 down -v / volume prune。
-  surreal-memory:
 
 networks:
   memory:
