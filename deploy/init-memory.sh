@@ -1,21 +1,15 @@
 #!/bin/sh
 # Generate local-only credentials once. No Node, dotenv evaluation, or secret output.
 set -eu
-umask 077
+# 凭据默认 owner+group 可读（不 world 可读），让宿主机上 docker/compose 与 git 不是同一
+# 用户时仍能读 env_file；是否进一步收紧/放开由运维自行决定，脚本不再强制 0700/0600 或属主。
+umask 027
 
 fail() { printf '%s\n' "Local memory initialization refused: $1" >&2; exit 1; }
 command -v openssl >/dev/null 2>&1 || fail 'openssl is required.'
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P) || fail 'cannot resolve deploy directory.'
 ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd -P) || fail 'cannot resolve project directory.'
 DIR="$ROOT/.local-memory"
-UID_NOW=$(id -u)
-
-# GNU and BSD stat are supported; do not inspect file contents using shell evaluation.
-if stat -c '%a' "$ROOT" >/dev/null 2>&1; then
-  attributes() { stat -c '%a:%u:%h' "$1"; }
-else
-  attributes() { stat -f '%Lp:%u:%l' "$1"; }
-fi
 
 check_file() {
   file=$1
@@ -23,7 +17,6 @@ check_file() {
   user_key=$3
   password_key=$4
   [ ! -L "$file" ] && [ -f "$file" ] || fail 'credential files must be regular files, not symlinks.'
-  [ "$(attributes "$file")" = "600:$UID_NOW:1" ] || fail 'credential files must be private (0600), singly linked, and owned by the current user.'
   # Exactly two ordered lines with a final newline. Read as data, never source/eval.
   LC_ALL=C awk -v u="$expected_user" -v uk="$user_key" -v pk="$password_key" '
     NR == 1 { if ($0 != uk "=" u) exit 1; next }
@@ -38,8 +31,6 @@ check_file() {
 
 validate() {
   [ ! -L "$DIR" ] && [ -d "$DIR" ] || fail 'credential directory must not be a symlink or non-directory.'
-  dir_attributes=$(attributes "$DIR") || fail 'cannot inspect directory permissions.'
-  case "$dir_attributes" in "700:$UID_NOW:"*) ;; *) fail 'credential directory must be private (0700) and owned by the current user.' ;; esac
   for entry in "$DIR"/* "$DIR"/.[!.]* "$DIR"/..?*; do
     [ -e "$entry" ] || [ -L "$entry" ] || continue
     case "$entry" in "$DIR/root.env"|"$DIR/app.env") ;; *) fail 'credential directory contains unexpected entries.' ;; esac

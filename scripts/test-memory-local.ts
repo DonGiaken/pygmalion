@@ -40,13 +40,13 @@ function assertRefused(f: Fixture): void {
   assert.match(output(result), /refused/i);
 }
 
-test("initializer creates private independent credentials once, preserves env and exact files on rerun", () => fixture((f) => {
+test("initializer creates independent credentials once, preserves env and exact files on rerun", () => fixture((f) => {
   const env = join(f.root, ".env");
   writeFileSync(env, "SYNTHETIC_SENTINEL=unchanged\n", { mode: 0o600 });
   const first = f.run();
   assert.equal(first.error, undefined); assert.equal(first.status, 0, output(first));
-  assert.equal(statSync(f.dir).mode & 0o777, 0o700);
-  for (const file of [f.rootFile, f.appFile]) assert.equal(statSync(file).mode & 0o777, 0o600);
+  assert.equal(statSync(f.dir).mode & 0o777, 0o750);
+  for (const file of [f.rootFile, f.appFile]) assert.equal(statSync(file).mode & 0o777, 0o640);
   const root = readCredentials(f.rootFile), app = readCredentials(f.appFile);
   assert.match(root, /^SURREAL_USER=pygmalion_bootstrap\nSURREAL_PASS=[0-9a-f]{64}\n$/u);
   assert.match(app, /^PYGMALION_MEMORY_SURREAL_USER=pygmalion_memory\nPYGMALION_MEMORY_SURREAL_PASSWORD=[0-9a-f]{64}\n$/u);
@@ -58,7 +58,7 @@ test("initializer creates private independent credentials once, preserves env an
   assert.deepEqual([f.rootFile, f.appFile].map((file) => statSync(file, { bigint: true }).mtimeNs), mtimes);
   assert.equal(readFileSync(env, "utf8"), "SYNTHETIC_SENTINEL=unchanged\n");
   for (const secret of [rootSecret, appSecret]) assert.ok(!output(first).includes(secret) && !output(again).includes(secret));
-  assert.equal(statSync(join(f.root, "data/surrealdb")).mode & 0o777, 0o700);
+  assert.equal(statSync(join(f.root, "data/surrealdb")).mode & 0o777, 0o750);
 }));
 
 test("initializer preserves host database contents and existing data directory permissions", () => fixture((f) => {
@@ -109,18 +109,23 @@ test("initializer refuses directory, file and dangling symlinks without changing
   });
 });
 
-test("initializer refuses unsafe permissions, hardlinks and extra entries instead of fixing them", () => {
-  for (const target of ["directory", "root", "app", "hardlink", "extra"]) fixture((f) => {
+test("initializer accepts relaxed permissions and hardlinks, still refuses unexpected entries", () => {
+  for (const target of ["directory", "root", "app", "hardlink"]) fixture((f) => {
     assert.equal(f.run().status, 0);
     const before = [readCredentials(f.rootFile), readCredentials(f.appFile)];
     if (target === "directory") chmodSync(f.dir, 0o755);
     if (target === "root") chmodSync(f.rootFile, 0o640);
     if (target === "app") chmodSync(f.appFile, 0o644);
     if (target === "hardlink") linkSync(f.rootFile, join(f.root, "linked-secret"));
-    if (target === "extra") writeFileSync(join(f.dir, ".unexpected"), "sentinel");
-    assertRefused(f);
+    const result = f.run();
+    assert.equal(result.status, 0, output(result));
     assert.deepEqual([readCredentials(f.rootFile), readCredentials(f.appFile)], before);
     if (target === "directory") assert.equal(statSync(f.dir).mode & 0o777, 0o755);
+  });
+  fixture((f) => {
+    assert.equal(f.run().status, 0);
+    writeFileSync(join(f.dir, ".unexpected"), "sentinel");
+    assertRefused(f);
   });
 });
 

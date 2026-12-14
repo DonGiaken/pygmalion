@@ -79,7 +79,7 @@ node --env-file=.env --experimental-strip-types scripts/data-rebuild.ts \
 
 ## 3. 数据库配置与持久化
 
-本机 Compose 自动注入数据库级账号密码；应用没有数据库 root 凭据。`.local-memory/` 权限为目录 0700/文件 0600，请与数据库一起保护，不要删除它来“重置密码”。初始化只创建缺失账号，不覆盖已有账号。
+本机 Compose 自动注入数据库级账号密码；应用没有数据库 root 凭据。`.local-memory/` 凭据默认 owner+group 可读（0750/0640，非 world 可读），以兼容宿主机 docker 与 git 不同用户；不再强制 0700/0600 或属主，请自行按需收紧。请与数据库一起保护，不要删除它来“重置密码”。初始化只创建缺失账号，不覆盖已有账号。
 
 宿主机目录由[初始化脚本](<../deploy/init-memory.sh>)准备，拒绝符号链接；Compose 禁止偷偷创建缺失路径。启动时只将数据库目录本身设置为 UID/GID `65532:65532`、权限 0700，不递归改其他数据。Linux 上查看/备份通常需要 sudo。
 
