@@ -23,13 +23,16 @@ services:
     image: surrealdb/surrealdb:v4.0.2
     restart: unless-stopped
     # 低配置机器：容器内存硬上限，防止数据库把所有内存吃光、拖死宿主机。
-    mem_limit: 320m
+    mem_limit: 512m
     env_file: .local-memory/root.env
     # SurrealKV 默认按宿主机内存的 ~40% 自动放大块缓存（2GB 机器约 800MB）且不考虑
     # cgroup 限制（上游已知问题）。显式压小，避免低内存 VPS 被吃穿。
     environment:
       SURREAL_SURREALKV_BLOCK_CACHE_CAPACITY: "67108864"   # 64 MiB
       SURREAL_SURREALKV_MAX_MEMTABLE_SIZE: "33554432"       # 32 MiB
+      # 上游曾报告过 SurrealKV 后台回收任务在低内存下推高 RSS 直至 cgroup OOM，
+      # 把回收周期调长可显著减少被 OOM 杀掉的频率（数据集很小，磁盘回收不着急）。
+      SURREAL_RECLAIM_INTERVAL: "1h"
     depends_on:
       memory-volume-init:
         condition: service_completed_successfully

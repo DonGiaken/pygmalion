@@ -87,7 +87,7 @@ node --env-file=.env --experimental-strip-types scripts/data-rebuild.ts \
 
 自行部署可用数据库级 USER/PASSWORD 或 TOKEN，不能同时设置，见[环境模板](<../.env.example>)。除 loopback 与 Compose 明确允许的精确服务 URL 外，连接要求 HTTPS；认证不自动刷新 token。实测服务版本是 4.0.2，不能推定兼容所有 SurrealDB 版本。
 
-面向 2 核 2GB 服务器，[Compose](<../docker-compose.yml>) 已给各容器加 `mem_limit`（surrealdb 320MB、pygmalion 448MB 等），并把 SurrealKV 默认按宿主机内存自动放大的块缓存压到 64MiB、memtable 压到 32MiB（`SURREAL_SURREALKV_BLOCK_CACHE_CAPACITY` / `SURREAL_SURREALKV_MAX_MEMTABLE_SIZE`）。这些限制用于保证容器失控时不会把宿主机和 SSH 拖死；不要随意移除。
+面向 2 核 2GB 服务器，[Compose](<../docker-compose.yml>) 已给各容器加 `mem_limit`（surrealdb 512MB、pygmalion 448MB 等），并把 SurrealKV 默认按宿主机内存自动放大的块缓存压到 64MiB、memtable 压到 32MiB（`SURREAL_SURREALKV_BLOCK_CACHE_CAPACITY` / `SURREAL_SURREALKV_MAX_MEMTABLE_SIZE`），同时把后台回收周期设为 1 小时（`SURREAL_RECLAIM_INTERVAL=1h`）以减少后台任务频繁推高内存。这些限制用于保证容器失控时不会把宿主机和 SSH 拖死；不要随意移除。
 
 每个 owner 为实际记忆目录相对数据根的路径；移动数据根不变 owner，改相对目录则会换 owner。聊天记录和人格注册表仍为 SQLite，本轮只替换记忆主库。
 
