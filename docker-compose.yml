@@ -7,6 +7,7 @@ services:
   memory-volume-init:
     image: node:24-alpine
     restart: "no"
+    mem_limit: 64m
     # 官方数据库镜像使用 nonroot (65532)。仅设置宿主机绑定目录的属主/权限，不递归改历史文件。
     user: "0:0"
     command: ["node", "-e", "const fs=require('node:fs'); fs.chownSync('/data',65532,65532); fs.chmodSync('/data',0o700)"]
@@ -21,7 +22,14 @@ services:
   surrealdb:
     image: surrealdb/surrealdb:v4.0.2
     restart: unless-stopped
+    # 低配置机器：容器内存硬上限，防止数据库把所有内存吃光、拖死宿主机。
+    mem_limit: 320m
     env_file: .local-memory/root.env
+    # SurrealKV 默认按宿主机内存的 ~40% 自动放大块缓存（2GB 机器约 800MB）且不考虑
+    # cgroup 限制（上游已知问题）。显式压小，避免低内存 VPS 被吃穿。
+    environment:
+      SURREAL_SURREALKV_BLOCK_CACHE_CAPACITY: "67108864"   # 64 MiB
+      SURREAL_SURREALKV_MAX_MEMTABLE_SIZE: "33554432"       # 32 MiB
     depends_on:
       memory-volume-init:
         condition: service_completed_successfully
@@ -49,6 +57,7 @@ services:
   memory-init:
     image: node:24-alpine
     restart: "no"
+    mem_limit: 128m
     env_file:
       - .local-memory/root.env
       - .local-memory/app.env
@@ -65,10 +74,13 @@ services:
     build: .
     container_name: pygmalion
     restart: unless-stopped
+    # 2 核 2GB 机器：给应用容器硬上限 + 限制 Node 老生代，失控也只影响本容器。
+    mem_limit: 448m
     env_file:
       - .env
       - .local-memory/app.env
     environment:
+      NODE_OPTIONS: "--max-old-space-size=320 --unhandled-rejections=warn"
       PYGMALION_AUTH_FILE: /app/.env
       PYGMALION_DATA_DIR: /app/data
       PYGMALION_HOST: 0.0.0.0

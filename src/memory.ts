@@ -1304,18 +1304,28 @@ export class MemoryStore {
    */
   async applyForgetting(now: Date): Promise<number> {
     const stamp = now.getTime() / 1000;
-    return this.mutate((draft) => {
-      if (!Number.isFinite(stamp)) throw new Error("Invalid forgetting time");
-      let archived = 0;
-      for (const row of draft.rows) {
-        if (!["fact", "image", "image-detail", "image-element"].includes(row.kind) || row.archivedAt) continue;
-        if (draft.effectiveStrength(row, new Date(stamp * 1000)) < 0.02) {
-          row.archivedAt = stamp;
-          archived++;
+    if (!Number.isFinite(stamp)) throw new Error("Invalid forgetting time");
+    // 每次只归档一小批：历史上全量聊天重建后可能有大量旧消息同时过期，
+    // 一次 commit 会带着每条记录的完整向量，容易超过 SurrealDB 单次 RPC 请求体上限，
+    // 导致启动即失败并反复重启。分批后单次提交有界，失败的只是这一小批。
+    let archived = 0;
+    for (;;) {
+      const batch = await this.mutate((draft) => {
+        let count = 0;
+        for (const row of draft.rows) {
+          if (count >= 64) break;
+          if (!["fact", "image", "image-detail", "image-element"].includes(row.kind) || row.archivedAt) continue;
+          if (draft.effectiveStrength(row, new Date(stamp * 1000)) < 0.02) {
+            row.archivedAt = stamp;
+            count++;
+          }
         }
-      }
-      return archived;
-    });
+        return count;
+      });
+      archived += batch;
+      if (batch < 64) break;
+    }
+    return archived;
   }
 
   get factCount(): number {

@@ -200,6 +200,20 @@ console.log("\n── 归档：旧的不重要记忆淡出但仍在 ──");
   cleanup(dir);
 }
 
+console.log("\n── 归档分批提交：大批旧记忆全部归档且不撑爆单次请求 ──");
+{
+  const { store, dir } = await fresh();
+  const now = new Date("2026-11-24T15:00:00Z");
+  const stamp = now.getTime() / 1000 - 400 * 86400;
+  await store.addFacts(Array.from({ length: 130 }, (_, i) => ({
+    text: `旧消息 ${i}`, importance: 0.05, createdAt: stamp, updatedAt: stamp,
+  })));
+  const archived = await store.applyForgetting(now);
+  eq("130 条旧记忆全部归档", archived, 130);
+  eq("归档后活跃事实数为 0", store.factCount, 0);
+  cleanup(dir);
+}
+
 // ---------------------------------------------------------------- 迁移与降级
 
 console.log("\n── 旧记忆文件不妨碍聊天重建，不自动导入或改名 ──");

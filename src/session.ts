@@ -378,7 +378,8 @@ export class Session {
 
   /** 所有入口先等待权威快照；初始化失败不伪装成空记忆。 */
   ready(): Promise<void> {
-    return this.initialization ??= (async () => {
+    if (this.initialization) return this.initialization;
+    const init = (async () => {
       await this.memory.load();
       this.archived = await this.memory.applyForgetting(this.clock());
       this.messages = this.memory.recentTurns(HISTORY_REPLAY).map((turn) => ({
@@ -386,6 +387,10 @@ export class Session {
         content: turn.content,
       }));
     })();
+    this.initialization = init;
+    // 初始化失败不要永久缓存 rejected promise，允许后续请求在数据库恢复后重试。
+    init.catch(() => { if (this.initialization === init) this.initialization = null; });
+    return init;
   }
 
   // ------------------------------------------------------------ 查询

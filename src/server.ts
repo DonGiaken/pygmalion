@@ -56,6 +56,20 @@ import {
   thinkDelayMs,
 } from "./session.ts";
 
+// ★ 进程级兜底：SurrealDB/LLM 等后台异步失败不能让整个进程崩溃退出。
+//   否则容器会陷入“崩溃→重启→重新加载整库→再崩溃”的循环，低内存机器很容易被拖死。
+//   只记录错误并继续运行；数据库写入失败会在具体请求/轮询结果中明确体现。
+process.on("unhandledRejection", (reason) => {
+  const message = reason instanceof Error ? reason.message : String(reason);
+  reportProblem(`后台异步错误（进程继续运行）：${message}`);
+  traceEvent("unhandled-rejection", { message });
+});
+process.on("uncaughtException", (error) => {
+  const message = error instanceof Error ? error.message : String(error);
+  reportProblem(`未捕获异常（进程继续运行）：${message}`);
+  traceEvent("uncaught-exception", { message });
+});
+
 // ★ 人格是数据：默认人格来自注册表（数据库），env 只是显式覆盖。
 const RESOLVED_PERSONA = resolveDefaultPersonaId();
 if (!RESOLVED_PERSONA) {
@@ -229,7 +243,13 @@ function sessionFor(personaId: string, avatarId: string, fresh = false): Session
 
 /** 当前在用的 Session（换人格/换像时整体替换；记忆目录不变则记忆连贯） */
 let session = sessionFor(currentAvatar.currentPersona, currentAvatar.id);
-await session.ready();
+try {
+  await session.ready();
+} catch (error) {
+  // 启动时数据库暂时不可用不应导致顶层 await 失败 → 进程退出 → 容器重启循环。
+  reportProblem(`启动时记忆加载失败（服务继续运行，稍后请求会重试）：${(error as Error).message}`);
+  traceEvent("startup-memory-failed", { message: (error as Error).message });
+}
 
 /** 人格的"设定摘要"——给人设面板看的（类型标签/作息/性格分/情绪基线） */
 function personaDetails(rec: {
