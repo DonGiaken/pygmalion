@@ -56,18 +56,23 @@ import {
   thinkDelayMs,
 } from "./session.ts";
 
+// 进程级兜底要用到问题记录；它的变量必须先于处理器初始化，否则 TDZ 会把
+// 原本的错误遮成 "Cannot access 'lastProblem' before initialization"。
+let lastProblem: { message: string; at: number } | null = null;
+
 // ★ 进程级兜底：SurrealDB/LLM 等后台异步失败不能让整个进程崩溃退出。
 //   否则容器会陷入“崩溃→重启→重新加载整库→再崩溃”的循环，低内存机器很容易被拖死。
 //   只记录错误并继续运行；数据库写入失败会在具体请求/轮询结果中明确体现。
+function handleProcessFailure(message: string, event: string): void {
+  // 兜底处理自身绝不能再抛异常，否则仍会把进程带崩。
+  try { reportProblem(`${event}（进程继续运行）：${message}`); } catch { /* ignore */ }
+  try { traceEvent(event, { message }); } catch { /* ignore */ }
+}
 process.on("unhandledRejection", (reason) => {
-  const message = reason instanceof Error ? reason.message : String(reason);
-  reportProblem(`后台异步错误（进程继续运行）：${message}`);
-  traceEvent("unhandled-rejection", { message });
+  handleProcessFailure(reason instanceof Error ? reason.message : String(reason), "后台异步错误");
 });
 process.on("uncaughtException", (error) => {
-  const message = error instanceof Error ? error.message : String(error);
-  reportProblem(`未捕获异常（进程继续运行）：${message}`);
-  traceEvent("uncaught-exception", { message });
+  handleProcessFailure(error instanceof Error ? error.message : String(error), "未捕获异常");
 });
 
 // ★ 人格是数据：默认人格来自注册表（数据库），env 只是显式覆盖。
@@ -764,8 +769,6 @@ let lastUserTypingAt = 0;
  *   表现为"发了消息她没回，什么都不知道"。
  *   现在存下来给轮询取走，同时打 stderr。
  */
-let lastProblem: { message: string; at: number } | null = null;
-
 function reportProblem(message: string): void {
   lastProblem = { message, at: Date.now() };
   console.error(`[pygmalion] 出错：${message}`);
