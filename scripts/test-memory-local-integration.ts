@@ -27,26 +27,14 @@ async function worker(): Promise<void> {
   assert.deepEqual(readdirSync("/app/data/surrealdb"), [], "application must not see raw database files");
   writeFileSync("/app/data/surrealdb/application-only", "tmpfs, not the host database");
   const { createSurrealMemoryRepositoryFromEnv } = await import("../src/memory/surreal.ts");
-  const { readLegacyMemory, migrateMemory } = await import("../src/memory/migrate.ts");
-  const { DatabaseSync } = await import("node:sqlite");
-  const source = "/app/data/synthetic.sqlite3", owner = "personas/synthetic/memory";
+  const owner = "personas/synthetic/memory";
   const repository = createSurrealMemoryRepositoryFromEnv(owner);
-  if (!existsSync(source)) {
-    const db = new DatabaseSync(source);
-    db.exec(`CREATE TABLE memories (id TEXT PRIMARY KEY, kind TEXT, text TEXT, embedding BLOB, embedding_model TEXT, strength REAL, importance REAL, confidence REAL, valence REAL, intensity REAL, keywords TEXT, source TEXT, revision INTEGER, superseded_by TEXT, archived_at REAL, created_at REAL, updated_at REAL, last_accessed_at REAL, access_count INTEGER);
-      INSERT INTO memories VALUES ('fixture-local','fact','合成本机 Docker 迁移',NULL,NULL,0.4,0.5,0.6,NULL,NULL,'["合成"]','user',1,NULL,NULL,1000,2000,NULL,0);`);
-    db.close();
-  }
-  const snapshot = readLegacyMemory(source, owner);
-  const previous = await repository.load();
-  const expected = previous.revision === 0 ? "applied" : "verified-rerun";
-  assert.equal((await migrateMemory(snapshot, repository, { apply: true, sourceStopped: true })).mode, expected);
-  assert.deepEqual((await repository.load()).records, snapshot.records);
-  assert.equal((await migrateMemory(snapshot, repository, { apply: true, sourceStopped: true })).mode, "verified-rerun");
+  const snapshot = await repository.load();
+  assert.ok(snapshot.revision >= 0);
   // Prove the scoped account is not root: another database cannot be queried with this auth scope.
   const denied = createSurrealMemoryRepositoryFromEnv(owner, { ...process.env, PYGMALION_MEMORY_SURREAL_DB: "not_authorized" });
   await assert.rejects(() => denied.load());
-  console.log(`✓ Local DB-scoped Basic auth, private network, masked root credentials, migration ${expected}`);
+  console.log("✓ Local DB-scoped Basic auth, private network and masked root credentials");
 
   // The new default path does NOT import legacy memory: replay durable messages through the shared API.
   const { MemoryStore } = await import("../src/memory.ts");
@@ -106,7 +94,7 @@ async function main(): Promise<void> {
   let configured = false, networkCreated = false;
   const compose = (...args: string[]) => run("docker", ["compose", "--project-name", project, "-f", "fixture-compose.json", ...args], root, env);
   try {
-    for (const relative of ["docker-compose.yml", "deploy/init-memory.sh", "deploy/bootstrap-memory.ts", "scripts/test-memory-local-integration.ts", "src/paths.ts", "src/memory/surreal.ts", "src/memory/repository.ts", "src/memory/migrate.ts", "src/memory/model.ts"]) {
+    for (const relative of ["docker-compose.yml", "deploy/init-memory.sh", "deploy/bootstrap-memory.ts", "scripts/test-memory-local-integration.ts", "src/paths.ts", "src/memory/surreal.ts", "src/memory/repository.ts", "src/memory/model.ts"]) {
       const target = join(root, relative); mkdirSync(dirname(target), { recursive: true }); copyFileSync(join(sourceRoot, relative), target);
     }
     // Copy code only, never the real data directory, credentials, or deployment environment.
@@ -165,7 +153,7 @@ async function main(): Promise<void> {
     assert.equal(run("docker", ["wait", compose("ps", "--all", "--quiet", "memory-init")], root, env), "0");
     console.log(compose(...args));
     console.log(checkHostFiles());
-    console.log("PASS: host bind mount survives full Compose teardown; scoped auth, migration and raw-file isolation verified");
+    console.log("PASS: host bind mount survives full Compose teardown; scoped auth, chat-memory replay and raw-file isolation verified");
   } finally {
     if (configured) {
       // Remove ONLY resources carrying this fresh fixture project label. Never use a real project name.

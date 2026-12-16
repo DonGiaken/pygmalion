@@ -3,7 +3,7 @@ import type {
   MemoryActivationRecord, MemoryBinding, MemoryEpisode, MemoryEvidence,
   MemoryRelation, MemoryWriteContext, RecallOptions,
 } from "./model.ts";
-import type { MemoryRecord } from "./repository.ts";
+import { sameMemoryValue, type MemoryChange, type MemoryRecord } from "./repository.ts";
 
 export function memoryIdentity(parts: string[]): string {
   return createHash("sha256").update(JSON.stringify(parts)).digest("hex");
@@ -43,7 +43,35 @@ export class MemoryGraph {
     return records;
   }
 
-  clone(): MemoryGraph { return new MemoryGraph(this.records()); }
+  clone(): MemoryGraph {
+    const copy = new MemoryGraph();
+    copy.evidence = new Map([...this.evidence].map(([id, value]) => [id, structuredClone(value)]));
+    copy.episodes = new Map([...this.episodes].map(([id, value]) => [id, structuredClone(value)]));
+    copy.bindings = new Map([...this.bindings].map(([id, value]) => [id, structuredClone(value)]));
+    copy.relations = new Map([...this.relations].map(([id, value]) => [id, structuredClone(value)]));
+    copy.activations = new Map([...this.activations].map(([id, value]) => [id, structuredClone(value)]));
+    return copy;
+  }
+
+  /** Compare this (draft/current) graph with an older snapshot without cloning the full graph twice. */
+  changesFrom(previous: MemoryGraph): MemoryChange[] {
+    const out: MemoryChange[] = [];
+    const diff = <T extends object>(table: MemoryChange["table"], current: Map<string, T>, old: Map<string, T>) => {
+      for (const [id, data] of current) {
+        const before = old.get(id);
+        if (!before || !sameMemoryValue(before, data)) {
+          out.push({ table, id, data: structuredClone(data) as Record<string, unknown> });
+        }
+      }
+      for (const id of old.keys()) if (!current.has(id)) out.push({ table, id, data: null });
+    };
+    diff("memory_evidence", this.evidence, previous.evidence);
+    diff("memory_episode", this.episodes, previous.episodes);
+    diff("memory_binding", this.bindings, previous.bindings);
+    diff("memory_relation", this.relations, previous.relations);
+    diff("memory_activation", this.activations, previous.activations);
+    return out;
+  }
 
   binding(id: string): MemoryBinding | undefined {
     const binding = this.bindings.get(id);

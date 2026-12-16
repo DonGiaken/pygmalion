@@ -96,17 +96,21 @@ function authHeaders(options: SurrealMemoryRepositoryOptions, namespace: string,
   return { Authorization: `Basic ${Buffer.from(`${user}:${password}`, "utf8").toString("base64")}`,
     "surreal-auth-ns": namespace, "surreal-auth-db": database };
 }
-// Bootstrap only the isolated authoritative namespace, within the same transaction
-// as every read/write. Never OVERWRITE an existing schema or grant public access.
-const DEFINITIONS = [...MEMORY_TABLES.map((table) => {
+// Bootstrap only the isolated authoritative namespace. The schema is sent once per
+// repository instance, not on every read/write. Never OVERWRITE existing schema or
+// grant public access. Owner-scoped queries filter by storeId, so index those fields.
+const TABLE_DEFINITIONS = [...MEMORY_TABLES.map((table) => {
   const trace = memoryPhysicalTable("memory_trace");
   const type = table === "memory_relation" ? `RELATION IN ${trace}|${memoryPhysicalTable("memory_evidence")}|${memoryPhysicalTable("memory_episode")} OUT ${trace} ENFORCED`
     : table === "memory_link" ? `RELATION IN ${trace} OUT ${trace} ENFORCED` : "NORMAL";
   return `DEFINE TABLE IF NOT EXISTS ${memoryPhysicalTable(table)} SCHEMALESS TYPE ${type} PERMISSIONS NONE;`;
 }), ...["owner", "receipt"].map((table) => `DEFINE TABLE IF NOT EXISTS ${MEMORY_PREFIX}${table} SCHEMALESS TYPE NORMAL PERMISSIONS NONE;`)];
+const INDEX_DEFINITIONS = [...MEMORY_TABLES.map((table) => memoryPhysicalTable(table)), `${MEMORY_PREFIX}receipt`]
+  .map((table) => `DEFINE INDEX IF NOT EXISTS ${table}_storeId ON ${table} FIELDS storeId;`);
+const DEFINITIONS = [...TABLE_DEFINITIONS, ...INDEX_DEFINITIONS];
 interface Query { sql: string; vars: Record<string, unknown>; statements: number; }
 function query(parts: string[], vars: Record<string, unknown>): Query {
-  return { sql: ["BEGIN TRANSACTION;", ...DEFINITIONS, ...parts.slice(0, -1), "COMMIT TRANSACTION;", parts.at(-1)!].join("\n"), vars, statements: parts.length + DEFINITIONS.length };
+  return { sql: ["BEGIN TRANSACTION;", ...parts.slice(0, -1), "COMMIT TRANSACTION;", parts.at(-1)!].join("\n"), vars, statements: parts.length };
 }
 function baseVars(storeId: string): Record<string, unknown> {
   return { storeId, schema: MEMORY_SCHEMA, ownerTable: `${MEMORY_PREFIX}owner`, ownerId: ownerId(storeId), receiptTable: `${MEMORY_PREFIX}receipt` };
@@ -126,6 +130,13 @@ function loadQuery(storeId: string): Query {
     `LET $snapshot = { schema: $schema, storeId: $storeId, owner: $owner, orphanReceipts: (SELECT id FROM type::table($receiptTable) WHERE storeId = $storeId LIMIT 1), records: { ${tables} } };`,
     "RETURN $snapshot;",
   ], vars);
+}
+/** Cheap owner revision read used to skip full-snapshot refreshes when nothing changed. */
+function revisionQuery(storeId: string): Query {
+  return query([
+    `LET $owner = (SELECT revision, schema, storeId FROM ${OWNER});`,
+    `RETURN { schema: $schema, storeId: $storeId, owner: $owner };`,
+  ], baseVars(storeId));
 }
 /** All user text remains in RPC vars, never in generated SurrealQL. */
 function commitQuery(storeId: string, commit: MemoryCommit, digest: string): Query {
@@ -264,6 +275,7 @@ export class SurrealMemoryRepository implements MemoryRepository {
   #fetch: typeof globalThis.fetch;
   #injected: boolean;
   #timeoutMs: number;
+  #schemaReady = false;
   constructor(options: SurrealMemoryRepositoryOptions) {
     if (!isId(options.storeId)) fail("configuration", "SurrealDB memory requires an explicit owner storeId.");
     this.storeId = options.storeId;
@@ -288,11 +300,15 @@ export class SurrealMemoryRepository implements MemoryRepository {
   }
   async #query(q: Query): Promise<unknown> {
     this.#guard();
+    const includeSchema = !this.#schemaReady;
+    const sqlWithSchema = includeSchema
+      ? q.sql.replace("BEGIN TRANSACTION;\n", `BEGIN TRANSACTION;\n${DEFINITIONS.join("\n")}\n`)
+      : q.sql;
     // SurrealDB 4.0's legacy JSON RPC decoder auto-coerces UUID/date/record-like
     // strings. Decode ONE JSON string with its RFC8259 decoder instead, preserving
     // every domain string (and signed-zero float). Only generated identifiers are
     // rewritten here; user content never becomes executable SurrealQL.
-    const sql = this.#scope + `LET $wireVars = encoding::json::decode($wire);\n` + q.sql.replace(/\$([A-Za-z_][A-Za-z0-9_]*)/gu,
+    const sql = this.#scope + `LET $wireVars = encoding::json::decode($wire);\n` + sqlWithSchema.replace(/\$([A-Za-z_][A-Za-z0-9_]*)/gu,
       (match, name: string) => Object.hasOwn(q.vars, name) ? `$wireVars.${name}` : match);
     const body = canonicalMemoryJson({ id: RPC_ID, method: "query", params: [sql, { wire: canonicalMemoryJson(q.vars) }] });
     const controller = new AbortController();
@@ -307,11 +323,27 @@ export class SurrealMemoryRepository implements MemoryRepository {
       if (!response.ok || response.status !== 200 || response.redirected) fail("http", "SurrealDB HTTP request failed; no commit acknowledgement.");
       let value: unknown;
       try { value = await response.json(); } catch { return fail("protocol", "SurrealDB response was not valid JSON; no commit acknowledgement."); }
-      return responseValue(value, q.statements + 2);
+      const result = responseValue(value, q.statements + (includeSchema ? DEFINITIONS.length : 0) + 2);
+      if (includeSchema) this.#schemaReady = true;
+      return result;
     };
     try { return await Promise.race([request(), deadline]); } finally { clearTimeout(timer); controller.abort(); }
   }
   async load(): Promise<MemorySnapshot> { return snapshot(await this.#query(loadQuery(this.storeId)), this.storeId); }
+  async getRevision(): Promise<number> {
+    const value = await this.#query(revisionQuery(this.storeId));
+    if (!isObject(value) || value.schema !== MEMORY_SCHEMA || value.storeId !== this.storeId ||
+        !Array.isArray(value.owner) || value.owner.length > 1) {
+      fail("schema", "SurrealDB memory owner revision is invalid.");
+    }
+    if (value.owner.length === 0) return 0;
+    const owner: unknown = value.owner[0];
+    if (!isObject(owner) || owner.schema !== MEMORY_SCHEMA || owner.storeId !== this.storeId ||
+        !Number.isSafeInteger(owner.revision) || Number(owner.revision) < 1) {
+      fail("schema", "SurrealDB memory owner revision is invalid.");
+    }
+    return Number(owner.revision);
+  }
   async commit(input: MemoryCommit): Promise<number> {
     let digest: string;
     // Snapshot synchronously before awaiting: caller mutations must never change a sent operation.

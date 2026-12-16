@@ -22,6 +22,35 @@ export interface MemoryRepository {
   readonly storeId: string;
   load(): Promise<MemorySnapshot>;
   commit(commit: MemoryCommit): Promise<number>;
+  /** Optional cheap revision probe; lets readers skip a full snapshot when unchanged. */
+  getRevision?(): Promise<number>;
+}
+
+/** Deep equality for memory values; avoids serializing large embedding arrays to JSON just to diff. */
+export function sameMemoryValue(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) return true;
+  if (a === null || b === null || typeof a !== typeof b) return false;
+  if (a instanceof Float32Array || b instanceof Float32Array) {
+    if (!(a instanceof Float32Array) || !(b instanceof Float32Array) || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) if (!Object.is(a[i], b[i])) return false;
+    return true;
+  }
+  if (Array.isArray(a) || Array.isArray(b)) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) if (!sameMemoryValue(a[i], b[i])) return false;
+    return true;
+  }
+  if (typeof a === "object" && typeof b === "object") {
+    const ao = a as Record<string, unknown>, bo = b as Record<string, unknown>;
+    const ak = Object.keys(ao), bk = Object.keys(bo);
+    if (ak.length !== bk.length) return false;
+    for (const key of ak) {
+      if (!Object.prototype.hasOwnProperty.call(bo, key)) return false;
+      if (!sameMemoryValue(ao[key], bo[key])) return false;
+    }
+    return true;
+  }
+  return false;
 }
 export class MemoryConflictError extends Error {
   constructor() { super("Memory changed concurrently; reload before retrying."); this.name = "MemoryConflictError"; }

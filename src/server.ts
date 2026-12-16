@@ -1367,7 +1367,9 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     const pid = url.searchParams.get("persona") ?? currentAvatar.currentPersona;
     const s = sessionFor(pid, currentAvatar.id);
     await s.ready();
-    await s.memory.refresh();
+    // State polling is every 10s per open page; do not re-read the whole owner snapshot here.
+    // The session's in-memory store is kept current by its own writes; cross-session refresh
+    // remains explicit where a fresh read is actually required.
     json(res, 200, {
       persona: pid,
       state: s.stateSummary(),

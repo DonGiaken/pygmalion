@@ -4,13 +4,13 @@ import { fileURLToPath } from "node:url";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 const scripts = [
-  "test-memory.ts", "test-memory-architecture.ts", "test-memory-surreal.ts", "test-memory-migration.ts",
+  "test-memory.ts", "test-memory-architecture.ts", "test-memory-surreal.ts",
   "test-memory-session.ts", "test-memory-local.ts", "test-conversation-memory.ts", "test-chat-rebuild.ts",
   "test-prompt.ts", "test-recall.ts", "test-impression.ts",
 ];
 for (const script of scripts) {
   console.log(`\n=== ${script} ===`);
-  const usesNodeTest = ["test-memory-architecture.ts", "test-memory-surreal.ts", "test-memory-migration.ts", "test-memory-local.ts", "test-conversation-memory.ts", "test-chat-rebuild.ts"].includes(script);
+  const usesNodeTest = ["test-memory-architecture.ts", "test-memory-surreal.ts", "test-memory-local.ts", "test-conversation-memory.ts", "test-chat-rebuild.ts"].includes(script);
   const result = spawnSync(process.execPath, [
     "--no-warnings", "--experimental-strip-types", ...(usesNodeTest ? ["--test"] : []), `scripts/${script}`,
   ], {

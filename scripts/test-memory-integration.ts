@@ -42,8 +42,6 @@ async function worker(): Promise<void> {
   const { MemoryStore } = await import("../src/memory.ts");
   const { fallbackEmbedder } = await import("../src/embed.ts");
   const { memoryIdentity, MemoryConflictError } = await import("../src/memory/repository.ts");
-  const { readLegacyMemory, migrateMemory } = await import("../src/memory/migrate.ts");
-  const { DatabaseSync } = await import("node:sqlite");
   const fixtureFetch: typeof fetch = async (input, init) => {
     const response = await fetch(input, init);
     if (!response.ok) { console.error("Synthetic fixture HTTP:", response.status, String(input), await response.clone().text()); return response; }
@@ -57,11 +55,7 @@ async function worker(): Promise<void> {
     const restored = await repository.load();
     assert.ok(restored.records.some((r) => r.table === "memory_relation" && r.data.kind === "revises"));
     assert.ok(restored.records.some((r) => r.table === "memory_activation" && r.data.turnId === "turn"));
-    const legacy = readLegacyMemory(join(process.env["PYGMALION_DATA_DIR"]!, "legacy.sqlite3"), "personas/migrated/memory");
-    const target = repo(legacy.storeId);
-    assert.equal((await migrateMemory(legacy, target, { apply: true, sourceStopped: true })).mode, "verified-rerun");
-    assert.deepEqual((await target.load()).records, legacy.records);
-    console.log("✓ Real server restart preserves records, native graph, vectors and exact migration receipt");
+    console.log("✓ Real server restart preserves records, native graph and vectors");
     return;
   }
   assert.deepEqual(await repository.load(), { revision: 0, records: [] });
@@ -116,21 +110,6 @@ async function worker(): Promise<void> {
   assert.equal((await repository.load()).revision, beforeLostAck.revision + 1);
   assert.equal(await repository.commit(lostOperation), beforeLostAck.revision + 1);
   console.log("✓ SurrealDB 4.0.2 real RPC: native graph, CAS, atomic rollback, lost ACK, receipt replay, revision and delete");
-
-  const source = join(process.env["PYGMALION_DATA_DIR"]!, "legacy.sqlite3");
-  const db = new DatabaseSync(source);
-  db.exec(`CREATE TABLE memories (id TEXT PRIMARY KEY, kind TEXT, text TEXT, embedding BLOB, embedding_model TEXT, strength REAL, importance REAL, confidence REAL, valence REAL, intensity REAL, keywords TEXT, source TEXT, revision INTEGER, superseded_by TEXT, archived_at REAL, created_at REAL, updated_at REAL, last_accessed_at REAL, access_count INTEGER);
-    INSERT INTO memories VALUES ('e5a51524-b66c-4ee5-91a9-1bd7c15cb94a','fact','2024-01-02T03:04:05+08:00',NULL,NULL,0.4,0.5,0.6,NULL,NULL,'["合成","record:abc"]','user',1,NULL,NULL,1000,2000,NULL,0);`);
-  const values = new Float32Array([0.1, -0, -0.25, 1]);
-  db.prepare("UPDATE memories SET embedding=?, embedding_model=?").run(new Uint8Array(values.buffer), "synthetic-vector-v1");
-  db.close();
-  const legacy = readLegacyMemory(source, "personas/migrated/memory");
-  assert.equal((await migrateMemory(legacy)).mode, "dry-run");
-  const target = repo(legacy.storeId);
-  assert.equal((await migrateMemory(legacy, target, { apply: true, sourceStopped: true })).mode, "applied");
-  assert.equal((await migrateMemory(legacy, target, { apply: true, sourceStopped: true })).mode, "verified-rerun");
-  assert.deepEqual((await target.load()).records, legacy.records);
-  console.log("✓ Real migration transaction, read-back verification and durable repeat-import receipt");
 }
 async function main(): Promise<void> {
   if (process.argv[2] === "--worker") { await worker(); return; }
@@ -143,7 +122,7 @@ async function main(): Promise<void> {
   const name = `pyg-memory-fixture-${randomUUID()}`, password = `fixture-${randomUUID()}`;
   let started = false;
   try {
-    docker(["run", "--detach", "--rm", "--name", name, "--label", `pyg.fixture=${name}`, "-p", "127.0.0.1::8000", IMAGE, "start", "--bind", "0.0.0.0:8000", "--user", "fixture", "--pass", password, "rocksdb:/tmp/pyg-memory-fixture"]);
+    docker(["run", "--detach", "--rm", "--name", name, "--label", `pyg.fixture=${name}`, "-p", "127.0.0.1::8000", IMAGE, "start", "--bind", "0.0.0.0:8000", "--user", "fixture", "--pass", password, "surrealkv:/tmp/pyg-memory-fixture"]);
     started = true;
     function runWorker(verifyRestart: boolean): void {
       const endpoint = docker(["port", name, "8000/tcp"]);

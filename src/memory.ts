@@ -29,7 +29,7 @@ import { assertNotRealData } from "./paths.ts";
 import type { Fact, Turn } from "./types.ts";
 import { MemoryGraph, memoryIdentity } from "./memory/graph.ts";
 import { createMemoryRepository } from "./memory/surreal.ts";
-import { MemoryConflictError, type MemoryRepository, type MemoryRecord, type MemorySnapshot, type MemoryChange } from "./memory/repository.ts";
+import { MemoryConflictError, sameMemoryValue, type MemoryRepository, type MemoryRecord, type MemorySnapshot, type MemoryChange } from "./memory/repository.ts";
 import type { MemoryActivation, MemoryBinding, MemoryLink, MemoryTrace, MemoryWriteContext, RecallOptions } from "./memory/model.ts";
 export type { MemoryWriteContext, RecallOptions } from "./memory/model.ts";
 
@@ -336,16 +336,22 @@ export class MemoryStore {
   }
 
   /** Explicit cross-session/reconciliation boundary; never schedules embeddings or recall writes. */
-  async refresh(): Promise<void> { await this.serial(() => this.reload()); }
+  async refresh(): Promise<void> {
+    await this.serial(async () => {
+      // Many callers (front-end state polling, arrival of every message) call refresh as a
+      // sync point. When the repository can cheaply confirm the revision, avoid downloading
+      // the entire owner snapshot (including every vector) just to discover nothing changed.
+      if (!this.writeBlocked && this.repository.getRevision) {
+        const remote = await this.repository.getRevision();
+        if (remote === this.revision) return;
+      }
+      await this.reload();
+    });
+  }
 
-  private records(): MemoryRecord[] {
-    return [
-      ...this.rows.map((row): MemoryRecord => ({ table: "memory_trace", id: row.id,
-        data: { ...row, keywords: [...row.keywords], embedding: row.embedding ? Array.from(row.embedding) : null } })),
-      ...this.graph.records(),
-      ...this.linkRows.map((link): MemoryRecord => ({ table: "memory_link",
-        id: memoryIdentity([link.aId, link.bId]), data: { ...link } })),
-    ];
+  private traceRecord(row: Row): MemoryRecord {
+    return { table: "memory_trace", id: row.id,
+      data: { ...row, keywords: [...row.keywords], embedding: row.embedding ? Array.from(row.embedding) : null } };
   }
 
   /** One logical mutation, one CAS transaction. Nothing on the live object is changed before ACK. */
@@ -358,14 +364,30 @@ export class MemoryStore {
       draft.linkRows = structuredClone(this.linkRows);
       draft.graph = this.graph.clone();
       draft.draftEmbeddings = [];
-      const before = new Map(this.records().map((r) => [`${r.table}:${r.id}`, r]));
       const result = fn(draft); // synchronous domain work cannot leak while awaiting storage
-      const after = new Map(draft.records().map((r) => [`${r.table}:${r.id}`, r]));
+      // Diff by field rather than JSON.stringify of every record: the old path copied every
+      // Float32Array into a JS number array and serialized all records twice on every write.
+      const originalRows = new Map(this.rows.map((row) => [row.id, row]));
+      const currentRows = new Set(draft.rows.map((row) => row.id));
       const changes: MemoryChange[] = [];
-      for (const [key, record] of after) {
-        if (JSON.stringify(before.get(key)?.data) !== JSON.stringify(record.data)) changes.push(record);
+      for (const row of draft.rows) {
+        if (!sameMemoryValue(originalRows.get(row.id), row)) {
+          changes.push(this.traceRecord(row));
+        }
       }
-      for (const [key, record] of before) if (!after.has(key)) changes.push({ ...record, data: null });
+      for (const row of this.rows) if (!currentRows.has(row.id)) {
+        changes.push({ table: "memory_trace", id: row.id, data: null });
+      }
+      const originalLinks = new Map(this.linkRows.map((link) => [memoryIdentity([link.aId, link.bId]), link]));
+      const currentLinks = new Map(draft.linkRows.map((link) => [memoryIdentity([link.aId, link.bId]), link]));
+      for (const [id, link] of currentLinks) {
+        const before = originalLinks.get(id);
+        if (!before || !sameMemoryValue(before, link)) changes.push({ table: "memory_link", id, data: { ...link } });
+      }
+      for (const id of originalLinks.keys()) if (!currentLinks.has(id)) {
+        changes.push({ table: "memory_link", id, data: null });
+      }
+      changes.push(...draft.graph.changesFrom(this.graph));
       if (!changes.length) return result;
       let revision: number;
       try {
@@ -1351,7 +1373,8 @@ export class MemoryStore {
   }
 
   private async embedIds(ids: string[]): Promise<void> {
-    const pending = this.rows.filter((row) => ids.includes(row.id) &&
+    const wanted = new Set(ids);
+    const pending = this.rows.filter((row) => wanted.has(row.id) &&
       ["fact", "image-detail"].includes(row.kind) && !row.archivedAt && !row.supersededBy &&
       (!row.embedding || row.embeddingModel !== this.embedder.model));
     for (let i = 0; i < pending.length; i += EMBED_BATCH_LIMIT) {

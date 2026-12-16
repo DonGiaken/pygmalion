@@ -126,7 +126,7 @@ docker volume ls --filter name=surreal-memory
 
 `pnpm data:backup` 是所选 owner 的逻辑快照加脚本列出的聊天/注册表/本地状态备份，不是全站附件和所有 owner 的替代备份。没有自动恢复 CLI，必须演练恢复；旧 SQLite 记忆不含新版本产生的记忆，不能直接无损回滚。
 
-旧记忆 SQLite 导入工具仅保留为历史兼容工具及回归覆盖，不属于当前部署流程，不要与聊天重建串联执行。
+旧的 `memories.sqlite3` 导入工具已移除：当前只从聊天记录重建记忆，不读取、不迁移旧记忆库。
 
 ## 8. 验证与已知限制
 

@@ -12,7 +12,6 @@
     "test:memory:integration": "node --no-warnings --experimental-strip-types scripts/test-memory-integration.ts --run",
     "test:memory:local-integration": "node --no-warnings --experimental-strip-types scripts/test-memory-local-integration.ts --run",
     "memory:local:init": "sh deploy/init-memory.sh",
-    "memory:migrate": "node --no-warnings --experimental-strip-types scripts/migrate-memory-surreal.ts",
     "web": "node --env-file=.env --experimental-strip-types src/server.ts",
     "mira": "node --experimental-strip-types scripts/mira.ts",
     "chatlog": "node --no-warnings --experimental-strip-types scripts/chatlog.ts",

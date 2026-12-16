@@ -796,3 +796,27 @@ test("durable link metadata and activation rows survive reload and public reads 
   assert.equal(await reopened.recordActivation({ turnId: "durable-turn", ids: [id], mode: "recalled", now: at(BASE + 2 * DAY), ...scope }), 0);
   assert.equal(reopened.linkCount, 1);
 });
+
+test("refresh checks the remote revision first and skips the full snapshot when unchanged", async (t) => {
+  const inner = new InMemoryMemoryRepository("revision-fixture");
+  let loads = 0;
+  const repo = {
+    storeId: inner.storeId,
+    load: async () => { loads++; return inner.load(); },
+    commit: (commit: MemoryCommit) => inner.commit(commit),
+    getRevision: async () => (await inner.load()).revision,
+  };
+  const dir = mkdtempSync(join(tmpdir(), "pyg-memory-revision-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const store = new MemoryStore(dir, fallbackEmbedder(), () => 0, repo);
+  await store.load();
+  assert.equal(loads, 1);
+  await store.refresh();
+  assert.equal(loads, 1, "unchanged revision must not reload the entire owner");
+  await store.addFacts([{ text: "revision probe" }], context("revision-probe"));
+  await store.refresh();
+  assert.equal(loads, 1, "a successful own commit keeps the local revision current");
+  await inner.commit({ expectedRevision: (await inner.load()).revision, operationId: "other-writer", changes: [] });
+  await store.refresh();
+  assert.equal(loads, 2, "a changed remote revision reloads the snapshot");
+});

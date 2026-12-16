@@ -53,7 +53,12 @@ function receipt(rpc: Rpc) {
     receipt: [{ id: `${MEMORY_PREFIX}receipt:${v.receiptId}`, schema: MEMORY_SCHEMA, storeId: v.storeId, operationId: v.operationId, digest: v.digest, revision: Number(v.expected) + 1 }] };
 }
 function envelope(rpc: Rpc, value: unknown = receipt(rpc), controls = false): { id: string; result: Array<{ status: string; result: unknown }> } {
-  const count = rpc.params[0].includes("LET $snapshot") ? 14 : 17;
+  const sql = rpc.params[0];
+  // Base query parts: load=3, commit=6, revision=2. Schema definitions are sent once
+  // per repository instance (tables + storeId indexes).
+  const parts = sql.includes("LET $snapshot") ? 3 : sql.includes("LET $prior") ? 6 : 2;
+  const definitions = (sql.match(/DEFINE (?:TABLE|INDEX) IF NOT EXISTS/gu) ?? []).length;
+  const count = parts + definitions + 2;
   return { id: rpc.id, result: Array.from({ length: count + (controls ? 2 : 0) }, (_, i) => ({ status: "OK", result: i === count + (controls ? 2 : 0) - 1 ? value : null })) };
 }
 function respond(rpc: Rpc, value: unknown = receipt(rpc), controls = false): Response {
@@ -282,6 +287,21 @@ test("load uses one coherent transaction and returns lossless domain payload", a
   for (const table of MEMORY_TABLES) assert.match(sql, new RegExp(`SELECT \\* FROM ${memoryPhysicalTable(table)} WHERE storeId = \\$wireVars\\.storeId`));
   assert.ok(sql.indexOf("LET $snapshot") < sql.indexOf("COMMIT TRANSACTION"));
   assert.ok(sql.indexOf("RETURN $snapshot") > sql.indexOf("COMMIT TRANSACTION"));
+});
+test("schema and storeId indexes initialize once; revision probe is owner-only", async () => {
+  const sql: string[] = [];
+  const r = repo(async (_u, i) => {
+    const rpc = parse(i); sql.push(rpc.params[0]);
+    if (rpc.params[0].includes("SELECT revision, schema, storeId")) {
+      return respond(rpc, { schema: MEMORY_SCHEMA, storeId: config.storeId, owner: [] });
+    }
+    return respond(rpc, rawSnapshot([trace()], 2));
+  });
+  assert.equal((await r.load()).revision, 2);
+  assert.equal(await r.getRevision(), 0);
+  assert.match(sql[0]!, /DEFINE INDEX IF NOT EXISTS pyg_memory_v1_trace_storeId ON pyg_memory_v1_trace FIELDS storeId/);
+  assert.ok(!sql[1]!.includes("DEFINE TABLE") && !sql[1]!.includes("DEFINE INDEX"));
+  assert.ok(!sql[1]!.includes("LET $snapshot") && sql[1]!.includes("SELECT revision, schema, storeId"));
 });
 test("load rejects ownerless, mixed-owner, old-schema and corrupt records", async () => {
   const mutations: Array<(s: Record<string, unknown>) => void> = [
