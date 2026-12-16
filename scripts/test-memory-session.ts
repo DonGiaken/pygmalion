@@ -163,8 +163,6 @@ try {
     const { memory, state } = makeMemory();
     const records = new Map<string, Message>();
     const behavior = defaultBehavior();
-    behavior.acts["silence"] = options.silent ? 1 : 0;
-    behavior.bounds["silence"] = options.silent ? [1, 1] : [0, 0];
     behavior.turn.barePunctuationRate = 0;
     behavior.turn.messageCount = { alpha: 3, cutoff: 1, max: 1 };
     let release: (() => void) | undefined;
@@ -182,6 +180,7 @@ try {
       save() {}, scheduleAfterthought() {},
       async generateWithRecall() {
         if (options.fails) throw new Error("mock generation failure");
+        if (options.silent) return "[[不回]]";
         return options.reply ?? "收到你的消息了";
       },
       extractor: {

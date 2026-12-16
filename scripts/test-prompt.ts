@@ -39,7 +39,7 @@ try {
   const { fallbackEmbedder } = await import("../src/embed.ts");
   const { MemoryStore } = await import("../src/memory.ts");
   const { buildSystemPrompt, buildIdentityPrompt, buildContextPrompt } = await import("../src/prompt.ts");
-  const { renderDirective } = await import("../src/behavior.ts");
+  const { isSilenceReply, renderDirective } = await import("../src/behavior.ts");
   const now = new Date("2026-11-24T15:00:00Z");
   const personaId = "__test_prompt__";
   const localScope = `${personaId}:local`;
@@ -120,7 +120,7 @@ try {
     check("有状态块", text.includes("## 当前状态"));
     check("有新记忆块标题", text.includes("## 你此刻想起的事"));
     check("不再使用默认用户归属的旧标题", !text.includes("你记得的关于他的事"));
-    check("有不声称生理状态约束", text.includes("不声称自己困了"));
+    check("状态可以说出口（不再禁止说累了/低落）", text.includes("也可以顺口直接说出来"));
     const identity = buildIdentityPrompt(ctx);
     const context = buildContextPrompt(ctx);
     check("设定块含人格正文", identity.includes("她是谁") && identity.includes("话不多"));
@@ -267,6 +267,13 @@ try {
       verbosity: 0.3, signals: [], barePunctuation: false,
     });
     check("真实 renderDirective 标题保留", (await build({ directive })).text.includes("## 这一轮"));
+    check("回不回由模型判断", directive.includes("回不回由你判断"));
+    check("模型不回有明确标记", directive.includes("[[不回]]"));
+    check("必须回的情形写清楚", directive.includes("必须回"));
+    check("沉默不写成本轮不必", !directive.includes("本轮不必：不回复"));
+    check("识别模型的不回标记", isSilenceReply("[[不回]]") && isSilenceReply("  [[不回]]\n"));
+    check("容忍句末标点与其它括号写法", isSilenceReply("[[不回]]。") && isSilenceReply("【不回】"));
+    check("普通回复不算不回", !isSilenceReply("不回") && !isSilenceReply("[[不回]] 但我想说"));
     check("主动搭话才有主动块", (await build({ proactive: true })).text.includes("这次是你先开口的") && !(await build()).text.includes("这次是你先开口的"));
     const recall = (await build({ canRecall: true })).text;
     check("能翻记录时明确最近原文窗口", recall.includes("最近 12 轮对话原文"));

@@ -42,6 +42,7 @@ import { Extractor, generateSelfNarrative } from "./extract.ts";
 import {
   applyModifiers,
   computeSignals,
+  isSilenceReply,
   loadBehaviorForPersona,
   memoryMultipliers,
   renderDirective,
@@ -1104,11 +1105,11 @@ export class Session {
     this.memory.appendTurn({ role: "user", content: userText, at: now.toISOString() });
     // 原始用户消息已经在抽取前保存/复用，不能在这里再次追加。
 
-    // ★ 采样结果是她这轮选择不回复：不调用模型，但消息已读、状态照常更新。
-    //   记忆与状态在第①步已经更新过了，这里不需要再补抽取。
+    // ★ 强制沉默钩子（只用于测试"沉默时也不能丢抽取"）。
+    //   正常路径不再由代码掷骰子决定回不回 —— 那是 LLM 看完这句话之后的判断。
     if (sample.messageCount === 0) {
       this.lastTurnSilent = true;
-      traceEvent("silent", {});
+      traceEvent("silent", { by: "force" });
       this.affect = applyUserTurn(this.affect, 0, now, intimacyCeiling(this.persona.config.createdAt, now));
       this.save();
       this.memory.saveHistory();
@@ -1119,9 +1120,6 @@ export class Session {
     this.affect = applyUserTurn(this.affect, 0, now, intimacyCeiling(this.persona.config.createdAt, now));
     this.save();
 
-    this.userEngaged = true;
-    this.userTurns++;
-
     let reply: string;
     try {
       reply = await this.generateWithRecall(identityBlock, contextBlock, options.recallBeforeAt);
@@ -1129,6 +1127,20 @@ export class Session {
       this.messages.pop();
       throw error;
     }
+
+    // ★ 回不回由 LLM 判断（人类作者批注：某些话语是期待回应的）。
+    //   模型若只输出 [[不回]]，这一轮就是她看过、但选择不接 —— 消息已读，
+    //   状态与记忆照常更新，不算一次"用户对话轮次"。
+    if (isSilenceReply(reply)) {
+      this.lastTurnSilent = true;
+      traceEvent("silent", { by: "llm" });
+      this.save();
+      this.memory.saveHistory();
+      return [];
+    }
+
+    this.userEngaged = true;
+    this.userTurns++;
 
     // ★ 长度欠交时重试一次。
     //   实测：目标是 67 字时会写成 8 字，模型把"话少"的设定当成硬约束。

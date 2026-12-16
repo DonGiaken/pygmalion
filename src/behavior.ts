@@ -107,6 +107,27 @@ export interface BehaviorContext {
   memoryTopics?: ReadonlySet<string>;
 }
 
+/**
+ * 模型选择"这一轮不回"时只输出这个标记。
+ *
+ * ★ 回不回由模型判断，不是代码掷骰子（人类作者批注：
+ *   「应当由 LLM 判定，该句是否可以『不回答』。某些话语是期待回应的。」）。
+ *   代码只做两件事：把"可以不回"写进提示，以及认出这个标记。
+ */
+export const SILENCE_REPLY = "[[不回]]";
+
+/** 识别模型输出的"不回"标记；容忍代码块、首尾空白与句末标点 */
+export function isSilenceReply(raw: string): boolean {
+  const t = raw
+    .trim()
+    .replace(/^```[a-zA-Z]*\s*/, "")
+    .replace(/```$/, "")
+    .trim()
+    .replace(/[。.!！?？]+$/u, "");
+  // 模型偶尔会换一种括号写法；只在整条内容就是这几个标记时才算不回
+  return t === SILENCE_REPLY || t === "【不回】" || t === "（不回）" || t === "<不回>";
+}
+
 export interface TurnSample {
   /** 本轮触发的行为 */
   acts: Record<ActName, boolean>;
@@ -327,9 +348,11 @@ export function sampleTurn(
     acts[act] = rng() < p;
   }
 
-  // --- 沉默：一旦命中，本轮不发任何消息 ---
-  // 测试钩子：强制沉默，用来验证"沉默时也不能丢抽取"
-  if (acts.silence || process.env["PYGMALION_FORCE_SILENCE"] === "1") {
+  // --- 沉默：只作为给模型的倾向，不再由代码直接吞掉整轮 ---
+  // ★ 人类作者批注：回不回应当由 LLM 判断（某些话语是期待回应的）。
+  //   代码这里只保留环境变量钩子，用来验证"沉默时也不能丢抽取"。
+  //   acts.silence 仍按状态采样，renderDirective 会把它当成"此刻不太想接"的提示。
+  if (process.env["PYGMALION_FORCE_SILENCE"] === "1") {
     return {
       acts,
       probabilities,
@@ -492,11 +515,26 @@ export function renderDirective(sample: TurnSample, spec?: BehaviorSpec): string
   };
 
   for (const [name, value] of Object.entries(sample.acts)) {
+    // 沉默不再由代码决定，也不写进"本轮不必" —— 否则会变成"必须回"。
+    if (name === "silence") continue;
     (value ? on : off).push(label[name as ActName]);
   }
 
   if (on.length > 0) lines.push(`本轮倾向：${on.join("；")}`);
   if (off.length > 0) lines.push(`本轮不必：${off.join("；")}`);
+
+  lines.push(
+    "",
+    "## 回不回",
+    "",
+    "回不回由你判断，不是必须回。",
+    "他提问、求助、说自己在难受，或者明显在等你回应的时候，必须回。",
+    "如果他只是「嗯」「哦」「好」这类语气词、或者像在自言自语，你可以不回。",
+    `如果决定这一轮不回：只输出 ${SILENCE_REPLY}，不要写别的话，也不要解释。`,
+  );
+  if (sample.acts.silence) {
+    lines.push("（你此刻也不太想接，但这条该不该回，还是由你看完他的话来定。）");
+  }
 
   if ((spec?.lexicon?.length ?? 0) > 0) {
     lines.push(

@@ -105,7 +105,7 @@ for (const c of cases) {
   const q = (p: number) => sorted[Math.floor(sorted.length * p)] ?? 0;
   console.log(
     `  单句 p50=${q(0.5)} p90=${q(0.9)} max=${sorted[sorted.length - 1]}  ` +
-      `不回 ${((silent / N) * 100).toFixed(0)}% · 均值 ${(sumCount / N).toFixed(2)} 条 · 最大 ${maxCount} · ` +
+      `强制沉默 ${((silent / N) * 100).toFixed(0)}% · 均值 ${(sumCount / N).toFixed(2)} 条 · 最大 ${maxCount} · ` +
       [1, 2, 3, 5, 8, 12].map((k) => `${k}条/${(((msgCounts[k] ?? 0) / N) * 100).toFixed(1)}%`).join(" "),
   );
 }
