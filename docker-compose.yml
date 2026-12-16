@@ -1,103 +1,25 @@
-# 本机部署：先 sh deploy/init-memory.sh，再 docker compose up -d --build。
-# 旧 SQLite 记忆必须先显式迁移，见 docs/memory-surreal-migration.md。
-# SurrealDB 只在私有 Docker 网络内提供服务，不发布数据库端口、不使用云服务。
-# nginx 仍通过 NGINX_NETWORK 访问 pygmalion；数据库不加入该共享网络。
+# 本机部署：单个 pygmalion 容器。记忆用进程内嵌入式 SurrealDB (SurrealKV)，
+# 不再有外部 surrealdb 容器、不再有 RPC 网络往返或凭据 bootstrap。
+# 记忆文件落在 ./data/memory-surreal（宿主机可见），随项目目录一并备份。
+# nginx 通过 NGINX_NETWORK 访问 pygmalion。
 
 services:
-  memory-volume-init:
-    image: node:24-alpine
-    restart: "no"
-    mem_limit: 64m
-    # 官方数据库镜像使用 nonroot (65532)。仅设置宿主机绑定目录的属主/权限，不递归改历史文件。
-    user: "0:0"
-    command: ["node", "-e", "const fs=require('node:fs'); fs.chownSync('/data',65532,65532); fs.chmodSync('/data',0o700)"]
-    volumes:
-      - type: bind
-        source: ./data/surrealdb
-        target: /data
-        bind:
-          create_host_path: false
-    network_mode: none
-
-  surrealdb:
-    image: surrealdb/surrealdb:v4.0.2
-    restart: unless-stopped
-    # 低配置机器：容器内存硬上限，防止数据库把所有内存吃光、拖死宿主机。
-    mem_limit: 512m
-    env_file: .local-memory/root.env
-    # SurrealKV 默认按宿主机内存的 ~40% 自动放大块缓存（2GB 机器约 800MB）且不考虑
-    # cgroup 限制（上游已知问题）。显式压小，避免低内存 VPS 被吃穿。
-    environment:
-      SURREAL_SURREALKV_BLOCK_CACHE_CAPACITY: "67108864"   # 64 MiB
-      SURREAL_SURREALKV_MAX_MEMTABLE_SIZE: "33554432"       # 32 MiB
-      # 上游曾报告过 SurrealKV 后台回收任务在低内存下推高 RSS 直至 cgroup OOM，
-      # 把回收周期调长可显著减少被 OOM 杀掉的频率（数据集很小，磁盘回收不着急）。
-      SURREAL_RECLAIM_INTERVAL: "1h"
-    depends_on:
-      memory-volume-init:
-        condition: service_completed_successfully
-    command: ["start", "--bind", "0.0.0.0:8000", "surrealkv:/data/memory"]
-    volumes:
-      - type: bind
-        source: ./data/surrealdb
-        target: /data
-        bind:
-          create_host_path: false
-    networks:
-      - memory
-    healthcheck:
-      test: ["CMD", "/surreal", "is-ready", "--endpoint", "http://127.0.0.1:8000"]
-      interval: 5s
-      timeout: 5s
-      retries: 20
-      start_period: 10s
-    logging:
-      driver: json-file
-      options:
-        max-size: "10m"
-        max-file: "3"
-
-  memory-init:
-    image: node:24-alpine
-    restart: "no"
-    mem_limit: 128m
-    env_file:
-      - .local-memory/root.env
-      - .local-memory/app.env
-    volumes:
-      - ./deploy/bootstrap-memory.ts:/bootstrap-memory.ts:ro
-    command: ["node", "--no-warnings", "--experimental-strip-types", "/bootstrap-memory.ts"]
-    depends_on:
-      surrealdb:
-        condition: service_healthy
-    networks:
-      - memory
-
   pygmalion:
     build: .
     container_name: pygmalion
     restart: unless-stopped
     # 2 核 2GB 机器：给应用容器硬上限 + 限制 Node 老生代，失控也只影响本容器。
-    mem_limit: 448m
+    mem_limit: 640m
     env_file:
       - .env
-      - .local-memory/app.env
     environment:
-      NODE_OPTIONS: "--max-old-space-size=320 --unhandled-rejections=warn"
+      NODE_OPTIONS: "--max-old-space-size=448 --unhandled-rejections=warn"
       PYGMALION_AUTH_FILE: /app/.env
       PYGMALION_DATA_DIR: /app/data
+      # 嵌入式引擎的持久化目录（默认 <数据根>/memory-surreal）。
+      PYGMALION_MEMORY_DIR: /app/data/memory-surreal
       PYGMALION_HOST: 0.0.0.0
       PYGMALION_PORT: "8787"
-      # 固定为同机私有网络中的数据库；不要把容器的 127.0.0.1 当宿主机。
-      PYGMALION_MEMORY_SURREAL_URL: http://surrealdb:8000
-      PYGMALION_MEMORY_SURREAL_NS: pygmalion
-      PYGMALION_MEMORY_SURREAL_DB: memory
-      PYGMALION_MEMORY_SURREAL_DOCKER_LOCAL: "1"
-      # 本地使用 DB 级账号/密码，不沿用旧配置里可能过期的 token。
-      PYGMALION_MEMORY_SURREAL_TOKEN: ""
-    depends_on:
-      memory-init:
-        condition: service_completed_successfully
     ports:
       - "127.0.0.1:8791:8787"
     volumes:
@@ -105,15 +27,10 @@ services:
       - ./:/app
       # sharp 使用镜像中的 Linux 依赖，不能用宿主机 node_modules。
       - /app/node_modules
-    # 整目录挂载不能暴露数据库 root 凭据或底层存储；应用只经 RPC 访问记忆。
-    tmpfs:
-      - /app/.local-memory:rw,noexec,nosuid,nodev,size=64k,mode=0700
-      - /app/data/surrealdb:rw,noexec,nosuid,nodev,size=64k,mode=0700
     working_dir: /app
     command: ["sh", "./deploy/entrypoint.sh"]
     networks:
       - shared
-      - memory
     logging:
       driver: json-file
       options:
@@ -121,8 +38,6 @@ services:
         max-file: "3"
 
 networks:
-  memory:
-    internal: true
   shared:
     external: true
     name: ${NGINX_NETWORK:?请先在 .env 里设置 NGINX_NETWORK（用 docker inspect nginx 查它所在的网络名）}

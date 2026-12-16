@@ -11,7 +11,7 @@
 
 | 项 | 要求 |
 |---|---|
-| 服务器 | 同时运行 Node 和本机 SurrealDB；建议从 2GB 内存起评估，实际容量/负载需实测（不跑模型） |
+| 服务器 | 单容器运行 Node（内置进程内嵌入式 SurrealKV）；建议从 2GB 内存起评估，实际容量/负载需实测（不跑模型） |
 | 系统 | 任意 Linux（有 Docker 就行） |
 | 域名 | 强烈建议有。没有的话见最后「没有域名」 |
 | DeepSeek key | 手机和服务器都要能出网 |
@@ -25,7 +25,7 @@
 
 ## 一、准备数据
 
-旧版数据在应用数据目录（人格、SQLite 记忆、聊天记录）。**首次迁移先把完整旧数据从 Mac 拷到服务器**；切换后长期记忆显式绑定在宿主机 `data/surrealdb/`，也在这个数据目录内；搬迁新部署须先停应用与数据库，再连同 `.local-memory/` 凭据一起完整复制，不能热拷数据库。
+旧版数据在应用数据目录（人格、SQLite 记忆、聊天记录）。**首次迁移先把完整旧数据从 Mac 拷到服务器**；切换后长期记忆落在宿主机 `data/memory-surreal/`，也在这个数据目录内；搬迁新部署须先停应用再完整复制 `data/`，不能热拷 SurrealKV 文件。
 
 ```bash
 # 在 Mac 上
@@ -108,27 +108,21 @@ PYGMALION_PASSWORD=换成你自己的密码
 
 ---
 
-## 四、本机数据库与应用一起启动
+## 四、本机应用（含进程内嵌入式数据库）
 
-**SurrealDB 就部署在这台服务器的 Docker 中，不需要云账号或手动 token。** 记忆通过 `./data/surrealdb:/data` 显式写到宿主机，SurrealKV 实际文件在 `data/surrealdb/memory/`，不使用 Docker 命名卷；数据库不发布宿主机端口，只接入与应用之间的私有 Docker 网络，不加入 nginx 共享网络。
+**记忆数据库是进程内嵌入式 SurrealKV，随 pygmalion 进程运行**，不需要云账号、token、独立数据库容器或账号 bootstrap。持久化目录是 `data/memory-surreal/`（容器内 `/app/data/memory-surreal`，随 `data/` 一并备份）。
 
-先确保环境配置中的 `NGINX_NETWORK` 与 nginx 实际网络一致，再初始化本机随机数据库密码：
+先确保环境配置中的 `NGINX_NETWORK` 与 nginx 实际网络一致。
 
-```bash
-sh deploy/init-memory.sh       # 需要 openssl；生成凭据并准备 data/surrealdb/，不覆盖已有内容
-```
-
-**已有聊天记录：先重建记忆，再起应用。** 按[本机 Docker 重建步骤](<memory-surreal-migration.md#0-本机-docker服务器上直接用这一套>)停应用、备份、启动数据库，然后运行 `data-rebuild.ts --persona=virgo --yes --source-stopped`。直接写入应用使用的 owner，不需要旧记忆 SQLite、不需要 staging 或手工切换。重建会调用现有 LLM 评分和现有 embedding 接口；原来的 Qwen 配置不变。全新空白部署可直接启动：
+**已有聊天记录：先重建记忆，再起应用。** 按[嵌入式重建步骤](<memory-surreal-migration.md#2-历史重建>)停应用、备份，然后运行 `data-rebuild.ts --persona=virgo --yes --source-stopped`。直接写入应用使用的 owner，不需要旧记忆 SQLite、不需要 staging 或手工切换。重建会调用现有 LLM 评分和现有 embedding 接口；原来的 Qwen 配置不变。全新空白部署可直接启动：
 
 ```bash
-docker compose up -d --build    # 自动起库、初始化 DB 级账号，再启动应用
-docker compose logs -f pygmalion surrealdb
+docker compose up -d --build
+docker compose logs -f pygmalion
 curl http://127.0.0.1:8791/healthz
 ```
 
-初始化凭据在 `.local-memory/`，默认 owner+group 可读（0750/0640，非 world 可读），以兼容宿主机 docker 与 git 不是同一用户的情况；不再强制属主或 0700/0600，是否进一步收紧由运维自行决定。不要公开或提交；应用只拿数据库级账号，不拿数据库 root 密码，也不需要维护短期登录 token。再次执行初始化只验证复用旧凭据；缺失/损坏时会拒绝，不自动覆盖已有数据库密码。
-
-**宿主机目录 `data/surrealdb/` 就是数据库，不能删除。** 容器重建、删除命名卷或 `down -v` 不删除这个绑定目录。Linux 上目录由数据库 UID/GID `65532:65532` 持有、权限 0700，查看和备份通常需要 sudo/root；只设置目录本身，不递归改历史文件或其他应用数据。应用容器看不到底层数据库文件，只通过 RPC 访问。若已运行上一版命名卷方案，必须先按[旧卷转移步骤](<memory-surreal-migration.md#从上一版命名卷转移仅已运行过旧-compose-时需要>)把数据复制过来，不能直接起空目录。
+**宿主机目录 `data/memory-surreal/` 就是记忆库，不能删除。** 容器重建、删除卷或 `down -v` 不删除这个目录（它随 `./:/app` 全目录挂载落在宿主机），但手动删它会丢记忆。只有一个 pygmalion 进程用它，不要同时起第二个进程指向同一目录。
 
 看到 `{"ok":true,...}` 就成了。
 
@@ -212,15 +206,15 @@ docker inspect nginx --format '{{range $k,$v := .NetworkSettings.Networks}}{{$k}
 
 ## 六、备份
 
-应用数据与数据库底层文件都落在宿主机 `data/`，其中 `data/surrealdb/` 是长期记忆。凭据另在 `.local-memory/`。**物理备份在宿主机停库后进行**；应用容器为了隔离权限，看不到底层数据库文件。
+应用数据与记忆库（进程内嵌入式 SurrealKV）都落在宿主机 `data/`，其中 `data/memory-surreal/` 是长期记忆。**物理备份在宿主机停应用后进行**，不能热拷 SurrealKV 文件。
 
 ```bash
 # 还须停止其他 CLI/worker；备份文件放仓库外并限制权限
 (
   set -eu
-  docker compose stop pygmalion surrealdb
+  docker compose stop pygmalion
   BACKUP="../pygmalion-full-$(date +%Y%m%d-%H%M%S).tgz"
-  sudo sh -c 'umask 077; tar czf "$1" data .local-memory' sh "$BACKUP"
+  sudo sh -c 'umask 077; tar czf "$1" data' sh "$BACKUP"
   # 仅备份成功后启动；失败会保留停机状态供检查
   docker compose up -d pygmalion
 )

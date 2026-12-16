@@ -2,7 +2,7 @@
 
 > *eburnea virgo* — 象牙少女
 
-情感陪伴型机器人。**长期关系型**，单用户。记忆以 SurrealDB 为唯一主库，默认 Docker 部署在自己的服务器上、显式绑定宿主机 `./data/surrealdb/` 目录，不需云账号或手动 token；聊天记录/人格注册表仍使用 SQLite。
+情感陪伴型机器人。**长期关系型**，单用户。记忆主库为**进程内嵌入式 SurrealDB（SurrealKV）**，随应用进程运行、持久化到 `data/memory-surreal/`，无独立数据库容器、无账号/token、无网络往返；聊天记录/人格注册表仍使用 SQLite。
 
 > **记忆存储已切换**：已有记忆从聊天记录重新生成，不再要求导入旧记忆 SQLite。每条聊天消息先保存，模型只评定初始 `strength`，不决定是否记住；原 Qwen embedding 配置继续使用。见[部署与聊天重建指南](<docs/memory-surreal-migration.md>)。开发测试不读取真实聊天或调用真实模型。
 
@@ -35,14 +35,13 @@
 
 ```bash
 cp .env.example .env     # 首次配置；已有 .env 不要覆盖。填写 LLM、Web 登录和 NGINX_NETWORK
-sh deploy/init-memory.sh # 自动生成本机数据库密码，无需 token
 # 已有聊天记录先按下面指南停写、备份并重建记忆；不需要找旧记忆 SQLite
 # 全新部署，或完成聊天重建后：
 docker compose up -d --build
 # 网页版 → http://127.0.0.1:8791（nginx 仍反代 pygmalion:8787）
 ```
 
-[完整部署](<docs/deploy.md>) · [已有聊天记录的一组重建命令](<docs/memory-surreal-migration.md#0-本机-docker服务器上直接用这一套>)。数据库在同机 Docker 私有网络中，不发布端口。存储挂载为 `./data/surrealdb:/data`，实际文件在宿主机 `data/surrealdb/memory/`；删除/重建容器、`down -v` 都不删除这个绑定目录，但不能手动删除它。停库后连同凭据一起备份，不能热拷数据库文件。已运行上一版命名卷部署的，先按[转移说明](<docs/memory-surreal-migration.md#从上一版命名卷转移仅已运行过旧-compose-时需要>)复制旧数据，不要直接启动空目录。
+[完整部署](<docs/deploy.md>) · [已有聊天记录的一组重建命令](<docs/memory-surreal-migration.md#2-历史重建>)。记忆是进程内嵌入式 SurrealKV，持久化在宿主机 `data/memory-surreal/`（容器内 `/app/data/memory-surreal`），随 `data/` 一并备份，不能热拷 SurrealKV 文件。删除/重建容器不删这个目录，但手动删它会丢记忆。
 
 自行部署数据库并在宿主机配置连接的开发模式仍可使用 `pnpm install && pnpm web` 或命令行版 `pnpm chat`；USER/PASSWORD 与 TOKEN 二选一。它不会自动连接未发布端口的 Compose 数据库。
 
@@ -113,11 +112,11 @@ PYGMALION_PORT=8788 pnpm web
 ```bash
 pnpm typecheck
 pnpm test:memory                # 隔离套件，无真实凭证/服务，含全消息记忆与聊天重建
-pnpm test:memory:integration    # 显式可选：一次性 Docker SurrealDB 4.0.2 协议验证
-pnpm test:memory:local-integration # 显式可选：隔离 Compose、本机账号/迁移/宿主机目录持久性
+# 真实嵌入式引擎验证（生产模式，一次性目录，无网络）：
+node --no-warnings --experimental-strip-types --test scripts/test-memory-embedded.ts
 ```
 
-普通测试在临时目录运行，清空继承的 API 凭证，使用进程内仓储替身，不打开真实记忆库、不自动连接 SurrealDB。协议集成仅连接自己创建的 loopback 容器；本机部署集成复制 Compose 拓扑到临时项目，使用合成 SQLite、随机凭据和临时宿主机绑定目录，验证整套容器及卷删除重建后数据仍在、应用不能直接访问底层数据库文件。两者都不读取真实部署配置/数据，结束只清理自己创建的资源。
+普通测试在临时目录运行，清空继承的 API 凭证，使用进程内仓储替身，不打开真实记忆库。真实嵌入式引擎测试用一次性 SurrealKV 目录验证持久化、owner 隔离、关闭重开，不读取真实部署配置/数据，结束清理自己创建的资源。
 
 [旧 smoke 入口](<scripts/smoke-test.sh>) 现在只包装类型检查与隔离回归，**不再代表旧版整套 HTTP E2E/跨进程持久性测试**。历史直接 SQL 操作记忆库的检查已退役，不能通过给生产添加 SQLite 回退来维持它们。
 
@@ -134,7 +133,7 @@ bash scripts/smoke-test.sh                 # 类型检查 + 隔离记忆回归�
 node --experimental-strip-types scripts/check-expression.ts   # 采样回归
 ```
 
-没有 LLM API key 时可手动使用 mock；以下仍是正常 Web 运行，**需要配置好的 SurrealDB，会写入其配置的 owner**。验证请使用独立测试数据根和测试库，不能指向真实数据：
+没有 LLM API key 时可手动使用 mock；以下仍是正常 Web 运行，**会写入记忆库（进程内嵌入式 SurrealKV）**。验证请使用独立测试数据根和测试库，不能指向真实数据：
 
 ```bash
 node scripts/mock-llm.mjs &              # 冒充接口
@@ -281,7 +280,7 @@ src/
 
 - **印象层（impressions）只有 schema，没有生产者** —— 它来自社交互动，社交未实现
 - **大五问卷未接入** —— 目前人格是纯随机生成，`docs/feature-personality-init.md` 的匹配流程还没做
-- **记忆全量快照检索** —— 已有同模型/同维数的向量检索与字面降级，SurrealDB 为权威存储；暂未实现远端 ANN、分页加载或大规模性能验证
+- **记忆全量快照检索** —— 已有同模型/同维数的向量检索与字面降级，SurrealDB（嵌入式 SurrealKV）为权威存储；暂未实现远端 ANN、分页加载或大规模性能验证
 - **守卫层未实现** —— 没有"她今天不像她"的检测
 - **情绪只有效价，没有唤醒度**
 - **网页版没有鉴权** —— 绑定 `0.0.0.0` 时同网络任何人都能打开；要在不可信网络用，需要 SSH 转发

@@ -8,9 +8,15 @@ importers:
 
   .:
     dependencies:
+      '@surrealdb/node':
+        specifier: ^3.2.0
+        version: 3.2.0(@surrealdb/node-native@4.1.0)(surrealdb@2.2.2(tslib@2.9.1)(typescript@5.9.3))
       sharp:
         specifier: ^0.35.6
         version: 0.35.6(@types/node@22.20.5)
+      surrealdb:
+        specifier: ^2.2.2
+        version: 2.2.2(tslib@2.9.1)(typescript@5.9.3)
     devDependencies:
       '@types/node':
         specifier: ^22.10.2
@@ -186,6 +192,69 @@ packages:
     cpu: [x64]
     os: [win32]
 
+  '@surrealdb/cbor@2.0.0-alpha.4':
+    resolution: {integrity: sha512-l/hNZ3ZCOJq8rzwx1y5ZV/8b2bYCWdhGqRVY33Pu50NAHyAW5qLsMn3ZBkZow77mAKwNCsbDsRGnyYEuU95mjw==}
+    engines: {node: '>=18.0.0'}
+
+  '@surrealdb/node-native-darwin-arm64@4.1.0':
+    resolution: {integrity: sha512-pQmC9zjUMYJiPoktfPYb5Mm+jON2nhxPsiL4SBih7oB3gmsRouawjnMd8UfEcTMqcCh8dHDw3azpDEhxJgRN9Q==}
+    cpu: [arm64]
+    os: [darwin]
+
+  '@surrealdb/node-native-darwin-x64@4.1.0':
+    resolution: {integrity: sha512-WIEjIWxm5L0qfaZBmuL3XFGUd3EVrs7m04kmhfABze4NSmtRWGv3fMkvLewgG8ptVlgQPNLT3inAb1s25LEjrA==}
+    cpu: [x64]
+    os: [darwin]
+
+  '@surrealdb/node-native-linux-arm64-gnu@4.1.0':
+    resolution: {integrity: sha512-g/iiWoIjAaYzKKpKEC5aVKWikr3/Eb6iJYlM0UYlOxXmM52ovI0Bz/7GGqp2c+Is7MbkmhSJM4lsc9/8C7790w==}
+    cpu: [arm64]
+    os: [linux]
+    libc: [glibc]
+
+  '@surrealdb/node-native-linux-arm64-musl@4.1.0':
+    resolution: {integrity: sha512-6Z+6SmOVbpj8tv0Hs6QzvGwnirW9moM2ePH+nVMGV0QI2XKwDPFe5AjoF+MqLIGJjHpnHtZUiMiPZhxmqLRQvA==}
+    cpu: [arm64]
+    os: [linux]
+    libc: [musl]
+
+  '@surrealdb/node-native-linux-x64-gnu@4.1.0':
+    resolution: {integrity: sha512-ZxpsNm7odwAzH5NdLUcURsVhYCbiPoJMslDYHLnwis5k3JloAmgSoEFBGl9cVMFasy0n4ykNqkrLD3PFZenv3A==}
+    cpu: [x64]
+    os: [linux]
+    libc: [glibc]
+
+  '@surrealdb/node-native-linux-x64-musl@4.1.0':
+    resolution: {integrity: sha512-9J3/+ZqMWBvCfFblyMVNVvrEP6YJ2T98sppTCnkfV8TxJVVcsPQAoi9ZYFdXFPEzMdLxfCHP4e/5QnUl3xQOBg==}
+    cpu: [x64]
+    os: [linux]
+    libc: [musl]
+
+  '@surrealdb/node-native-win32-arm64-msvc@4.1.0':
+    resolution: {integrity: sha512-vZmy6gkM6PeDO2UJ06kozjMTyjC+UmXb4LEOfhnTYzjvYqs5lEvMCfysyG6rIoyqWeASo07ktOQa+IJn7jr1Xw==}
+    cpu: [arm64]
+    os: [win32]
+
+  '@surrealdb/node-native-win32-x64-msvc@4.1.0':
+    resolution: {integrity: sha512-zZnxMDh58/bKWcO8QkuJbMAy8YTUCdkbOYNzj4Kh/MH4O0pQQILEx/cAbF3v9sOIIvAr9mdMl0Z8woeUfvf5jA==}
+    cpu: [x64]
+    os: [win32]
+
+  '@surrealdb/node-native@4.1.0':
+    resolution: {integrity: sha512-swfwAXNmfHvs2DD5YL9Nr9K86NZcg8lRzTbXPpuRWE6TFLXql5lc/ea9cnkapupmyXhdru0a2LyjBN2WFd0ZbQ==}
+
+  '@surrealdb/node@3.2.0':
+    resolution: {integrity: sha512-ha8pr6rrDtfTuWYeb9WveAZmHMAbGJkFBwpKrKUFOv+3EmiCH/16TFXiQFOrmKu+JWXwbmva6Nd8QMP+jOlZEQ==}
+    peerDependencies:
+      '@surrealdb/node-native': ^3.3.0-beta.3 || ^4.0.0
+      surrealdb: ^2.0.1
+
+  '@surrealdb/sqon@0.2.1':
+    resolution: {integrity: sha512-syLKHRHMoyzbimUAOni3Jn8oeEIGXpsHJjIOaZ5qJ17BQHXQvlvlhqRL5/r83YKWz7ptgt2lVNyoU857lOfvAQ==}
+    peerDependencies:
+      tslib: ^2.6.3
+      typescript: ^5.0.0
+
   '@types/node@22.20.5':
     resolution: {integrity: sha512-U2+DNr+wSjpsTS/wZGYHq7GcwfuSmKiKvoPvK22zwTlRhU91yOniN4qRR5KhIjvif7ysw/dz/hKmfDH0Ris4aA==}
 
@@ -207,6 +276,12 @@ packages:
       '@types/node':
         optional: true
 
+  surrealdb@2.2.2:
+    resolution: {integrity: sha512-AYgr3NlNAeTO0HHe4TIVTXJbTEOJUeEuffMuHzq7VmHdcwy5YKWizADpM+R7rQODNYJXEOaGTx92nsaAXOL29Q==}
+    peerDependencies:
+      tslib: ^2.6.3
+      typescript: ^5.0.0 || ^6.0.0
+
   tslib@2.9.1:
     resolution: {integrity: sha512-a4Ux9VKuIMHsOS7ENbEq6hK2ZGYIT27Rtl0E4eD9KqwxhKiQeMZE/9xb3IdYwWaSOyIBQLExhQgXDTYoiCxnWA==}
 
@@ -217,6 +292,10 @@ packages:
 
   undici-types@6.21.0:
     resolution: {integrity: sha512-iwDZqg0QAGrg9Rav5H4n0M64c3mkR59cJ6wQp+7C4nI0gsmExaedaYLNO44eT4AtBBwjbTiGPMlt2Md0T9H9JQ==}
+
+  uuidv7@1.2.1:
+    resolution: {integrity: sha512-4kPkK3/XTQW9Hbm4CaqfICn+kY9LJtDVEOfgsRRra/+n2Ofg4NqzRFceAkxvQ/Ud/6BpHOPzj8cirqM7TzTN5Q==}
+    hasBin: true
 
 snapshots:
 
@@ -331,6 +410,55 @@ snapshots:
   '@img/sharp-win32-x64@0.35.6':
     optional: true
 
+  '@surrealdb/cbor@2.0.0-alpha.4': {}
+
+  '@surrealdb/node-native-darwin-arm64@4.1.0':
+    optional: true
+
+  '@surrealdb/node-native-darwin-x64@4.1.0':
+    optional: true
+
+  '@surrealdb/node-native-linux-arm64-gnu@4.1.0':
+    optional: true
+
+  '@surrealdb/node-native-linux-arm64-musl@4.1.0':
+    optional: true
+
+  '@surrealdb/node-native-linux-x64-gnu@4.1.0':
+    optional: true
+
+  '@surrealdb/node-native-linux-x64-musl@4.1.0':
+    optional: true
+
+  '@surrealdb/node-native-win32-arm64-msvc@4.1.0':
+    optional: true
+
+  '@surrealdb/node-native-win32-x64-msvc@4.1.0':
+    optional: true
+
+  '@surrealdb/node-native@4.1.0':
+    optionalDependencies:
+      '@surrealdb/node-native-darwin-arm64': 4.1.0
+      '@surrealdb/node-native-darwin-x64': 4.1.0
+      '@surrealdb/node-native-linux-arm64-gnu': 4.1.0
+      '@surrealdb/node-native-linux-arm64-musl': 4.1.0
+      '@surrealdb/node-native-linux-x64-gnu': 4.1.0
+      '@surrealdb/node-native-linux-x64-musl': 4.1.0
+      '@surrealdb/node-native-win32-arm64-msvc': 4.1.0
+      '@surrealdb/node-native-win32-x64-msvc': 4.1.0
+
+  '@surrealdb/node@3.2.0(@surrealdb/node-native@4.1.0)(surrealdb@2.2.2(tslib@2.9.1)(typescript@5.9.3))':
+    dependencies:
+      '@surrealdb/node-native': 4.1.0
+      surrealdb: 2.2.2(tslib@2.9.1)(typescript@5.9.3)
+
+  '@surrealdb/sqon@0.2.1(tslib@2.9.1)(typescript@5.9.3)':
+    dependencies:
+      '@surrealdb/cbor': 2.0.0-alpha.4
+      tslib: 2.9.1
+      typescript: 5.9.3
+      uuidv7: 1.2.1
+
   '@types/node@22.20.5':
     dependencies:
       undici-types: 6.21.0
@@ -372,9 +500,16 @@ snapshots:
       '@img/sharp-win32-x64': 0.35.6
       '@types/node': 22.20.5
 
-  tslib@2.9.1:
-    optional: true
+  surrealdb@2.2.2(tslib@2.9.1)(typescript@5.9.3):
+    dependencies:
+      '@surrealdb/sqon': 0.2.1(tslib@2.9.1)(typescript@5.9.3)
+      tslib: 2.9.1
+      typescript: 5.9.3
+
+  tslib@2.9.1: {}
 
   typescript@5.9.3: {}
 
   undici-types@6.21.0: {}
+
+  uuidv7@1.2.1: {}
