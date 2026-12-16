@@ -196,6 +196,13 @@ export interface NewFactInput {
    */
   createdAt?: number;
   updatedAt?: number;
+  /**
+   * 现实有效期（epoch 秒）。validFrom/validTo 是"这件事什么时候成立"，
+   * 不是"她什么时候知道的"（后者是 createdAt）。
+   * null/缺省 = 未知。validTo 一旦过去，这条记忆就不再代表现状。
+   */
+  validFrom?: number | null;
+  validTo?: number | null;
 }
 
 /**
@@ -428,6 +435,8 @@ export class MemoryStore {
       supersededBy?: string | null;
       meta?: string | null;
       groupId?: string | null;
+      validFrom?: number | null;
+      validTo?: number | null;
       createdAt: number;
       updatedAt: number;
     },
@@ -453,6 +462,8 @@ export class MemoryStore {
       source: input.source ?? "user",
       revision: input.revision ?? 1,
       supersededBy: input.supersededBy ?? null,
+      validFrom: input.validFrom !== undefined && Number.isFinite(input.validFrom) ? input.validFrom : null,
+      validTo: input.validTo !== undefined && Number.isFinite(input.validTo) ? input.validTo : null,
       meta: input.meta ?? null,
       groupId: input.groupId ?? null,
       archivedAt: null,
@@ -485,6 +496,45 @@ export class MemoryStore {
     return this.mutate((draft) => draft.addFactsDraft(args.inputs, args.context));
   }
 
+  /**
+   * 结束已经不再成立的事实：只把 validTo 设到"不再成立"的时间。
+   *
+   * ★ 不删、不改文本、不改强度。旧事实仍然可以被回忆（"我以前是做什么的"），
+   *   只是不再代表现在。必须带 context，且只允许改同一 scope/observer 下的
+   *   未归档、未被取代的事实，避免模型凭一段话关掉别的联系人的记忆。
+   */
+  async closeFacts(
+    inputs: readonly { id: string; validTo: number }[],
+    context?: MemoryWriteContext,
+  ): Promise<number> {
+    const args = structuredClone({ inputs, context });
+    return this.mutate((draft) => {
+      if (!args.context) return 0;
+      let closed = 0;
+      for (const input of args.inputs) {
+        if (!Number.isFinite(input.validTo)) continue;
+        const row = draft.rows.find((r) =>
+          r.id === input.id && r.kind === "fact" && !r.archivedAt && !r.supersededBy);
+        if (!row) continue;
+        const binding = draft.graph.binding(row.id);
+        if (!binding ||
+            binding.scopeId !== args.context.evidence.scopeId ||
+            binding.observerId !== args.context.evidence.observerId) continue;
+        // 只允许结束这句话主语自己的事实（不能借"他"改口关掉小林的事）
+        const subjects = new Set(args.context.subjectIds ?? []);
+        if (binding.subjectIds.length > 0 && !binding.subjectIds.some((id) => subjects.has(id))) continue;
+        const at = input.validTo;
+        // 倒挂或零长度区间不接受（validFrom 之后必须还有一段成立时间）
+        if (row.validFrom != null && at <= row.validFrom) continue;
+        const next = row.validTo == null ? at : Math.min(row.validTo, at);
+        if (next === row.validTo) continue;
+        row.validTo = next;
+        closed++;
+      }
+      return closed;
+    });
+  }
+
   private addFactsDraft(inputs: readonly NewFactInput[], context?: MemoryWriteContext): { added: number; merged: number } {
     if (context) this.graph.register(context);
     let added = 0;
@@ -513,6 +563,7 @@ export class MemoryStore {
         importance: source === "browse"
           ? clamp(input.importance ?? 0.3, ...BROWSE_IMP_RANGE) : clamp(input.importance ?? 0.5),
         keywords: input.keywords, valence: input.valence, intensity: input.intensity,
+        validFrom: input.validFrom, validTo: input.validTo,
         createdAt: input.createdAt ?? now, updatedAt: input.updatedAt ?? now,
       });
       if (context) this.graph.bind(row.id, context);
@@ -863,9 +914,9 @@ export class MemoryStore {
    * Pure read: candidate lookup never writes access counts or reinforces memories.
    */
   associationsOf(ids: readonly string[], options: RecallOptions = {}):
-    Map<string, Array<{ id: string; text: string; kind: string; strength: number; binding?: MemoryBinding; source?: string }>> {
+    Map<string, Array<{ id: string; text: string; kind: string; strength: number; binding?: MemoryBinding; source?: string; validFrom?: string | null; validTo?: string | null }>> {
     this.assertLoaded();
-    const out = new Map<string, Array<{ id: string; text: string; kind: string; strength: number; binding?: MemoryBinding; source?: string }>>();
+    const out = new Map<string, Array<{ id: string; text: string; kind: string; strength: number; binding?: MemoryBinding; source?: string; validFrom?: string | null; validTo?: string | null }>>();
     const byId = new Map(this.rows.map((r) => [r.id, r]));
     for (const id of new Set(ids)) {
       const seed = byId.get(id);
@@ -876,14 +927,16 @@ export class MemoryStore {
         if (link.bId === id) neighbors.push({ id: link.aId, weight: link.strength });
       }
       const seen = new Set<string>();
-      const list: Array<{ id: string; text: string; kind: string; strength: number; binding?: MemoryBinding; source?: string }> = [];
+      const list: Array<{ id: string; text: string; kind: string; strength: number; binding?: MemoryBinding; source?: string; validFrom?: string | null; validTo?: string | null }> = [];
       for (const n of neighbors.sort((a, b) => b.weight - a.weight)) {
         const row = byId.get(n.id);
         if (!row || seen.has(row.id) || !this.eligible(row, options) || !this.sameScope(id, row.id)) continue;
         if (row.kind !== "fact" && row.kind !== "image") continue;
         seen.add(row.id);
         list.push({ id: row.id, text: row.text, kind: row.kind, strength: n.weight,
-          binding: this.graph.binding(row.id), source: row.source });
+          binding: this.graph.binding(row.id), source: row.source,
+          validFrom: row.validFrom == null ? null : toIso(row.validFrom),
+          validTo: row.validTo == null ? null : toIso(row.validTo) });
         if (list.length === LINK_LIMIT) break;
       }
       if (list.length) out.set(id, list);
@@ -1297,6 +1350,8 @@ export class MemoryStore {
       source: row.source as "user" | "inference" | "browse",
       createdAt: toIso(row.createdAt),
       updatedAt: toIso(row.updatedAt),
+      validFrom: row.validFrom == null ? null : toIso(row.validFrom),
+      validTo: row.validTo == null ? null : toIso(row.validTo),
       supersededBy: row.supersededBy ?? undefined,
       revision: row.revision,
       strength: row.strength,

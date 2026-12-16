@@ -48,6 +48,17 @@ export interface Fact {
   source: "user" | "inference" | "browse";
   createdAt: string;
   updatedAt: string;
+  /**
+   * 事实在现实中开始成立的时间（ISO）；null/缺省表示未知。
+   *
+   * ★ 和 createdAt 不是一回事：createdAt 是"她什么时候知道的"，
+   *   validFrom/validTo 是"这件事在现实里什么时候成立"。
+   *   例：今天说「我过去是程序员」——createdAt 是今天，
+   *   validTo 是今天（或更早），validFrom 未知。
+   */
+  validFrom?: string | null;
+  /** 事实不再成立的时间（ISO）；null/缺省表示未知，可能仍然成立。 */
+  validTo?: string | null;
   /** 若被更新的事实取代，记录取代者的 id */
   supersededBy?: string;
   /** 被取代的次数，用于观察"她改口"的频率 */

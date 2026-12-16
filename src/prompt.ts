@@ -48,6 +48,8 @@ interface MemoryHint {
   strength: number;
   binding?: Fact["binding"];
   source?: string;
+  validFrom?: string | null;
+  validTo?: string | null;
 }
 
 /** 新记忆不靠代词认领主体；认识边界也必须随正文一起给模型。 */
@@ -64,6 +66,22 @@ function memoryText(fact: { text: string; binding?: Fact["binding"]; source?: st
   };
   const subject = fact.binding.subjectIds.length === 0 ? "；主体未确认，不要自行认领为用户或自己" : "";
   return `${fact.text.trim()}（${boundaries[fact.binding.epistemic]}${subject}）`;
+}
+
+/**
+ * 现实有效期标签。
+ *
+ * ★ 只标"已经过去"和"还没到"两种：现在是现状的事不用提醒；
+ *   过期的事必须提醒，否则「他过去是程序员」会被当成「他现在是程序员」。
+ *   validTo 缺省 = 不知道是否结束，不能据此断言它仍然成立或已经结束。
+ */
+function validityLabel(fact: Pick<Fact, "validFrom" | "validTo">, now: Date): string {
+  const from = fact.validFrom == null ? null : Date.parse(fact.validFrom);
+  const to = fact.validTo == null ? null : Date.parse(fact.validTo);
+  const t = now.getTime();
+  if (to !== null && Number.isFinite(to) && to <= t) return "（过去的事，现在不一定成立）";
+  if (from !== null && Number.isFinite(from) && from > t) return "（还没到）";
+  return "";
 }
 
 /** 仅报告本次实际放进资料块的记忆；调用方决定生成成功后是否写回激活。 */
@@ -201,10 +219,10 @@ export function buildMemoryBlock(
     const when =
       age < 1 ? "今天" : age < 3 ? "前几天" : age < 30 ? `${Math.round(age)} 天前` : `${Math.round(age / 30)} 个月前`;
     const unsure = fact.confidence < 0.6 ? "（不太确定）" : "";
-    const base = `- ${memoryText(fact)}${unsure} — ${when}`;
+    const base = `- ${memoryText(fact)}${validityLabel(fact, now)}${unsure} — ${when}`;
     // 联觉（docs/feature-image-memory.md §10）：说到事 → 闪过图，想到图 → 带出事。
     const linkLines = (hints?.get(fact.id) ?? []).map((h) => {
-      if (h.binding) return `    ↳ 顺带想起：${memoryText(h)}`;
+      if (h.binding) return `    ↳ 顺带想起：${memoryText(h)}${validityLabel(h, now)}`;
       if (h.kind === "image") {
         const subject = h.text
           .replace(/^他给我看过一张照片[，,]\s*/, "")
@@ -251,7 +269,7 @@ export function buildMemoryBlock(
     const lines = related
       .filter((r) => !seen.has(r.id))
       .map((r) => {
-        if (r.binding) return `- 顺带想起：${memoryText(r)}`;
+        if (r.binding) return `- 顺带想起：${memoryText(r)}${validityLabel(r, now)}`;
         if (r.kind === "image") {
           const subject = r.text.replace(/^他给我看过一张照片[，,]\s*/, "").trim();
           return `- 眼前闪过他给你看过的一张照片：${subject}`;
@@ -260,7 +278,7 @@ export function buildMemoryBlock(
         if (r.source === "browse") {
           return `- 顺带想起（在外面刷到的）：${r.text}`;
         }
-        return `- 顺带想起：${memoryText(r)}`;
+        return `- 顺带想起：${memoryText(r)}${validityLabel(r, now)}`;
       });
     if (lines.length > 0) {
       blocks.push(

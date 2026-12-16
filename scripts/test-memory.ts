@@ -17,7 +17,7 @@ import { dirname, join, resolve } from "node:path";
 
 import { bigramVector, normalize, type Embedder } from "../src/embed.ts";
 import { makeRng } from "../src/rng.ts";
-import { MemoryStore, halfLifeDays, jaccard, tokenize } from "../src/memory.ts";
+import { MemoryStore, halfLifeDays, jaccard, tokenize, type MemoryWriteContext } from "../src/memory.ts";
 
 // ★ 单元测试走本地兜底 embedder：测试模式（生产里兜底已被禁——不写脏向量）
 process.env["PYGMALION_TEST"] = "1";
@@ -520,6 +520,53 @@ console.log("\n── 浏览见闻：低置信度、跨来源不合并、独立�
   eq("topByImportance 默认排除 browse", store.topByImportance(10).every((f) => f.source !== "browse"), true);
   eq("显式包含时才出现 browse", store.topByImportance(10, ["browse"]).every((f) => f.source === "browse"), true);
 
+  cleanup(dir);
+}
+
+console.log("\n── 事实的现实有效期（不是记忆衰减）──");
+{
+  const { store, dir } = await fresh();
+  const spokenAt = new Date("2026-12-16T08:00:00Z");
+  const spokenSec = Math.floor(spokenAt.getTime() / 1000);
+  const context: MemoryWriteContext = {
+    evidence: {
+      id: "ev-1", scopeId: "p:c", observerId: "p", participantIds: ["u"],
+      modality: "text", source: "user", sourceRef: "m1", occurredAt: spokenSec,
+    },
+    episodeId: "ep-1", subjectIds: ["u"], representation: "semantic", epistemic: "reported",
+  };
+  await store.addFacts([
+    { text: "他过去是程序员", validTo: spokenSec },
+    { text: "他现在住在杭州", validFrom: spokenSec },
+  ], context);
+  const past = store.facts.find((fact) => fact.text.includes("过去"));
+  const current = store.facts.find((fact) => fact.text.includes("现在"));
+  eq("过去的事实在发言时已结束", past?.validTo, spokenAt.toISOString());
+  eq("过去的事实开始时间未知", past?.validFrom, null);
+  eq("现在的事实从发言时开始成立", current?.validFrom, spokenAt.toISOString());
+  eq("仍成立的事实没有结束时间", current?.validTo, null);
+
+  const later = new Date("2027-01-01T00:00:00Z");
+  const laterContext: MemoryWriteContext = {
+    ...context,
+    evidence: { ...context.evidence, id: "ev-2", occurredAt: Math.floor(later.getTime() / 1000) },
+  };
+  const closed = await store.closeFacts(
+    [{ id: current!.id, validTo: Math.floor(later.getTime() / 1000) }],
+    laterContext,
+  );
+  eq("可以结束一条不再成立的事实", closed, 1);
+  eq("结束只写 validTo", store.facts.find((fact) => fact.id === current!.id)?.validTo, later.toISOString());
+  eq("结束不删除事实", store.facts.length, 2);
+
+  const wrongScope: MemoryWriteContext = {
+    ...laterContext,
+    evidence: { ...laterContext.evidence, id: "ev-3", scopeId: "other:c" },
+  };
+  eq("不能跨 scope 结束事实", await store.closeFacts(
+    [{ id: current!.id, validTo: Math.floor(later.getTime() / 1000) + 10 }],
+    wrongScope,
+  ), 0);
   cleanup(dir);
 }
 

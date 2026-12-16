@@ -134,6 +134,8 @@ export function validateMemoryChange(change: MemoryChange): void {
     for (const k of ["strength", "importance", "confidence", "revision", "createdAt", "updatedAt", "accessCount", "stability"]) number(k);
     if (!Number.isSafeInteger(d.revision) || Number(d.revision) < 1 || !Number.isSafeInteger(d.accessCount) || Number(d.accessCount) < 0) invalid();
     for (const k of ["valence", "intensity", "archivedAt", "lastAccessedAt", "strengthAt"]) if (d[k] !== null) number(k);
+    // 旧记录可能没有这两个字段（undefined）；有则必须是数字或 null。
+    for (const k of ["validFrom", "validTo"]) if (d[k] !== undefined && d[k] !== null) number(k);
     for (const k of ["embeddingModel", "supersededBy", "groupId"]) if (d[k] !== null) string(k);
     strings("keywords");
     if (d.meta !== null) {

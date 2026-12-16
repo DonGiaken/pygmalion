@@ -61,7 +61,7 @@ import {
   tickMind,
   type Mind,
 } from "./mind.ts";
-import { MemoryStore } from "./memory.ts";
+import { MemoryStore, type MemoryWriteContext } from "./memory.ts";
 import { conversationMemoryContext, rememberChatMessage, type ChatMemoryInput } from "./conversation-memory.ts";
 import { PROJECT_ROOT, personaDir, personaMemoryDir } from "./paths.ts";
 import {
@@ -556,6 +556,63 @@ export class Session {
       if (result.moodDelta !== 0) this.affect = applyMoodDelta(this.affect, result.moodDelta);
       this.save();
     }
+  }
+
+  /**
+   * 从用户这句话提炼事实 —— **在回想之后**才写入。
+   *
+   * ★ 顺序是刻意的（人类作者要求）：
+   *   先检索旧记忆并注入本轮提示词，再把这一轮提炼出的新事实写回。
+   *   这样新事实不会立刻挤进同一轮的回忆，也不会自己引用自己。
+   *   传入的 recalled 只用于判断"用户是否明确说某件旧事已经结束"。
+   *   模型调用失败只是"这轮没提炼出东西"；数据库写入失败仍会由 flush 暴露。
+   */
+  private async extractFactsAfterRecall(
+    input: ChatMemoryInput,
+    context: MemoryWriteContext,
+    selection: MemorySelection,
+  ): Promise<void> {
+    if (input.role !== "user") return;
+    const selected = new Set([...selection.directIds, ...selection.associatedIds]);
+    const recalled = this.memory.facts
+      .filter((fact) =>
+        selected.has(fact.id) &&
+        fact.kind === "fact" &&
+        fact.source !== "browse" &&
+        (fact.binding?.representation === "semantic" || !fact.binding))
+      .slice(0, 12)
+      .map((fact) => ({ id: fact.id, text: fact.text }));
+
+    const result = await this.extractor.extractFacts({
+      text: input.text,
+      occurredAt: new Date(input.createdAt),
+      recalled,
+    });
+    if (result.facts.length === 0 && result.invalidates.length === 0) return;
+
+    // 只允许结束这轮真的回忆起来、且属于当前会话的旧事实。
+    const known = new Set(recalled.map((fact) => fact.id));
+    const invalidates = result.invalidates.filter((item) => known.has(item.id));
+    const occurredSec = Math.floor(input.createdAt / 1000);
+    // 事实的发生时间 = 他说这句话的时间，不是提炼完成的时间。
+    const facts = result.facts.map((fact) => ({
+      ...fact,
+      createdAt: occurredSec,
+      updatedAt: occurredSec,
+    }));
+
+    if (facts.length > 0) {
+      await this.memory.addFacts(facts, { ...context, representation: "semantic" });
+    }
+    if (invalidates.length > 0) {
+      const closed = await this.memory.closeFacts(invalidates, context);
+      traceEvent("facts-closed", { closed });
+    }
+    traceEvent("facts-extracted", {
+      facts: facts.length,
+      invalidates: invalidates.length,
+      recalled: recalled.length,
+    });
   }
 
   /** Ingest an already durable arrival (also image messages before optional vision processing). */
@@ -1097,6 +1154,10 @@ export class Session {
     // ★ 三段式（docs/agent-architecture.md）：设定 / 本轮资料 / 纯对话，分开传
     const identityBlock = buildIdentityPrompt(promptContext);
     const contextBlock = buildContextPrompt(promptContext);
+
+    // ★ 事实提炼排在回想之后：contextBlock 已经拿到本轮要注入的旧记忆，
+    //   提炼随后在后台写入，不会挤进这一轮的回忆。
+    this.trackTask(this.extractFactsAfterRecall(memoryInput, writeContext, memorySelection));
 
     this.messages.push({ role: "user", content: userText });
     // ★ 窗口恒定：只保留最近 12 轮。否则服务跑得越久上下文越长，

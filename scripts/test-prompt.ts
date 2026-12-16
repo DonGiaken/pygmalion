@@ -38,8 +38,9 @@ try {
   const { defaultAffect } = await import("../src/affect.ts");
   const { fallbackEmbedder } = await import("../src/embed.ts");
   const { MemoryStore } = await import("../src/memory.ts");
-  const { buildSystemPrompt, buildIdentityPrompt, buildContextPrompt } = await import("../src/prompt.ts");
+  const { buildSystemPrompt, buildIdentityPrompt, buildContextPrompt, buildMemoryBlock } = await import("../src/prompt.ts");
   const { isSilenceReply, renderDirective } = await import("../src/behavior.ts");
+  const { coerceFactExtraction } = await import("../src/extract.ts");
   const now = new Date("2026-11-24T15:00:00Z");
   const personaId = "__test_prompt__";
   const localScope = `${personaId}:local`;
@@ -274,6 +275,39 @@ try {
     check("识别模型的不回标记", isSilenceReply("[[不回]]") && isSilenceReply("  [[不回]]\n"));
     check("容忍句末标点与其它括号写法", isSilenceReply("[[不回]]。") && isSilenceReply("【不回】"));
     check("普通回复不算不回", !isSilenceReply("不回") && !isSilenceReply("[[不回]] 但我想说"));
+
+    // 事实提炼：过去/现在的时间端点 + 结束旧事实
+    const anchor = Math.floor(now.getTime() / 1000);
+    const extracted = coerceFactExtraction({
+      facts: [
+        { text: "我过去是程序员", confidence: 0.9, importance: 0.6, keywords: ["程序员"], tense: "past" },
+        { text: "我现在住在杭州", confidence: 0.9, importance: 0.5, keywords: ["杭州"], tense: "present" },
+      ],
+      invalidates: [{ id: "old-job" }],
+    }, anchor);
+    const pastFact = extracted.facts[0];
+    const nowFact = extracted.facts[1];
+    check("事实主语补成他", pastFact?.text === "他过去是程序员");
+    check("过去的事实在发言时结束", pastFact?.validTo === anchor && pastFact?.validFrom === null);
+    check("现在的事实从发言时开始", nowFact?.validFrom === anchor && nowFact?.validTo === null);
+    check("结束旧事实默认以发言时间为界", extracted.invalidates[0]?.validTo === anchor);
+    const explicit = coerceFactExtraction({
+      facts: [{ text: "他 2020 到 2023 年是程序员", tense: "past",
+        validFrom: "2020-01-01", validTo: "2024-01-01" }],
+    }, anchor);
+    check("明确时间段优先于兜底",
+      explicit.facts[0]?.validTo === Math.floor(Date.parse("2024-01-01T00:00:00+08:00") / 1000));
+    check("倒挂的区间被丢弃起点", coerceFactExtraction({
+      facts: [{ text: "他试过", tense: "past", validFrom: "2025-01-01", validTo: "2024-01-01" }],
+    }, anchor).facts[0]?.validFrom === null);
+
+    const pastMemory: Fact = {
+      id: "past", kind: "fact", text: "他过去是程序员", confidence: 0.8, importance: 0.5,
+      keywords: ["程序员"], source: "user", createdAt: now.toISOString(), updatedAt: now.toISOString(),
+      validFrom: null, validTo: new Date(now.getTime() - 86_400_000).toISOString(),
+    };
+    check("过期事实在提示词里标成过去",
+      buildMemoryBlock([pastMemory], [], now).includes("过去的事，现在不一定成立"));
     check("主动搭话才有主动块", (await build({ proactive: true })).text.includes("这次是你先开口的") && !(await build()).text.includes("这次是你先开口的"));
     const recall = (await build({ canRecall: true })).text;
     check("能翻记录时明确最近原文窗口", recall.includes("最近 12 轮对话原文"));

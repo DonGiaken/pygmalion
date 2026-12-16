@@ -67,6 +67,9 @@ export interface MemoryTrace {
   source: string;
   revision: number;
   supersededBy: string | null;
+  /** 现实有效期的起止（epoch 秒）；缺失/null = 未知。 */
+  validFrom?: number | null;
+  validTo?: number | null;
   archivedAt: number | null;
   createdAt: number;
   updatedAt: number;

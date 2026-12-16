@@ -102,6 +102,7 @@ try {
         return [direct];
       },
       async prepareQuery() {},
+      get facts() { return [direct, hint, related, browse]; },
       async recordActivation(activation: MemoryActivation) {
         state.activations.push(activation);
         return activation.ids.length;
@@ -190,6 +191,9 @@ try {
             release = () => resolve(rating); ratingEntered();
           });
           return rating;
+        },
+        async extractFacts() {
+          return { facts: [], invalidates: [] };
         },
       },
       chatlog: {
