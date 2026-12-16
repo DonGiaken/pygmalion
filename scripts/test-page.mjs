@@ -449,6 +449,7 @@ console.log("\n── 人设面板：看设定、切换、新增 ──");
           {
             id: "virgo", displayName: "Virgo", typeLabel: "细腻型", chronotype: "夜型",
             moodBaseline: 0.1,
+            personaMd: "# Virgo\n测试人格。",
             traits: { extraversion: 40, openness: 70, agreeableness: 80, conscientiousness: 60 },
           },
           {
@@ -502,6 +503,7 @@ console.log("\n── 自定义人设：自己选设定并保存 ──");
           {
             id: "virgo", displayName: "Virgo", typeLabel: "细腻型", chronotype: "夜型",
             moodBaseline: 0.1,
+            personaMd: "# Virgo\n她是一个测试人格。",
             traits: { extraversion: 40, openness: 70, agreeableness: 80, conscientiousness: 60 },
           },
         ],
@@ -537,7 +539,7 @@ console.log("\n── 自定义人设：自己选设定并保存 ──");
   if (ca && ca.asAvatar === true) ok("「存为新像」带 asAvatar 标记");
   else bad("「存为新像」带 asAvatar 标记", JSON.stringify(ca));
 
-  // 改现有人格：点「设定」→ 表单预填 → 保存发 update
+  // 改现有人格：点「设定」→ 表单预填（含 persona.md 原文）→ 保存发 update
   const row = b.inputs.personaList.children[0];
   const editBtn = row && row.children.find((c) => c.tag === "button" && c._text === "设定");
   if (!editBtn) bad("人格行有「设定」按钮", "没找到");
@@ -545,12 +547,17 @@ console.log("\n── 自定义人设：自己选设定并保存 ──");
     for (const fn of editBtn.handlers["click"] || []) await fn();
     if (b.inputs.cfName.value === "Virgo") ok("「设定」预填现有人格");
     else bad("「设定」预填现有人格", String(b.inputs.cfName.value));
+    if (b.inputs.cfDesc.value === "# Virgo\n她是一个测试人格。") ok("「设定」显示当前 persona.md");
+    else bad("「设定」显示当前 persona.md", JSON.stringify(b.inputs.cfDesc.value));
     b.inputs.cfName.value = "Virgo 2.0";
+    b.inputs.cfDesc.value = "# Virgo\n改过的人设描述。";
     for (const fn of b.inputs.cfSave.handlers["click"] || []) await fn();
     await new Promise((r) => setTimeout(r, 20));
     const up = b.posts.find((p) => p.__avatarPost === "api/personas/update");
     if (up && up.id === "virgo" && up.name === "Virgo 2.0") ok("改设定发到 personas/update");
     else bad("改设定发到 personas/update", JSON.stringify(up));
+    if (up && up.description === "# Virgo\n改过的人设描述。") ok("修改后的 persona.md 随保存提交");
+    else bad("修改后的 persona.md 随保存提交", JSON.stringify(up?.description));
   }
 }
 

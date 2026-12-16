@@ -256,12 +256,13 @@ try {
   traceEvent("startup-memory-failed", { message: (error as Error).message });
 }
 
-/** 人格的"设定摘要"——给人设面板看的（类型标签/作息/性格分/情绪基线） */
+/** 人格的"设定摘要"——给人设面板看的（类型标签/作息/性格分/情绪基线 + persona.md 全文） */
 function personaDetails(rec: {
   id: string;
   displayName: string;
   kind: string;
   configJson: string;
+  personaMd?: string;
 }) {
   let cfg: Record<string, unknown> = {};
   try {
@@ -277,6 +278,8 @@ function personaDetails(rec: {
     typeLabel: typeof cfg.typeLabel === "string" ? cfg.typeLabel : "?",
     chronotype: cfg.chronotype === "night" ? "夜型" : "晨型",
     moodBaseline: typeof cfg.moodBaseline === "number" ? cfg.moodBaseline : null,
+    // ★ 人设原文：编辑界面直接展示并可修改（保存时写回 persona.md）
+    personaMd: typeof rec.personaMd === "string" ? rec.personaMd : "",
     traits: {
       extraversion: Number(traits.extraversion ?? 0),
       openness: Number(traits.openness ?? 0),

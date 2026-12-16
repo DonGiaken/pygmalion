@@ -378,7 +378,7 @@
     </div>
     <div class="form-row">
       <label>人设描述</label>
-      <textarea id="cfDesc" rows="4" placeholder="留空自动按上面的设定生成"></textarea>
+      <textarea id="cfDesc" rows="12" placeholder="当前 persona.md 显示在这里，可直接修改；清空则按上面的设定自动重新生成"></textarea>
     </div>
     <div class="actions">
       <button id="cfSave">保存并切换（本像内，记忆保持）</button>
@@ -985,7 +985,9 @@ setInterval(poll, 1000);
         ? Math.round(p.moodBaseline * 100) : 10;
       cf("cfMood").value = mood;
       cf("cfMoodV").textContent = (mood / 100).toFixed(2);
-      cf("cfDesc").value = "";
+      // ★ 显示当前 persona.md 并可修改：编辑模式预填原文，
+      //   新建模式留空（保存时按设定自动生成）
+      cf("cfDesc").value = p && typeof p.personaMd === "string" ? p.personaMd : "";
       cf("cfSaveAsAvatar").style.display = editingId ? "none" : "";
       customForm.style.display = "block";
       refreshMbtiLetters();
