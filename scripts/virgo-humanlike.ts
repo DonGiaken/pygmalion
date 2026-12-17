@@ -19,13 +19,13 @@ import { cpSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from 
 import { assertNotRealData, personaDir, personasRoot } from "../src/paths.ts";
 import { extractStyle, type StyledMessage } from "../src/style.ts";
 
-/** 强制长度模式下只用"有话可说"的话，避免拿「在吗」测长目标 */
+/** 强制长度模式下只用"有话可说"的话，避免拿「在吗」测长目标。全部是合成测试输入，不是用户记忆。 */
 const SUBSTANTIVE = [
   "我今天面试没过，第二轮被刷了，前面聊得都还行，最后那个问题我卡住了",
   "有时候我觉得自己能撑住，有时候又觉得没意思，说不上来哪个是真的",
   "我好像不太适合跟人打交道，每次都觉得自己在演一个正常人",
   "你说我是不是把这件事想得太重了，别人好像都没当回事",
-  "我妈今天问我是不是又一个人过年，我说不是，其实我也不知道",
+  "今天有人问我最近过得好不好，我说挺好的，其实也不知道算不算好",
   "最近总在想，如果当初没走这条路会不会不一样",
   "我不太敢跟人说我最近的状态，说了他们也只会说想开点",
 ];

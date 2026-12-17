@@ -2,9 +2,10 @@
  * Prompt 回归：设定/资料分离、带来源与主体边界的作用域记忆、纯读组装。
  * 无主语短句不能再默认补「他」：旧主语兼容仅限显式允许的 legacy 记录。
  */
-import { mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
+import { PROJECT_ROOT } from "../src/paths.ts";
 import { memoryStoreId, testMemoryRepository } from "../src/memory/repository.ts";
 import type { Fact, PersonaConfig } from "../src/types.ts";
 import type { MemoryWriteContext } from "../src/memory/model.ts";
@@ -349,6 +350,28 @@ try {
     check("自动记忆摘要不冒充聊天原文", recall.includes("不等于聊天原文") && recall.includes("调用 recall"));
     check("不能因为窗口外就断言没发生过", recall.includes("尤其不要直接说「没提过」「没说过」"));
     check("未启用 recall 时不谎称有档案工具", !(await build()).text.includes("- recall ——"));
+  }
+
+  console.log("\n── 提示词模板不含写死的假用户事实 ──");
+  {
+    const files = ["afterthought.md", "fact-extract.md", "chat-state.md", "mira-facts.md", "browse.md"];
+    const forbidden = [
+      "我妈又一个人过年", "五年没喜欢过人了", "最后一份工作也辞了",
+      "他还没说面试结果", "你之前说想学吉他", "他过去是程序员", "他养了一只猫",
+      "我住在杭州", "我对猫毛过敏", "我不吃香菜", "我三十四岁，曾是程序员",
+      "我明天要做手术", "下个月辞职", "有人在认真怀念小时候的游戏",
+    ];
+    for (const file of files) {
+      const text = readFileSync(join(PROJECT_ROOT, "prompts", file), "utf8");
+      const hits = forbidden.filter((phrase) => text.includes(phrase));
+      check(`${file} 不含写死的假事实示例`, hits.length === 0);
+      if (hits.length > 0) console.log(`    命中：${hits.join("、")}`);
+    }
+    // 合成测试输入也不能夹带具体的假家庭事实（会被误认为运行时注入）
+    check(
+      "virgo-humanlike 的合成输入不含「我妈」这类具体假事实",
+      !readFileSync(join(PROJECT_ROOT, "scripts", "virgo-humanlike.ts"), "utf8").includes("我妈"),
+    );
   }
 } finally {
   cleanup();
