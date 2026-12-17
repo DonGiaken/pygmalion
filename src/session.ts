@@ -1493,11 +1493,8 @@ export class Session {
   async shutdown(): Promise<void> {
     this.markIgnoredOutreach();
     await this.flush();
-    try {
-      await this.refreshNarrative();
-    } catch {
-      /* 失败不阻塞退出 */
-    }
+    // 自我描述在 NARRATIVE_EVERY_TURNS 每若干轮已重算；退出时不再做一次纯为
+    // 锦上添花的 LLM 调用 —— 它没有超时，网络/模型不可用时会让重启卡死。
     this.save();
     this.memory.saveHistory();
     // 退出前把在途的向量补算落地（云端 embedder 是异步的）
