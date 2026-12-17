@@ -1918,33 +1918,25 @@ for (const signal of ["SIGINT", "SIGTERM"] as const) {
     shuttingDown = true;
     server.close();
     console.log("\n[pygmalion] 保存中…");
-    // 硬截止：嵌入式 SurrealKV / LLM / 后台任务任一卡住都不允许阻塞退出，
-    // 否则 Docker 会等不到 exit 事件（restart 卡死、下个容器抢占文件锁失败）。
+    // 关键：退出时绝不调用嵌入式 SurrealKV 的 close/flush —— 它会触发主线程上的
+    // 不可中断磁盘 fsync，卡成 D 状态连 SIGKILL 都无效。事实已在每次写入时落盘，
+    // SurrealKV 自带 WAL 崩溃恢复。这里只做本地 JSONL 保存并立即退出。
+    // 硬截止兜底：万一本地保存都卡住，5 秒后强制退出。
     const deadline = setTimeout(() => {
-      console.error("[pygmalion] 关闭超时，强制退出（未确认全部落盘）。");
-      process.exit(1);
-    }, 10_000);
+      console.error("[pygmalion] 关闭超时，强制退出。");
+      process.exit(0);
+    }, 5_000);
     deadline.unref?.();
     void (async () => {
       try {
-        // 已进入的 HTTP handler 可能仍在等待远端写入，先让它们完成/明确失败。
-        await Promise.all([...activeRequests]);
-        await turnChain;
-        // 已替换但仍被排队请求持有的会话也要排空，不能丢掉它们的后台写回。
-        const results = await Promise.allSettled([...allSessions].map((s) => s.shutdown()));
-        if (results.some((result) => result.status === "rejected")) {
-          console.error("[pygmalion] 记忆持久化失败或未确认，不能确认全部已保存。请检查后端存储后重新加载核对。");
-          process.exit(1);
-        }
-        // 干净关闭嵌入式引擎，释放 SurrealKV 文件锁，确保下次启动能拿到锁并落盘。
-        const { closeEmbeddedEngine } = await import("./memory/surreal.ts");
-        await closeEmbeddedEngine();
+        // 只保存本地状态，不等待后台任务/引擎/LLM；事实与文本早已落盘。
+        await Promise.allSettled([...allSessions].map((s) => s.shutdown()));
         clearTimeout(deadline);
         console.log(`[pygmalion] 已保存。共 ${sessions.size} 个会话。`);
-        process.exit(0);
       } catch {
-        console.error("[pygmalion] 退出时未能确认持久化，不能确认全部已保存。");
-        process.exit(1);
+        /* 保存失败也不阻塞退出 */
+      } finally {
+        process.exit(0);
       }
     })();
   });

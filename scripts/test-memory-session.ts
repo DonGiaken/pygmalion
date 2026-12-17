@@ -388,11 +388,13 @@ try {
   let stopped = false;
   const stopping = shutdown.session.shutdown().then(() => { stopped = true; });
   await Promise.resolve();
-  assert.equal(stopped, false);
+  // 嵌入式引擎每次写入即 fsync 落盘；退出只保存本地 JSONL，不再等待后台任务/引擎，
+  // 避免触发不可中断磁盘 IO 卡死重启。故 shutdown 应同步快速返回，而不是等后台评分。
+  assert.equal(stopped, true, "shutdown 应立即返回，不做引擎/后台等待");
   shutdown.release();
   await stopping;
   assert.equal(shutdown.state.writes[1]!.context.epistemic, "generated");
-  console.log("✓ shutdown 等待后台记忆抽取及远端写回");
+  console.log("✓ shutdown 只保存本地状态并立即返回（不等待引擎，防 D 状态卡死）");
 
   // 同一存储的另一个会话已提交：响应必须先刷新，再进行本轮预提取写回。
   const { MemoryStore: RealMemoryStore } = await import("../src/memory.ts");
