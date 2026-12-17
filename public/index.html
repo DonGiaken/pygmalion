@@ -3,21 +3,26 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, maximum-scale=1">
-<meta name="color-scheme" content="dark">
+<meta name="color-scheme" content="light">
 <meta name="apple-mobile-web-app-capable" content="yes">
-<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
 <title>virgo</title>
 <style>
   :root {
-    --bg: #0d0d0f;
-    --bg-soft: #17171a;
-    --bubble: #232327;
-    --bubble-proactive: #2a2530;
-    --text: #e8e6e3;
-    --text-dim: #8a8781;
-    --line: #2a2a2e;
-    --accent: #8b7fa8;
-    --danger: #b4635f;
+    /* ── 蓝白主题：浅色模式 ── */
+    --bg: #f7faff;           /* 页面底：极浅蓝 */
+    --bg-soft: #ffffff;      /* 面板/输入框底：纯白 */
+    --bubble: #e8f0ff;       /* 对方气泡：浅蓝 */
+    --bubble-proactive: #eef4ff;
+    --bubble-user: #2563eb;  /* 自己气泡：饱和蓝 */
+    --bubble-user-text: #ffffff;
+    --text: #0f172a;         /* 主文字：深蓝黑 */
+    --text-dim: #64748b;     /* 次要文字：蓝灰 */
+    --line: #e2e8f0;         /* 分隔线：浅蓝灰 */
+    --accent: #2563eb;       /* 主色：蓝 */
+    --accent-soft: #eff4ff;
+    --danger: #dc2626;
+    --shadow: 0 1px 2px rgba(15,23,42,.04), 0 4px 12px rgba(15,23,42,.05);
   }
 
   * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
@@ -45,16 +50,17 @@
     gap: 10px;
     padding: max(10px, env(safe-area-inset-top)) 14px 10px;
     border-bottom: 1px solid var(--line);
-    background: rgba(13,13,15,.9);
+    background: rgba(255,255,255,.88);
     backdrop-filter: blur(12px);
     position: sticky;
     top: 0;
     z-index: 5;
   }
-  header .name { font-size: 15px; letter-spacing: .04em; }
+  header .name { font-size: 16px; font-weight: 600; letter-spacing: .02em; color: var(--text); }
   header .dot {
-    width: 6px; height: 6px; border-radius: 50%;
+    width: 8px; height: 8px; border-radius: 50%;
     background: var(--accent); flex: 0 0 auto;
+    box-shadow: 0 0 0 3px var(--accent-soft);
   }
   header .meta {
     margin-left: auto;
@@ -65,20 +71,22 @@
     line-height: 1.35;
   }
   header button {
-    background: none; border: 1px solid var(--line); color: var(--text-dim);
-    border-radius: 6px; padding: 4px 8px; font-size: 11px; cursor: pointer;
+    background: var(--bg-soft); border: 1px solid var(--line); color: var(--text);
+    border-radius: 10px; padding: 6px 10px; font-size: 12px; cursor: pointer;
+    box-shadow: var(--shadow);
   }
-  header button:active { background: var(--bg-soft); }
+  header button:active { background: var(--accent-soft); border-color: #bfd4ff; }
   /* ── 像下拉 ── */
   #avatarSel {
     background: var(--bg-soft);
     border: 1px solid var(--line);
     color: var(--text);
-    border-radius: 6px;
-    padding: 3px 4px;
+    border-radius: 10px;
+    padding: 5px 8px;
     font-size: 12px;
     max-width: 38vw;
     outline: none;
+    box-shadow: var(--shadow);
   }
   #avatarSel optgroup { font-size: 11px; color: var(--text-dim); font-style: normal; }
   #newAvatar { font-size: 13px; padding: 3px 7px; }
@@ -88,10 +96,13 @@
     flex: 1 1 auto;
     overflow-y: auto;
     -webkit-overflow-scrolling: touch;
-    padding: 16px 14px 8px;
+    padding: 18px 14px 12px;
     display: flex;
     flex-direction: column;
-    gap: 6px;
+    gap: 8px;
+    background:
+      radial-gradient(1200px 600px at 110% 100%, rgba(37,99,235,.06), transparent 60%),
+      var(--bg);
   }
 
   .row { display: flex; }
@@ -100,19 +111,21 @@
 
   .bubble {
     max-width: 78%;
-    padding: 8px 12px;
-    border-radius: 16px;
+    padding: 10px 14px;
+    border-radius: 18px;
     word-break: break-word;
     white-space: pre-wrap;
     animation: pop .18s ease-out;
+    font-size: 15px;
+    line-height: 1.55;
   }
   @keyframes pop {
     from { opacity: 0; transform: translateY(4px) scale(.98); }
     to   { opacity: 1; transform: none; }
   }
-  .agent .bubble { background: var(--bubble); border-bottom-left-radius: 5px; }
-  .agent .bubble.proactive { background: var(--bubble-proactive); border: 1px solid var(--line); }
-  .user  .bubble { background: #33383f; border-bottom-right-radius: 5px; }
+  .agent .bubble { background: var(--bubble); color: var(--text); border-bottom-left-radius: 6px; }
+  .agent .bubble.proactive { background: var(--bubble-proactive); border: 1px solid #d6e2ff; }
+  .user  .bubble { background: var(--bubble-user); color: var(--bubble-user-text); border-bottom-right-radius: 6px; }
 
   .sys {
     align-self: center;
@@ -133,7 +146,7 @@
   #typing.on { display: flex; }
   #typing i {
     width: 5px; height: 5px; border-radius: 50%;
-    background: var(--text-dim);
+    background: var(--accent);
     animation: blink 1.2s infinite;
   }
   #typing i:nth-child(2) { animation-delay: .2s; }
@@ -145,7 +158,7 @@
     flex: 0 0 auto;
     padding: 8px 12px max(8px, env(safe-area-inset-bottom));
     border-top: 1px solid var(--line);
-    background: rgba(13,13,15,.94);
+    background: rgba(255,255,255,.92);
     backdrop-filter: blur(12px);
     display: flex;
     gap: 8px;
@@ -156,7 +169,8 @@
     resize: none;
     background: var(--bg-soft);
     border: 1px solid var(--line);
-    border-radius: 18px;
+    border-radius: 22px;
+    box-shadow: var(--shadow);
     color: var(--text);
     padding: 9px 14px;
     font: inherit;
@@ -166,19 +180,20 @@
     max-height: 132px;
     outline: none;
   }
-  textarea:focus { border-color: #3a3a40; }
+  textarea:focus { border-color: #93b4ff; }
   #send {
     flex: 0 0 auto;
     width: 38px; height: 38px;
     border-radius: 50%;
     border: none;
     background: var(--accent);
-    color: #14121a;
+    color: #ffffff;
     font-size: 18px;
     font-weight: 700;
     cursor: pointer;
     display: grid;
     place-items: center;
+    box-shadow: 0 4px 12px rgba(37,99,235,.35);
   }
   #pic {
     flex: 0 0 auto;
@@ -186,13 +201,14 @@
     border-radius: 50%;
     border: 1px solid var(--line);
     background: var(--bg-soft);
-    color: var(--text);
+    color: var(--accent);
     font-size: 16px;
     cursor: pointer;
     display: grid;
     place-items: center;
+    box-shadow: var(--shadow);
   }
-  #pic:active { background: #2b2b30; }
+  #pic:active { background: var(--accent-soft); }
 
   /* ── 图片消息 ── */
   .img-bubble {
@@ -228,6 +244,7 @@
     border-bottom: 1px solid var(--line);
     background: var(--bg-soft);
     font-size: 13px;
+    box-shadow: var(--shadow);
   }
   #panel.on { display: block; }
   #panel h3 {
@@ -238,7 +255,7 @@
   #panel li { margin-bottom: 4px; }
   #panel li.mem {
     display: flex; align-items: flex-start; gap: 8px;
-    padding: 3px 0; border-bottom: 1px solid #232326;
+    padding: 3px 0; border-bottom: 1px solid var(--line);
   }
   #panel li.mem span { flex: 1 1 auto; }
   #panel li.mem button {
@@ -269,23 +286,25 @@
   #personaPanel .actions { display: flex; gap: 8px; margin-top: 10px; }
   #personaPanel .actions button {
     flex: 1 1 auto;
-    background: var(--bubble); border: 1px solid var(--line); color: var(--text);
-    border-radius: 8px; padding: 8px 6px; font-size: 12px; cursor: pointer;
+    background: var(--bg-soft); border: 1px solid #c7d7fe; color: var(--accent);
+    border-radius: 10px; padding: 9px 6px; font-size: 12px; cursor: pointer;
+    font-weight: 600;
   }
-  #personaPanel .actions button:active { background: #2b2b30; }
+  #personaPanel .actions button:active { background: var(--accent-soft); }
   .persona-row {
     display: flex; align-items: center; gap: 8px;
-    padding: 7px 4px; border-bottom: 1px solid #232326;
+    padding: 7px 4px; border-bottom: 1px solid var(--line);
   }
-  .persona-row.cur { background: rgba(139,127,168,.10); border-radius: 6px; }
+  .persona-row.cur { background: var(--accent-soft); border-radius: 8px; }
   .persona-row .persona-main { flex: 1 1 auto; min-width: 0; }
   .persona-row .persona-sub { font-size: 11px; color: var(--text-dim); margin-top: 2px; }
   .persona-row button {
     flex: 0 0 auto;
-    background: var(--bubble); border: 1px solid var(--line); color: var(--text);
-    border-radius: 6px; padding: 4px 10px; font-size: 12px; cursor: pointer;
+    background: var(--bg-soft); border: 1px solid var(--line); color: var(--text);
+    border-radius: 8px; padding: 5px 10px; font-size: 12px; cursor: pointer;
+    box-shadow: var(--shadow);
   }
-  .persona-row button:active { background: #2b2b30; }
+  .persona-row button:active { background: var(--accent-soft); }
   .persona-row .cur-tag { color: var(--accent); font-size: 11px; }
 
   /* ── 自定义人设表单 ── */
@@ -294,8 +313,8 @@
   #customForm .form-row label { flex: 0 0 64px; font-size: 12px; color: var(--text-dim); }
   #customForm input[type="text"], #customForm input:not([type]), #customForm select, #customForm textarea {
     flex: 1 1 auto; min-width: 0;
-    background: var(--bubble); border: 1px solid var(--line); color: var(--text);
-    border-radius: 6px; padding: 6px 8px; font-size: 13px; outline: none;
+    background: var(--bg-soft); border: 1px solid var(--line); color: var(--text);
+    border-radius: 8px; padding: 7px 9px; font-size: 13px; outline: none;
   }
   #customForm input[type="range"] { flex: 1 1 auto; }
   #customForm .v { flex: 0 0 34px; font-size: 11px; color: var(--text-dim); font-variant-numeric: tabular-nums; text-align: right; }
@@ -304,10 +323,10 @@
   .mbti-toggles { display: flex; gap: 6px; flex: 1 1 auto; }
   .mbti-toggles .pair { display: flex; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; }
   .mbti-toggles .pair button {
-    background: var(--bubble); border: none; color: var(--text);
+    background: var(--bg-soft); border: none; color: var(--text);
     padding: 5px 9px; font-size: 12px; cursor: pointer;
   }
-  .mbti-toggles .pair button.on { background: var(--accent); color: #14121a; font-weight: 700; }
+  .mbti-toggles .pair button.on { background: var(--accent); color: #ffffff; font-weight: 700; }
 </style>
 </head>
 <body>
@@ -654,7 +673,7 @@
   function renderMemory(list) {
     memoryEl.innerHTML = "";
     if (!list || !list.length) {
-      memoryEl.innerHTML = "<li style='color:#8a8781'>她还不记得什么</li>";
+      memoryEl.innerHTML = "<li style='color:#64748b'>她还不记得什么</li>";
       return;
     }
     for (const f of list) {
