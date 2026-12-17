@@ -271,6 +271,8 @@ export class MemoryStore {
   private embedChain: Promise<void> = Promise.resolve();
   private lastQueryText = "";
   private lastQueryVec: Float32Array | null = null;
+  /** 同轮多个查询（当前消息 + 当前话题）各自的向量；有界缓存。 */
+  private queryVectors = new Map<string, Float32Array | null>();
   /** 联觉链接（fact ↔ image），内存镜像，写时同步 */
   private linkRows: MemoryLink[] = [];
   /** 联想扩散的采样随机源（测试注入确定性种子） */
@@ -1250,21 +1252,38 @@ export class MemoryStore {
       this.lastQueryVec = null;
       return;
     }
-    if (text === this.lastQueryText && this.lastQueryVec) return;
+    if (this.queryVectors.has(text) && this.queryVectors.get(text)) {
+      this.lastQueryText = text;
+      this.lastQueryVec = this.queryVectors.get(text) ?? null;
+      return;
+    }
+    if (text === this.lastQueryText && this.lastQueryVec) {
+      this.queryVectors.set(text, this.lastQueryVec);
+      return;
+    }
+
+    const remember = (vec: Float32Array | null) => {
+      this.queryVectors.set(text, vec);
+      // 有界：同一会话里不需要无限保留查询向量
+      while (this.queryVectors.size > 16) {
+        const oldest = this.queryVectors.keys().next().value;
+        if (oldest === undefined) break;
+        this.queryVectors.delete(oldest);
+      }
+      this.lastQueryText = text;
+      this.lastQueryVec = vec;
+    };
 
     if (isSyncEmbedder(this.embedder)) {
-      this.lastQueryText = text;
-      this.lastQueryVec = bigramVector(text);
+      remember(bigramVector(text));
       return;
     }
     try {
       const [vec] = await this.embedder.embed([text]);
-      this.lastQueryText = text;
-      this.lastQueryVec = vec ?? null;
+      remember(vec ?? null);
     } catch {
       // 云端失败不阻塞聊天：这一轮降级为 Jaccard
-      this.lastQueryText = text;
-      this.lastQueryVec = null;
+      remember(null);
     }
   }
 
@@ -1288,9 +1307,12 @@ export class MemoryStore {
   ): Fact[] {
     this.assertLoaded();
     const queryText = query.trim();
-    const queryVec = queryText && queryText === this.lastQueryText
-      ? this.lastQueryVec
-      : (isSyncEmbedder(this.embedder) && queryText ? bigramVector(queryText) : null);
+    const queryVec = queryText
+      ? (this.queryVectors.get(queryText) ??
+          (queryText === this.lastQueryText
+            ? this.lastQueryVec
+            : (isSyncEmbedder(this.embedder) ? bigramVector(queryText) : null)))
+      : null;
     if (limit <= 0 || (!queryText && !options.allowUncued)) return [];
     const scored: Array<{ row: Row; score: number }> = [];
     for (const row of this.rows) {
@@ -1336,6 +1358,19 @@ export class MemoryStore {
       )
       .sort((a, b) => b.importance * this.effectiveStrength(b, now) - a.importance * this.effectiveStrength(a, now))
       .slice(0, limit)
+      .map((row) => this.rowToFact(row));
+  }
+
+  /**
+   * 按 id 取当前 scope 下的活跃事实（用于当前话题的来源记忆）。
+   * 只读、按 options 过滤 scope/source，不写激活。
+   */
+  getByIds(ids: readonly string[], options: RecallOptions = {}): Fact[] {
+    this.assertLoaded();
+    const wanted = new Set(ids);
+    if (wanted.size === 0) return [];
+    return this.rows
+      .filter((row) => wanted.has(row.id) && row.kind === "fact" && this.eligible(row, options))
       .map((row) => this.rowToFact(row));
   }
 

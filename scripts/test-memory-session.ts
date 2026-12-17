@@ -34,6 +34,7 @@ try {
   const { buildContextPrompt, buildMemoryBlock } = await import("../src/prompt.ts");
   const { defaultAffect } = await import("../src/affect.ts");
   const { defaultBehavior } = await import("../src/behavior.ts");
+  const { defaultChatState, defaultVirgoState } = await import("../src/chat-state.ts");
   const now = new Date(overrides.PYGMALION_NOW);
   const binding = {
     scopeId: "p:c", observerId: "p", subjectIds: [], evidenceIds: ["ev"],
@@ -158,7 +159,7 @@ try {
   assert.deepEqual(selection, { directIds: [], associatedIds: [] });
   console.log("✓ prompt 纯读、scope/source 参数、实际展示 ids、认识边界与旧记录主语兼容");
 
-  function makeSession(options: { reply?: string; silent?: boolean; fails?: boolean; deferred?: boolean } = {}) {
+  function makeSession(options: { reply?: string; silent?: boolean; fails?: boolean; deferred?: boolean; stateUpdate?: Record<string, unknown> | null } = {}) {
     // 绕过构造器，避免加载任何真实人格/聊天记录；只运行待测会话逻辑。
     const session = Object.create(Session.prototype) as InstanceType<typeof Session>;
     const { memory, state } = makeMemory();
@@ -177,6 +178,7 @@ try {
       pendingUserMessages: new Map(), pendingTasks: new Set(), includeLegacyMemory: false,
       initialization: Promise.resolve(), memoryWriteFailure: null,
       messages: [], mind: { lastTick: now.toISOString(), thoughts: [] }, behavior,
+      chatState: defaultChatState("c", now), virgoState: defaultVirgoState(now),
       rng: () => 0.5, verbosity: 0.3, userTurns: 0, busy: false, proactiveSent: false, userEngaged: false,
       save() {}, scheduleAfterthought() {},
       async generateWithRecall() {
@@ -194,6 +196,9 @@ try {
         },
         async extractFacts() {
           return { facts: [], invalidates: [] };
+        },
+        async updateChatState() {
+          return options.stateUpdate ?? null;
         },
       },
       chatlog: {
@@ -327,6 +332,26 @@ try {
     assert.equal(test.state.writes.length, 1);
   }
   console.log("✓ 沉默、空回复、生成失败均不强化、不抽取空回复");
+
+  const chatStateUpdate = {
+    topics: [{
+      id: null, title: "换工作", summary: "他今天说到面试结果还没出来。", status: "active",
+      keywords: ["工作", "面试"], openLoops: ["面试结果还没说"], sourceMemoryIds: [],
+    }],
+    tone: "serious", lengthBias: 1.1, topicSeeds: [],
+  };
+  const chatted = makeSession({ reply: "嗯，面试结果出来了吗", stateUpdate: chatStateUpdate });
+  await chatted.session.respond("小林换工作");
+  await chatted.session.flush();
+  const cached = chatted.session as unknown as {
+    chatState: { topics: Array<{ title: string }>; tone: string; lastUserAt: string | null; lastAgentAt: string | null };
+    virgoState: { tone: string };
+  };
+  assert.equal(cached.chatState.topics[0]?.title, "换工作", "回复后更新当前话题");
+  assert.equal(cached.chatState.tone, "serious", "回复后更新短期语气");
+  assert.ok(cached.chatState.lastUserAt && cached.chatState.lastAgentAt, "缓存记录这轮双方的时间");
+  assert.equal(cached.virgoState.tone, "serious", "会话倾向轻度带进 Virgo 自身状态");
+  console.log("✓ 聊天状态在回复后更新，并写入会话缓存 / Virgo 自身状态");
 
   process.env["PYGMALION_FORCE_CHARS"] = "60";
   fetchReply = "这是一条比原回复更长的测试消息，用来确认字数重试之后同一轮实际只提交一次激活，不会因为模型调用重试而重复增强记忆。";

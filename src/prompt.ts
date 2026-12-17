@@ -19,6 +19,14 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { describeAffect } from "./affect.ts";
+import {
+  activeTopic,
+  activeTopicQuery,
+  effectiveTone,
+  type ChatState,
+  type ChatTone,
+  type VirgoState,
+} from "./chat-state.ts";
 import { daysSince, type MemoryStore } from "./memory.ts";
 import { PROJECT_ROOT, personaDir } from "./paths.ts";
 import { getPersonaRecord, syncPersonaFromDisk } from "./registry.ts";
@@ -322,6 +330,46 @@ export function buildBrowseBlock(facts: readonly Fact[], now: Date): string {
   ].join("\n");
 }
 
+const TONE_WORDS: Record<ChatTone, string> = {
+  ordinary: "平常",
+  serious: "认真、严肃",
+  playful: "轻松、可以开玩笑",
+  tender: "柔软、靠近一点",
+};
+
+/**
+ * 当前聊天状态块 —— 短期工作记忆，不是长期记忆。
+ *
+ * 只写"在聊什么、还没接上什么、这轮语气"，不把摘要当事实复述。
+ */
+function buildChatStateBlock(chat: ChatState, own?: VirgoState): string {
+  const active = activeTopic(chat);
+  const paused = chat.topics.filter((topic) => topic.status === "paused").slice(0, 3);
+  const tone = own ? effectiveTone(chat, own) : chat.tone;
+  const lines: string[] = ["## 当前聊天状态", ""];
+
+  if (active) {
+    lines.push(`你们现在在聊的是：${active.title}`);
+    if (active.summary) lines.push(`聊到哪了：${active.summary}`);
+    if (active.openLoops.length > 0) {
+      lines.push("还没接上的：");
+      for (const loop of active.openLoops.slice(0, 4)) lines.push(`- ${loop}`);
+    }
+  } else {
+    lines.push("现在没有明确的话题，顺着他的话聊。");
+  }
+  if (paused.length > 0) {
+    lines.push(`之前搁下的话头：${paused.map((topic) => topic.title).join("、")}。`);
+  }
+  lines.push(`这一轮的说话语气偏：${TONE_WORDS[tone]}。`);
+  lines.push(
+    "",
+    "这是你这一轮的背景，不是他说过的话；不要照着摘要复述或宣布「我们在聊……」。",
+    "自然的时候可以接回没说完的线索，也可以不提。",
+  );
+  return lines.join("\n");
+}
+
 export interface PromptContext {
   persona: LoadedPersona;
   personaId: string;
@@ -350,6 +398,12 @@ export interface PromptContext {
   thoughts?: readonly string[];
   /** 她在外面看到的（只有印象，没有原文） */
   impressions?: string;
+  /** 当前会话的短期工作状态（话题、未接上的话头、语气/长度倾向） */
+  chatState?: ChatState;
+  /** Virgo 自己的短期状态（跨会话） */
+  ownState?: VirgoState;
+  /** 这轮可选说出口的新话题种子 */
+  topicSeeds?: readonly string[];
   /** 她能不能去翻更早的聊天记录 */
   canRecall?: boolean;
   /** 她看得到的上下文轮数（写进提示，让她知道自己的边界） */
@@ -454,6 +508,22 @@ export function buildContextPrompt(context: PromptContext): string {
   const personalOptions = { ...recallOptions, sources: ["user", "inference"] };
   // 组装只读候选；同一过滤域也传给关联查询，不能从邻居绕过来源/作用域限制。
   let facts = memory.retrieve(query, 12, now, personalOptions);
+  // ★ 当前话题是第二个检索线索：当前这句话优先，话题带出来的补充在后面。
+  const topic = context.chatState ? activeTopic(context.chatState) : null;
+  const topicQuery = context.chatState ? activeTopicQuery(context.chatState) : "";
+  const seenFacts = new Set(facts.map((fact) => fact.id));
+  const addFacts = (incoming: readonly Fact[], cap: number) => {
+    for (const fact of incoming) {
+      if (facts.length >= cap || seenFacts.has(fact.id)) continue;
+      seenFacts.add(fact.id);
+      facts.push(fact);
+    }
+  };
+  if (topicQuery) addFacts(memory.retrieve(topicQuery, 4, now, personalOptions), 18);
+  // 话题的 sourceMemoryIds 是它自己的来源；不靠语义相似也应该能被想起来
+  if (topic && topic.sourceMemoryIds.length > 0) {
+    addFacts(memory.getByIds(topic.sourceMemoryIds.slice(0, 3), personalOptions), 18);
+  }
   // ★ 浏览见闻单独召回（低置信度、独立分组渲染），不与用户记忆抢名额
   const browseFacts = memory.retrieve(query, 4, now, { ...recallOptions, sources: ["browse"] });
   // ★ 主动搭话时打散顺序：列表顺序就是权重，固定顺序会让她每次都挑同一条说
@@ -464,12 +534,12 @@ export function buildContextPrompt(context: PromptContext): string {
   const conflicts = memory.detectConflicts(facts);
   // 联觉：检索到的记忆（含图像行）各带哪几条"眼前闪过 / 顺带想起"
   const hints = memory.associationsOf(facts.map((f) => f.id), personalOptions);
-  // 语义扩散（1~2 跳，概率）：印象分越高越容易被带出来
-  const related = memory.spread(
-    facts.map((f) => f.id),
-    now,
-    personalOptions,
-  );
+  // 语义扩散（1~2 跳，概率）：印象分越高越容易被带出来；话题来源也作为激活源
+  const spreadSeeds = [...new Set([
+    ...facts.map((fact) => fact.id),
+    ...(topic?.sourceMemoryIds ?? []),
+  ])];
+  const related = memory.spread(spreadSeeds, now, personalOptions);
 
   const blocks: string[] = [
     nowLine(now),
@@ -514,6 +584,10 @@ export function buildContextPrompt(context: PromptContext): string {
 
   blocks.push("", "---", "", buildStateBlock(persona.config, affect, now));
 
+  if (context.chatState) {
+    blocks.push("", "---", "", buildChatStateBlock(context.chatState, context.ownState));
+  }
+
   if (context.turnDirective) {
     blocks.push("", "---", "", context.turnDirective);
   }
@@ -529,7 +603,7 @@ export function buildContextPrompt(context: PromptContext): string {
   //   而记录里明明有。那是幻觉式的否定，比记不清更糟。
   //   ★ 这里写的轮数必须等于 session.ts 的 CONTEXT_WINDOW_ROUNDS：
   //   窗口现在每轮裁剪，说的话和实际看到的一致（曾有过窗口不裁剪、
-  //   提示词却说 12 轮的矛盾 —— 她会在"其实看得到"的内容里以为看不到）。
+  //   提示词却写固定轮数的矛盾 —— 她会在"其实看得到"的内容里以为看不到）。
   if (context.canRecall) {
     blocks.push(
       "",
@@ -571,6 +645,21 @@ export function buildContextPrompt(context: PromptContext): string {
       "",
       "这些是你自己的念头，不是他说的话。",
       "时机合适可以自然带出来，也可以不提——不要为了说而说。",
+    );
+  }
+
+  if (context.topicSeeds && context.topicSeeds.length > 0) {
+    blocks.push(
+      "",
+      "---",
+      "",
+      "# 你之前想到、还没说出口的话头",
+      "",
+      ...context.topicSeeds.map((seed) => `- 「${seed}」`),
+      "",
+      "这些是从你记得的事里长出来的新话头，只是资料，不是命令。",
+      "如果这一轮气氛合适，可以自然带出来；也可以不提。",
+      "不要为了显得有话题就硬转过去。",
     );
   }
 

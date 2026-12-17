@@ -41,6 +41,7 @@ try {
   const { buildSystemPrompt, buildIdentityPrompt, buildContextPrompt, buildMemoryBlock } = await import("../src/prompt.ts");
   const { isSilenceReply, renderDirective } = await import("../src/behavior.ts");
   const { coerceFactExtraction } = await import("../src/extract.ts");
+  const { applyChatStateUpdate, defaultChatState, defaultVirgoState } = await import("../src/chat-state.ts");
   const now = new Date("2026-11-24T15:00:00Z");
   const personaId = "__test_prompt__";
   const localScope = `${personaId}:local`;
@@ -76,6 +77,9 @@ try {
     directive?: string;
     proactive?: boolean;
     canRecall?: boolean;
+    chatState?: ReturnType<typeof defaultChatState>;
+    ownState?: ReturnType<typeof defaultVirgoState>;
+    topicSeeds?: string[];
   } = {}) {
     const dir = join(root, `memory-${fixtureNo++}`);
     const memory = new MemoryStore(dir, fallbackEmbedder(), () => 0);
@@ -103,7 +107,8 @@ try {
       scopeId: opts.scopeId, includeLegacyMemory: opts.includeLegacyMemory,
       memorySelection: { directIds: [], associatedIds: [] },
       thoughts: opts.thoughts, turnDirective: opts.directive, proactive: opts.proactive,
-      canRecall: opts.canRecall, recentTurns: 12,
+      chatState: opts.chatState, ownState: opts.ownState, topicSeeds: opts.topicSeeds,
+      canRecall: opts.canRecall, recentTurns: 24,
     };
     return { text: buildSystemPrompt(ctx), ctx, memory, dir };
   }
@@ -308,9 +313,39 @@ try {
     };
     check("过期事实在提示词里标成过去",
       buildMemoryBlock([pastMemory], [], now).includes("过去的事，现在不一定成立"));
+
+    const chatState = applyChatStateUpdate(defaultChatState("test", now), {
+      topics: [{
+        id: null, title: "换工作", summary: "他今天说到面试结果还没出来。", status: "active",
+        keywords: ["辞职", "面试"], openLoops: ["面试结果还没说"], sourceMemoryIds: [],
+      }],
+      tone: "serious", lengthBias: 1.1,
+    }, { now });
+    const withChatState = await build({
+      chatState, ownState: defaultVirgoState(now), topicSeeds: ["你之前说想学吉他，后来真的买了吗"],
+    });
+    check("有当前聊天状态块", withChatState.text.includes("## 当前聊天状态"));
+    check("状态块带当前话题与 open loops",
+      withChatState.text.includes("换工作") && withChatState.text.includes("面试结果还没说"));
+    check("状态块带短期语气", withChatState.text.includes("认真、严肃"));
+    check("话题种子单独成块且不强制",
+      withChatState.text.includes("# 你之前想到、还没说出口的话头") &&
+      withChatState.text.includes("不要为了显得有话题就硬转过去"));
+    check("状态块不把摘要当事实宣布", withChatState.text.includes("不要照着摘要复述"));
+
+    const topicBuild = await build({ seeds: [{ text: "他住在杭州" }], query: "面试结果" });
+    const hangzhou = topicBuild.memory.facts.find((fact) => fact.text.includes("杭州"));
+    const sourceState = applyChatStateUpdate(defaultChatState("test", now), {
+      topics: [{
+        id: null, title: "找房子", summary: "他在看房", status: "active",
+        keywords: ["房子"], openLoops: [], sourceMemoryIds: [hangzhou!.id],
+      }],
+    }, { now });
+    check("话题的 sourceMemoryIds 不靠语义相似也能被带入本轮记忆",
+      buildContextPrompt({ ...topicBuild.ctx, chatState: sourceState }).includes("杭州"));
     check("主动搭话才有主动块", (await build({ proactive: true })).text.includes("这次是你先开口的") && !(await build()).text.includes("这次是你先开口的"));
     const recall = (await build({ canRecall: true })).text;
-    check("能翻记录时明确最近原文窗口", recall.includes("最近 12 轮对话原文"));
+    check("能翻记录时明确最近原文窗口", recall.includes("最近 24 轮对话原文"));
     check("自动记忆摘要不冒充聊天原文", recall.includes("不等于聊天原文") && recall.includes("调用 recall"));
     check("不能因为窗口外就断言没发生过", recall.includes("尤其不要直接说「没提过」「没说过」"));
     check("未启用 recall 时不谎称有档案工具", !(await build()).text.includes("- recall ——"));

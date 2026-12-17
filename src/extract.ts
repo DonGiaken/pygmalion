@@ -11,6 +11,7 @@ import { chat, type LlmConfig } from "./llm.ts";
 import { nowLine } from "./prompt.ts";
 import type { NewFactInput } from "./memory.ts";
 import { PROJECT_ROOT } from "./paths.ts";
+import type { ChatState } from "./chat-state.ts";
 
 export interface ExtractionResult {
   facts: NewFactInput[];
@@ -201,11 +202,13 @@ export class Extractor {
   llm: LlmConfig;
   prompt: string;
   factPrompt: string;
+  chatStatePrompt: string;
 
   constructor(llm: LlmConfig) {
     this.llm = llm;
     this.prompt = readFileSync(join(PROJECT_ROOT, "prompts", "extract.md"), "utf8");
     this.factPrompt = readFileSync(join(PROJECT_ROOT, "prompts", "fact-extract.md"), "utf8");
+    this.chatStatePrompt = readFileSync(join(PROJECT_ROOT, "prompts", "chat-state.md"), "utf8");
   }
 
   /** One optional model annotation per newly persisted utterance, no duplicate generation. */
@@ -260,6 +263,52 @@ export class Extractor {
     } catch {
       this.failures++;
       return EMPTY_FACT_EXTRACTION;
+    }
+  }
+
+  /**
+   * 更新当前聊天状态（话题、未完成线索、短期语气/长度、新话题种子）。
+   *
+   * ★ 在回复之后调用：它需要看到这一轮双方说了什么。
+   *   模型失败/输出不合法返回 null，调用方保留旧状态 —— 缓存坏了不该拖垮对话。
+   */
+  async updateChatState(input: {
+    now: Date;
+    conversationId: string;
+    previous: ChatState;
+    userText: string;
+    assistantText: string;
+    recalled?: ReadonlyArray<{ id: string; text: string }>;
+    thoughts?: readonly string[];
+  }): Promise<Record<string, unknown> | null> {
+    try {
+      const raw = await chat(this.llm, [
+        { role: "system", content: `${nowLine(input.now)}\n\n${this.chatStatePrompt}` },
+        {
+          role: "user",
+          content: JSON.stringify({
+            now: input.now.toISOString(),
+            conversationId: input.conversationId,
+            previous: {
+              topics: input.previous.topics,
+              tone: input.previous.tone,
+              lengthBias: input.previous.lengthBias,
+            },
+            userText: input.userText,
+            assistantText: input.assistantText,
+            recalled: (input.recalled ?? []).slice(0, 12),
+            thoughts: (input.thoughts ?? []).slice(0, 3),
+            existingSeeds: input.previous.pendingTopicSeeds.map((seed) => seed.text).slice(0, 5),
+          }),
+        },
+      ], { temperature: 0 });
+      const parsed = parseJsonLoose(raw);
+      return typeof parsed === "object" && parsed !== null
+        ? parsed as Record<string, unknown>
+        : null;
+    } catch {
+      this.failures++;
+      return null;
     }
   }
 

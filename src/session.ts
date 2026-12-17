@@ -62,6 +62,22 @@ import {
   type Mind,
 } from "./mind.ts";
 import { MemoryStore, type MemoryWriteContext } from "./memory.ts";
+import {
+  activatePausedTopicForCue,
+  activeTopicQuery,
+  applyChatStateUpdate,
+  carryIntoVirgoState,
+  effectiveLengthBias,
+  loadChatState,
+  loadVirgoState,
+  saveChatState,
+  saveVirgoState,
+  takeTopicSeeds,
+  tickChatState,
+  tickVirgoState,
+  type ChatState,
+  type VirgoState,
+} from "./chat-state.ts";
 import { conversationMemoryContext, rememberChatMessage, type ChatMemoryInput } from "./conversation-memory.ts";
 import { PROJECT_ROOT, personaDir, personaMemoryDir } from "./paths.ts";
 import {
@@ -79,16 +95,16 @@ import { describeEnergy, energyAt } from "./state.ts";
 import type { Affect } from "./types.ts";
 
 /** 启动时回灌多少轮历史对话；也是上下文窗口的固定大小（见 CONTEXT_WINDOW_ROUNDS） */
-const HISTORY_REPLAY = 12;
+const HISTORY_REPLAY = 24;
 
 /**
  * 上下文窗口：她真正看得到的最近轮数（以 user 消息为界）。
  *
- * ★ 必须和 prompt.ts 里写的「你只看得到最近 12 轮」一致。
- *   原来是只在启动时回灌 12 轮、之后只 push 不裁剪 —— 服务跑得越久，
- *   实际喂给模型的窗口越长，而她被明确告知自己只有 12 轮：
+ * ★ 必须和 prompt.ts 里写的「你只看得到最近 N 轮」一致（N 来自 recentTurns）。
+ *   原来是只在启动时回灌、之后只 push 不裁剪 —— 服务跑得越久，
+ *   实际喂给模型的窗口越长，而她被明确告知自己只有固定轮数：
  *   在"被告知看不到"的内容里做判断会抑制 recall，token 成本也无上限增长。
- *   现在每轮裁剪，窗口恒定。
+ *   现在每轮裁剪，窗口恒定。2026-12 起扩到 24 轮。
  */
 const CONTEXT_WINDOW_ROUNDS = HISTORY_REPLAY;
 
@@ -277,6 +293,10 @@ export class Session {
   afterthoughtStats = { attempts: 0, valid: 0, discarded: 0 };
   /** 余念：没当场说出来的后续想法 */
   private mind: Mind;
+  /** 当前会话的短期工作状态（话题 / 未接上的线索 / 语气 / 长度倾向） */
+  private chatState: ChatState;
+  /** Virgo 自己的短期状态（跨会话，会衰减回基准） */
+  private virgoState: VirgoState;
 
   /** 聊天记录库（注入才有"翻记录"能力；为 null 时她只能看窗口） */
   private chatlog: ChatLog | null = null;
@@ -372,6 +392,8 @@ export class Session {
     }
     this.mind = tickMind(loadMind(this.memoryDir), now);
     saveMind(this.memoryDir, this.mind);
+    this.chatState = loadChatState(this.memoryDir, this.stateConversationId(), now);
+    this.virgoState = loadVirgoState(this.memoryDir, now);
     this.extractor = new Extractor(llm);
     this.rng = rngFromEnv();
     this.messages = [];
@@ -408,6 +430,28 @@ export class Session {
   private clock(): Date {
     const pinned = process.env["PYGMALION_NOW"];
     return pinned ? new Date(pinned) : new Date();
+  }
+
+  /** 会话状态按 conversationId 隔离；没有聊天库的本地会话用 local。 */
+  private stateConversationId(): string {
+    return this.chatlogConversationId ?? "local";
+  }
+
+  private saveChatStateCache(): void {
+    saveChatState(this.memoryDir, this.chatState);
+  }
+
+  private saveVirgoStateCache(): void {
+    saveVirgoState(this.memoryDir, this.virgoState);
+  }
+
+  /** 缓存是 short-lived 的：失败只记账，不影响长期记忆的失败语义。 */
+  private trackEphemeral(task: Promise<unknown>): void {
+    const tracked = task.then(() => {}, (error) => {
+      traceEvent("chat-state-failed", { message: String(error) });
+    });
+    this.pendingTasks.add(tracked);
+    void tracked.then(() => this.pendingTasks.delete(tracked));
   }
 
   energyNow(): number {
@@ -558,6 +602,19 @@ export class Session {
     }
   }
 
+  /** 这轮真正出现在提示词里的语义事实（不把原文消息和浏览见闻当"已回想的事实"）。 */
+  private recalledForModule(selection: MemorySelection): Array<{ id: string; text: string }> {
+    const selected = new Set([...selection.directIds, ...selection.associatedIds]);
+    return this.memory.facts
+      .filter((fact) =>
+        selected.has(fact.id) &&
+        fact.kind === "fact" &&
+        fact.source !== "browse" &&
+        (fact.binding?.representation === "semantic" || !fact.binding))
+      .slice(0, 12)
+      .map((fact) => ({ id: fact.id, text: fact.text }));
+  }
+
   /**
    * 从用户这句话提炼事实 —— **在回想之后**才写入。
    *
@@ -573,15 +630,7 @@ export class Session {
     selection: MemorySelection,
   ): Promise<void> {
     if (input.role !== "user") return;
-    const selected = new Set([...selection.directIds, ...selection.associatedIds]);
-    const recalled = this.memory.facts
-      .filter((fact) =>
-        selected.has(fact.id) &&
-        fact.kind === "fact" &&
-        fact.source !== "browse" &&
-        (fact.binding?.representation === "semantic" || !fact.binding))
-      .slice(0, 12)
-      .map((fact) => ({ id: fact.id, text: fact.text }));
+    const recalled = this.recalledForModule(selection);
 
     const result = await this.extractor.extractFacts({
       text: input.text,
@@ -612,6 +661,54 @@ export class Session {
       facts: facts.length,
       invalidates: invalidates.length,
       recalled: recalled.length,
+    });
+  }
+
+  /**
+   * 回复之后更新当前聊天状态：话题、open loops、短期语气/长度、新话题种子。
+   *
+   * 这是缓存，不是长期记忆；失败/格式不对时保留旧状态，只刷新时间戳。
+   * 全局 VirgoState 只接收"这次会话留下的整体倾向"，不接收话题内容。
+   */
+  private async updateChatStateAfterTurn(input: {
+    userText: string;
+    assistantText: string;
+    userAt: Date;
+    agentAt: Date | null;
+    memorySelection: MemorySelection;
+    thoughts: readonly string[];
+    now: Date;
+  }): Promise<void> {
+    const recalled = this.recalledForModule(input.memorySelection);
+    const raw = await this.extractor.updateChatState({
+      now: input.now,
+      conversationId: this.stateConversationId(),
+      previous: this.chatState,
+      userText: input.userText,
+      assistantText: input.assistantText,
+      recalled,
+      thoughts: input.thoughts,
+    });
+    const allowedMemoryIds = new Set([
+      ...recalled.map((fact) => fact.id),
+      ...this.chatState.topics.flatMap((topic) => topic.sourceMemoryIds),
+    ]);
+    const next = applyChatStateUpdate(this.chatState, raw, {
+      now: input.now,
+      allowedMemoryIds,
+      userAt: input.userAt.toISOString(),
+      agentAt: input.agentAt ? input.agentAt.toISOString() : null,
+    });
+    this.chatState = next;
+    this.virgoState = carryIntoVirgoState(this.virgoState, next, input.now);
+    this.saveChatStateCache();
+    this.saveVirgoStateCache();
+    traceEvent("chat-state-updated", {
+      topics: next.topics.length,
+      tone: next.tone,
+      lengthBias: Number(next.lengthBias.toFixed(2)),
+      seeds: next.pendingTopicSeeds.length,
+      written: raw !== null,
     });
   }
 
@@ -1062,7 +1159,16 @@ export class Session {
 
     // 允许测试锚定时间，否则同样的配置在白天和半夜测出来的长度差一倍
     const now = this.clock();
+    // 工作状态是缓存：先按时间衰减/过期；用户这句如果 cue 到 paused 话题，先把它接回来
+    this.chatState = tickChatState(this.chatState, now);
+    this.virgoState = tickVirgoState(this.virgoState, now);
+    const activatedTopic = activatePausedTopicForCue(this.chatState, userText, now);
+    if (activatedTopic !== this.chatState) {
+      this.chatState = activatedTopic;
+      this.saveChatStateCache();
+    }
     const memoryInput = this.userMemoryInput(userText, options, now);
+    const userAt = new Date(memoryInput.createdAt);
     const writeContext = conversationMemoryContext(memoryInput);
     const turnId = writeContext.episodeId;
     const scopeId = writeContext.evidence.scopeId;
@@ -1108,6 +1214,13 @@ export class Session {
     // 漂移后的值存回会话 —— 长度才有惯性
     this.verbosity = sample.verbosity;
 
+    // ★ 短期聊天状态只做轻度表达调节：会话自己的倾向优先，否则用她自己的整体倾向。
+    //   它不覆盖长期 mood/亲密度，也不改人格。
+    const lengthBias = effectiveLengthBias(this.chatState, this.virgoState);
+    if (lengthBias !== 1 && sample.sentenceChars > 0) {
+      sample.sentenceChars = Math.max(3, Math.round(sample.sentenceChars * lengthBias));
+    }
+
     // 测试用：强制指定本轮目标长度，用来单独测"长目标服从度"，
     // 不受采样运气影响。
     const forced = process.env["PYGMALION_FORCE_CHARS"];
@@ -1129,9 +1242,32 @@ export class Session {
       traceEvent("thoughts-offered", { texts: offeredThoughts });
     }
 
+    // ★ 新话题种子：只有行为采样到"可以起新话头"、且这轮不是难过/提问时才给。
+    //   她可以不接（就是不提），取走即从缓存移除 —— 和余念一样，绝不强制发送。
+    let offeredTopicSeeds: string[] = [];
+    const signals = new Set(sample.signals);
+    if (
+      sample.acts.initiateTopic &&
+      this.chatState.pendingTopicSeeds.length > 0 &&
+      !signals.has("userNegative") &&
+      !signals.has("userSad") &&
+      !signals.has("userAsked") &&
+      !signals.has("userExplicitAsk")
+    ) {
+      const taken = takeTopicSeeds(this.chatState, 2);
+      this.chatState = taken.state;
+      offeredTopicSeeds = taken.seeds.map((seed) => seed.text);
+      if (offeredTopicSeeds.length > 0) {
+        this.saveChatStateCache();
+        traceEvent("topic-seeds-offered", { seeds: offeredTopicSeeds });
+      }
+    }
+
     // ★ 语义检索：先把当前这句话的向量算好（云端模式是一次异步调用），
-    //   检索本身保持同步纯函数。
+    //   检索本身保持同步纯函数。当前话题是第二个 query。
     await this.memory.prepareQuery(userText);
+    const topicQuery = activeTopicQuery(this.chatState);
+    if (topicQuery) await this.memory.prepareQuery(topicQuery);
 
     const memorySelection: MemorySelection = { directIds: [], associatedIds: [] };
     const promptContext = {
@@ -1150,6 +1286,9 @@ export class Session {
       canRecall: this.chatlog !== null,
       recentTurns: HISTORY_REPLAY,
       thoughts: offeredThoughts,
+      topicSeeds: offeredTopicSeeds,
+      chatState: this.chatState,
+      ownState: this.virgoState,
     };
     // ★ 三段式（docs/agent-architecture.md）：设定 / 本轮资料 / 纯对话，分开传
     const identityBlock = buildIdentityPrompt(promptContext);
@@ -1160,8 +1299,8 @@ export class Session {
     this.trackTask(this.extractFactsAfterRecall(memoryInput, writeContext, memorySelection));
 
     this.messages.push({ role: "user", content: userText });
-    // ★ 窗口恒定：只保留最近 12 轮。否则服务跑得越久上下文越长，
-    //   和提示词「你只看得到最近 12 轮」自相矛盾（见 CONTEXT_WINDOW_ROUNDS）。
+    // ★ 窗口恒定：只保留最近 CONTEXT_WINDOW_ROUNDS 轮。否则服务跑得越久上下文越长，
+    //   和提示词里写的窗口轮数自相矛盾（见 CONTEXT_WINDOW_ROUNDS）。
     this.messages = trimWindow(this.messages, CONTEXT_WINDOW_ROUNDS);
     this.memory.appendTurn({ role: "user", content: userText, at: now.toISOString() });
     // 原始用户消息已经在抽取前保存/复用，不能在这里再次追加。
@@ -1195,6 +1334,15 @@ export class Session {
     if (isSilenceReply(reply)) {
       this.lastTurnSilent = true;
       traceEvent("silent", { by: "llm" });
+      this.trackEphemeral(this.updateChatStateAfterTurn({
+        userText,
+        assistantText: "",
+        userAt,
+        agentAt: null,
+        memorySelection,
+        thoughts: offeredThoughts,
+        now,
+      }));
       this.save();
       this.memory.saveHistory();
       return [];
@@ -1236,6 +1384,15 @@ export class Session {
     const raw = splitMessages(reply);
     if (raw.length === 0) {
       // ★ 模型偶尔会返回空。记忆与状态在第①步已经更新过，直接返回。
+      this.trackEphemeral(this.updateChatStateAfterTurn({
+        userText,
+        assistantText: "",
+        userAt,
+        agentAt: null,
+        memorySelection,
+        thoughts: offeredThoughts,
+        now,
+      }));
       return [];
     }
     // ★ 兑现采样出的条数：模型只写一行时按句子切开
@@ -1260,7 +1417,18 @@ export class Session {
     }
     const agentText = result.join("\n");
     // 去标点后也可能只剩空白；没有真正的输出就不强化、不抽取回复。
-    if (!agentText.trim()) return [];
+    if (!agentText.trim()) {
+      this.trackEphemeral(this.updateChatStateAfterTurn({
+        userText,
+        assistantText: "",
+        userAt,
+        agentAt: null,
+        memorySelection,
+        thoughts: offeredThoughts,
+        now,
+      }));
+      return [];
+    }
     // 长度重试只复用同一份 selection / turnId，最终非空回复才提交一次。
     await this.activateMemory(memorySelection, turnId, now, scopeId);
 
@@ -1270,6 +1438,17 @@ export class Session {
 
     // 余念生成放到后台（只产出"资料"，绝不强制发送）
     this.scheduleAfterthought(userText, agentText);
+
+    // 聊天状态更新也放后台：它要看到这一轮双方说了什么，下一次回想前 flush 会等它。
+    this.trackEphemeral(this.updateChatStateAfterTurn({
+      userText,
+      assistantText: agentText,
+      userAt,
+      agentAt: now,
+      memorySelection,
+      thoughts: offeredThoughts,
+      now,
+    }));
 
     // 网页版不会"退出"结束会话，所以定期重算自我描述
     if (this.userTurns % NARRATIVE_EVERY_TURNS === 0) {

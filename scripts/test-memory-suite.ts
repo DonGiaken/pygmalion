@@ -6,7 +6,7 @@ const root = fileURLToPath(new URL("../", import.meta.url));
 const scripts = [
   "test-memory.ts", "test-memory-architecture.ts",
   "test-memory-session.ts", "test-conversation-memory.ts", "test-chat-rebuild.ts",
-  "test-prompt.ts", "test-recall.ts", "test-impression.ts",
+  "test-prompt.ts", "test-recall.ts", "test-impression.ts", "test-chat-state.ts",
 ];
 for (const script of scripts) {
   console.log(`\n=== ${script} ===`);
