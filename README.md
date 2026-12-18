@@ -8,7 +8,7 @@
 
 > **当前聊天状态是缓存**：话题线、未说完的线索、短期语气/长度保存在 `memory/chats/` 与 `memory/virgo-state.json`，不是长期记忆；24 小时不聊会回基准。上下文窗口已从 12 轮扩到 24 轮。见[当前聊天状态](<docs/feature-chat-state.md>)。
 
-> **多账号与 QQ**：`.env` 的 `PYGMALION_USER/PASSWORD` 只在首次启动、数据库还没有 host 网页账号时引导一次；之后登录以数据库为准，不开放公开注册。host 在网页「账号」面板或 `pnpm account` 里创建 guest。guest 只能聊天/看自己的状态，不能改人格、像、账号设置。QQ 官方机器人（WebSocket）通过 `QQ_BOT_APP_ID/QQ_BOT_APP_SECRET` 接入，QQ OpenID 映射到联系人；群聊默认只回 @，`QQ_BOT_GROUP_REPLY=all` 需先在平台开启接收所有群消息。
+> **多账号与 QQ**：`.env` 的 `PYGMALION_USER/PASSWORD` 只在首次启动、数据库还没有 host 网页账号时引导一次；之后登录以数据库为准，不开放公开注册。host 用 `pnpm account` 创建 guest（聊天界面不提供新增用户入口）。guest 只能聊天/看自己的状态，不能改人格、像、账号设置。QQ 官方机器人（WebSocket）通过 `QQ_BOT_APP_ID/QQ_BOT_APP_SECRET` 接入，QQ OpenID 映射到联系人；群聊默认只回 @，`QQ_BOT_GROUP_REPLY=all` 需先在平台开启接收所有群消息。
 
 > 想先看现状？读 [docs/STATUS.md](docs/STATUS.md) —— 一页读完，数字、边界、已知缺陷。
 > 想知道卡在哪？读 [docs/DECISIONS.md](docs/DECISIONS.md) —— 需要你拍板的事。
@@ -43,7 +43,7 @@ cp .env.example .env     # 首次配置；已有 .env 不要覆盖。填写 LLM�
 # 全新部署，或完成聊天重建后：
 docker compose up -d --build
 # 网页版 → http://127.0.0.1:8791（nginx 仍反代 pygmalion:8787）
-# host 登录后右上角「账号」可创建 guest；也可在宿主机：
+# host 账号登录后，guest 由宿主机 CLI 创建（聊天界面不提供新增用户入口）：
 # pnpm account create-guest --username=alice --password=... --display-name=Alice
 ```
 
@@ -57,7 +57,7 @@ docker compose up -d --build
 2. `.env` 填 `QQ_BOT_APP_ID`、`QQ_BOT_APP_SECRET`；群聊默认 `QQ_BOT_GROUP_REPLY=at`（只回 @机器人）。
    如果要回群里所有消息，先在平台/群设置里让机器人接收所有消息，再设 `QQ_BOT_GROUP_REPLY=all`。
 3. 重启服务。QQ 用户的 OpenID 第一次出现时会自动成为一个 guest 联系人；同一 OpenID 以后都回到同一个人。
-   host 可以在网页「账号」面板新建 guest；给已有联系人（包括 QQ 自动识别出的 guest）开网页登录，用 `pnpm account contacts` 查看联系人，再执行 `pnpm account create-guest --contact-id=...`；`pnpm account bind-qq` 可把 QQ OpenID 绑定到已有联系人。
+   guest 由 `pnpm account create-guest` 创建（聊天界面没有新增用户入口）；给已有联系人（包括 QQ 自动识别出的 guest）开网页登录，用 `pnpm account contacts` 查看联系人，再执行 `pnpm account create-guest --contact-id=...`；`pnpm account bind-qq` 可把 QQ OpenID 绑定到已有联系人。
 4. 群聊消息会进入同一份群会话，按发言人显示姓名；群成员各自仍是独立联系人。
 
 

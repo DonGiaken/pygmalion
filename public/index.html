@@ -268,7 +268,7 @@
   #panel .kv span:last-child { color: var(--text-dim); font-variant-numeric: tabular-nums; }
 
   /* ── 人设面板 ── */
-  #personaPanel, #accountsPanel {
+  #personaPanel {
     display: none;
     flex: 0 0 auto;
     max-height: 55dvh;
@@ -278,13 +278,13 @@
     background: var(--bg-soft);
     font-size: 13px;
   }
-  #personaPanel.on, #accountsPanel.on { display: block; }
-  #personaPanel h3, #accountsPanel h3 {
+  #personaPanel.on { display: block; }
+  #personaPanel h3 {
     margin: 0 0 8px; font-size: 11px; font-weight: 600;
     color: var(--text-dim); text-transform: uppercase; letter-spacing: .08em;
   }
-  #personaPanel .actions, #accountsPanel .actions { display: flex; gap: 8px; margin-top: 10px; }
-  #personaPanel .actions button, #accountsPanel .actions button {
+  #personaPanel .actions { display: flex; gap: 8px; margin-top: 10px; }
+  #personaPanel .actions button {
     flex: 1 1 auto;
     background: var(--bg-soft); border: 1px solid #c7d7fe; color: var(--accent);
     border-radius: 10px; padding: 9px 6px; font-size: 12px; cursor: pointer;
@@ -309,10 +309,9 @@
 
   /* ── 自定义人设表单 ── */
   #customForm { margin-top: 12px; border-top: 1px solid var(--line); padding-top: 10px; }
-  #customForm .form-row, #accountsPanel .form-row { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
-  #customForm .form-row label, #accountsPanel .form-row label { flex: 0 0 64px; font-size: 12px; color: var(--text-dim); }
-  #customForm input[type="text"], #customForm input:not([type]), #customForm select, #customForm textarea,
-  #accountsPanel input[type="text"], #accountsPanel input[type="password"], #accountsPanel input:not([type]) {
+  #customForm .form-row { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
+  #customForm .form-row label { flex: 0 0 64px; font-size: 12px; color: var(--text-dim); }
+  #customForm input[type="text"], #customForm input:not([type]), #customForm select, #customForm textarea {
     flex: 1 1 auto; min-width: 0;
     background: var(--bg-soft); border: 1px solid var(--line); color: var(--text);
     border-radius: 8px; padding: 7px 9px; font-size: 13px; outline: none;
@@ -337,7 +336,6 @@
   <span class="name" id="name">…</span>
   <select id="avatarSel" title="像：记忆容器；像内可切换人格（记忆连贯）"></select>
   <button id="personaBtn" title="人设：看/换/建人格与像">人设</button>
-  <button id="accountsBtn" title="账号管理（host）">账号</button>
   <span class="meta" id="meta"></span>
   <button id="toggle">状态</button>
 </header>
@@ -406,26 +404,6 @@
       <button id="cfSaveAsAvatar">存为新像（独立记忆）</button>
       <button id="cfCancel">取消</button>
     </div>
-  </div>
-</div>
-
-<div id="accountsPanel">
-  <h3>账号管理</h3>
-  <div id="accountsList"></div>
-  <div class="form-row">
-    <label>用户名</label>
-    <input id="acUser" class="account-input" autocomplete="off" placeholder="guest 登录名" maxlength="32">
-  </div>
-  <div class="form-row">
-    <label>密码</label>
-    <input id="acPass" type="password" autocomplete="new-password" placeholder="至少 6 位">
-  </div>
-  <div class="form-row">
-    <label>显示名</label>
-    <input id="acName" placeholder="可选" maxlength="40">
-  </div>
-  <div class="actions">
-    <button id="acCreate">＋ 新建 guest 账号</button>
   </div>
 </div>
 
@@ -858,9 +836,7 @@ setInterval(poll, 1000);
       if (mode === "mira") { location.replace("./"); return; }
       document.getElementById("avatarSel").style.display = "none";
       document.getElementById("personaBtn").style.display = "none";
-      document.getElementById("accountsBtn").style.display = "none";
       document.getElementById("personaPanel").style.display = "none";
-      document.getElementById("accountsPanel").style.display = "none";
     }
 
     async function pullState() {
@@ -1122,87 +1098,6 @@ setInterval(poll, 1000);
     document.getElementById("personaBtn").addEventListener("click", () => {
       personaPanel.classList.toggle("on");
       void loadAvatars();   // 每次打开都刷新
-    });
-
-    // ── 账号管理（host）：账号即登录身份，绑定到一个联系人 ──
-    const accountsBtn = document.getElementById("accountsBtn");
-    const accountsPanel = document.getElementById("accountsPanel");
-    const accountsList = document.getElementById("accountsList");
-    async function loadAccounts() {
-      const r = await fetch("api/accounts").catch(() => null);
-      if (!r || !r.ok) return;
-      const d = await r.json().catch(() => ({}));
-      accountsList.innerHTML = "";
-      for (const a of d.accounts || []) {
-        const row = document.createElement("div");
-        row.className = "persona-row";
-        const main = document.createElement("div");
-        main.className = "persona-main";
-        const name = document.createElement("div");
-        name.textContent = a.username + " · " + (a.role === "host" ? "host" : "guest") + " · " + (a.displayName || "");
-        const sub = document.createElement("div");
-        sub.className = "persona-sub";
-        sub.textContent = (a.disabled ? "已禁用" : "启用中") + " · " + a.contactId;
-        main.append(name, sub);
-        row.appendChild(main);
-        if (a.role !== "host") {
-          const toggle = document.createElement("button");
-          toggle.textContent = a.disabled ? "启用" : "禁用";
-          toggle.addEventListener("click", async () => {
-            const res = await fetch("api/accounts/disable", {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ id: a.id, disabled: !a.disabled }),
-            }).catch(() => null);
-            if (res && res.ok) void loadAccounts();
-            else addSys("账号状态更新失败", true);
-          });
-          row.appendChild(toggle);
-        }
-        const reset = document.createElement("button");
-        reset.textContent = "改密";
-        reset.addEventListener("click", async () => {
-          const password = prompt("输入 " + a.username + " 的新密码（至少 6 位）：");
-          if (!password) return;
-          const res = await fetch("api/accounts/password", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ id: a.id, password }),
-          }).catch(() => null);
-          if (res && res.ok) {
-            if (a.username === me?.username) location.reload();
-            else addSys("密码已修改，旧会话已失效");
-          } else {
-            const b = res ? await res.json().catch(() => ({})) : {};
-            addSys(b.error || "改密失败", true);
-          }
-        });
-        row.appendChild(reset);
-        accountsList.appendChild(row);
-      }
-    }
-    accountsBtn.addEventListener("click", () => {
-      accountsPanel.classList.toggle("on");
-      if (accountsPanel.classList.contains("on")) void loadAccounts();
-    });
-    document.getElementById("acCreate").addEventListener("click", async () => {
-      const username = document.getElementById("acUser").value.trim();
-      const password = document.getElementById("acPass").value;
-      const displayName = document.getElementById("acName").value.trim();
-      const res = await fetch("api/accounts", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ username, password, displayName }),
-      }).catch(() => null);
-      if (res && res.ok) {
-        document.getElementById("acUser").value = "";
-        document.getElementById("acPass").value = "";
-        document.getElementById("acName").value = "";
-        void loadAccounts();
-      } else {
-        const b = res ? await res.json().catch(() => ({})) : {};
-        addSys(b.error || "创建账号失败", true);
-      }
     });
 
     avatarSel.addEventListener("change", async () => {
