@@ -12,8 +12,8 @@
  */
 
 import { randomUUID } from "node:crypto";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { basename, join } from "node:path";
 
 import { replyDelayMs } from "./timing.ts";
 import { chatlogPath } from "./paths.ts";
@@ -23,16 +23,34 @@ import { ChatLog, type Message } from "./chatlog/index.ts";
 
 import {
   applyAgentTurn,
-  applyDecay,
   applyFactStatus,
+  applyGlobalDecay,
   applyIgnoredOutreach,
   applyMoodDelta,
+  applyRelationDecay,
   applyUserTurn,
+  composeAffect,
+  defaultAffect,
+  defaultRelationState,
   intimacyCeiling,
   loadAffect,
+  loadGlobalAffect,
   saveAffect,
+  saveGlobalAffect,
   shouldReachOut,
+  splitAffect,
 } from "./affect.ts";
+import {
+  bindAccount,
+  contactForParticipant,
+  ensureAvatarContact,
+  ensureHostContact,
+  getContact,
+  getHostContact,
+  loadRelationState,
+  saveRelationState,
+  type ContactRole,
+} from "./contacts.ts";
 import {
   aggregateMoodDelta,
   describeImpressions,
@@ -55,9 +73,9 @@ import {
   addThought,
   consumeThought,
   dueThoughts,
-  loadMind,
+  loadMindForConversation,
   sampleThoughtDelay,
-  saveMind,
+  saveMindForConversation,
   tickMind,
   type Mind,
 } from "./mind.ts";
@@ -254,6 +272,10 @@ export interface SessionState {
 
 export class Session {
   personaId: string;
+  /** 这个会话属于哪个像、哪个联系人；多联系人隔离的根。 */
+  avatarId: string;
+  contactId: string;
+  contactRole: ContactRole;
   persona: LoadedPersona;
   baseline: string;
   memory: MemoryStore;
@@ -306,7 +328,7 @@ export class Session {
   private pendingTasks = new Set<Promise<void>>();
   private initialization: Promise<void> | null = null;
   private memoryWriteFailure: Error | null = null;
-  /** 仅当前单联系人产品的旧记忆迁移 opt-in；未来多联系人必须关闭或显式迁移。 */
+  /** 旧的无 scope 记忆只允许 host 的当前会话兼容；guest 永远关闭。 */
   private includeLegacyMemory = false;
 
   constructor(
@@ -318,7 +340,10 @@ export class Session {
       selfParticipantId: string;
       userParticipantId: string;
       participantNames: Map<string, string>;
-      /** 当前单联系人旧记录兼容；未来多联系人不能沿用。 */
+      /** 当前像 / 联系人；缺省时按默认像 + host 处理。 */
+      avatarId?: string;
+      contactId?: string;
+      /** 仅 host 的旧记录兼容；guest 不应打开。 */
       includeLegacyMemory?: boolean;
     },
     /**
@@ -348,15 +373,48 @@ export class Session {
         /* 打不开就算了，不能因为记录功能拖垮对话 */
       }
     }
-    // 当前产品只有一位人类联系人：显式兼容没有 scope 的旧记录。
-    // 这不是多联系人隔离方案；未来增加联系人时必须禁用并迁移 legacy。
+    // 身份：一个像 + 一个联系人。默认是 host；guest 必须由调用方显式指定。
+    this.avatarId = chatlogOptions?.avatarId
+      ?? (memoryDirOverride ? basename(memoryDirOverride) : personaId);
+    const requestedContactId = chatlogOptions?.contactId;
+    let contact = requestedContactId
+      ? (requestedContactId === "host" ? (getHostContact() ?? getContact(requestedContactId)) : getContact(requestedContactId))
+      : getHostContact();
+    if (!contact) {
+      if (requestedContactId && requestedContactId !== "host") {
+        throw new Error(`没有这个联系人：${requestedContactId}`);
+      }
+      contact = ensureHostContact({
+        participantId: this.userParticipantId ?? "",
+        displayName: this.userParticipantId
+          ? (this.participantNames.get(this.userParticipantId) ?? "你")
+          : "你",
+      });
+    }
+    this.contactId = contact.id;
+    this.contactRole = contact.role;
+
+    // 账号归属要明确；已有绑定不覆盖，避免把 root/guest 静默合并。
+    if (this.userParticipantId) {
+      const mapped = contactForParticipant(this.userParticipantId);
+      if (!mapped) bindAccount(this.userParticipantId, contact.id, "web");
+      else if (mapped.id !== contact.id) {
+        throw new Error(`账号已绑定给另一个联系人：${this.userParticipantId}`);
+      }
+    }
+    if (this.chatlog && this.chatlogConversationId) {
+      ensureAvatarContact(this.avatarId, this.contactId, this.chatlogConversationId);
+    }
+
+    // 旧记录没有 scope，是单联系人时期的事实；只有 host 当前会话可以兼容。
     const singleContact = this.chatlog === null || (
       this.participantNames.size === 2 &&
       this.selfParticipantId !== this.userParticipantId &&
       this.participantNames.has(this.selfParticipantId ?? "") &&
       this.participantNames.has(this.userParticipantId ?? "")
     );
-    this.includeLegacyMemory = singleContact && (chatlogOptions?.includeLegacyMemory ?? true);
+    this.includeLegacyMemory = singleContact && this.contactRole === "host"
+      && (chatlogOptions?.includeLegacyMemory ?? true);
     this.baseline = loadExpressionBaseline();
 
     this.memoryDir = memoryDirOverride ?? personaMemoryDir(personaId);
@@ -364,15 +422,10 @@ export class Session {
 
     this.memory = new MemoryStore(this.memoryDir);
 
-
     const now = new Date();
-    this.affect = applyDecay(
-      loadAffect(
-        join(this.memoryDir, "affect.json"),
-        this.persona.config.moodBaseline ?? 0.1,
-      ),
-      now,
-    );
+    this.affect = defaultAffect(this.persona.config.moodBaseline ?? 0.1, now);
+    this.migrateLegacyAffect();
+    this.refreshAffectFromStorage(now);
     this.archived = 0;
 
     this.behavior = loadBehaviorForPersona(personaId);
@@ -382,10 +435,15 @@ export class Session {
     const impressions = loadImpressions(this.memoryDir);
     if (impressions.length > 0) {
       const delta = aggregateMoodDelta(impressions, now);
-      if (delta !== 0) this.affect = applyMoodDelta(this.affect, delta);
+      if (delta !== 0) {
+        this.affect = applyMoodDelta(this.affect, delta);
+        this.save();
+      }
     }
-    this.mind = tickMind(loadMind(this.memoryDir), now);
-    saveMind(this.memoryDir, this.mind);
+    this.mind = loadMindForConversation(this.memoryDir, this.stateConversationId(), now, {
+      legacyFallback: this.contactRole === "host",
+    });
+    this.saveMindCache();
     this.chatState = loadChatState(this.memoryDir, this.stateConversationId(), now);
     this.virgoState = loadVirgoState(this.memoryDir, now);
     this.extractor = new Extractor(llm);
@@ -489,6 +547,50 @@ export class Session {
     return this.chatlogConversationId ?? "local";
   }
 
+  private saveMindCache(): void {
+    saveMindForConversation(this.memoryDir, this.stateConversationId(), this.mind);
+  }
+
+  /**
+   * 旧 affect.json 是单联系人时代的完整状态。
+   * 第一次遇到时把关系字段归给 host，文件只保留全局 mood；幂等。
+   */
+  private migrateLegacyAffect(): void {
+    const path = join(this.memoryDir, "affect.json");
+    if (!existsSync(path)) return;
+    let raw: Record<string, unknown>;
+    try {
+      const parsed = JSON.parse(readFileSync(path, "utf8")) as unknown;
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
+      raw = parsed as Record<string, unknown>;
+    } catch {
+      return;
+    }
+    const legacy = ["intimacy", "withdrawal", "lastUserAt", "lastAgentAt", "unansweredOutreach", "ended", "cares"]
+      .some((key) => key in raw);
+    if (!legacy) return;
+    const full = loadAffect(path, this.persona.config.moodBaseline ?? 0.1);
+    const { global, relation } = splitAffect(full);
+    const host = getHostContact();
+    if (host && !loadRelationState(this.avatarId, host.id)) {
+      saveRelationState(this.avatarId, host.id, relation);
+    }
+    saveGlobalAffect(path, global);
+  }
+
+  /** 从持久层取最新的全局状态 + 当前关系；各自按自己的时间衰减。 */
+  private refreshAffectFromStorage(now: Date): void {
+    if (!this.avatarId || !this.contactId) return;
+    const baseline = this.persona.config.moodBaseline ?? 0.1;
+    const global = applyGlobalDecay(loadGlobalAffect(join(this.memoryDir, "affect.json"), baseline), now);
+    const stored = loadRelationState(this.avatarId, this.contactId);
+    const relation = applyRelationDecay(
+      stored ? { ...defaultRelationState(now), ...stored } : defaultRelationState(now),
+      now,
+    );
+    this.affect = composeAffect(global, relation);
+  }
+
   private saveChatStateCache(): void {
     saveChatState(this.memoryDir, this.chatState);
   }
@@ -522,6 +624,7 @@ export class Session {
 
   stateSummary(): SessionState {
     const config = this.persona.config;
+    this.refreshAffectFromStorage(this.clock());
     const energy = this.energyNow();
     return {
       personaId: this.personaId,
@@ -878,7 +981,7 @@ export class Session {
           },
           new Date(),
         );
-        saveMind(this.memoryDir, this.mind);
+        this.saveMindCache();
       } catch {
         /* 余念生成失败不影响对话 */
       }
@@ -896,6 +999,13 @@ export class Session {
   }
 
   private save(): void {
+    if (this.avatarId && this.contactId) {
+      const { global, relation } = splitAffect(this.affect);
+      saveGlobalAffect(join(this.memoryDir, "affect.json"), global);
+      saveRelationState(this.avatarId, this.contactId, relation);
+      return;
+    }
+    // 测试桩或旧调用没有联系人身份时保留完整文件，避免静默丢字段。
     saveAffect(join(this.memoryDir, "affect.json"), this.affect);
   }
 
@@ -914,7 +1024,9 @@ export class Session {
   // ------------------------------------------------------------ 主动搭话
 
   shouldReachOut(): { should: boolean; reason: string } {
-    return shouldReachOut(this.affect, new Date(), {
+    const now = this.clock();
+    this.refreshAffectFromStorage(now);
+    return shouldReachOut(this.affect, now, {
       energy: this.energyNow(),
       extraversion: this.persona.config.traits.extraversion,
     });
@@ -931,6 +1043,7 @@ export class Session {
       //   由她决定要不要说。每条只提供一次。
       await this.flush();
       const reachNow = this.clock();
+      this.refreshAffectFromStorage(reachNow);
       const scopeId = this.memoryScopeId;
       const turnId = `${scopeId}:outreach:${randomUUID()}`;
       const memorySelection: MemorySelection = { directIds: [], associatedIds: [] };
@@ -942,7 +1055,7 @@ export class Session {
         this.mind = consumeThought(this.mind, t.id);
       }
       if (offeredThoughts.length > 0) {
-        saveMind(this.memoryDir, this.mind);
+        this.saveMindCache();
         traceEvent("thoughts-offered", { texts: offeredThoughts, proactive: true });
       }
 
@@ -990,7 +1103,9 @@ export class Session {
   /** 她主动搭话了，但用户始终没接 —— 记为"被无视" */
   markIgnoredOutreach(): boolean {
     if (!this.proactiveSent || this.userEngaged) return false;
-    this.affect = applyIgnoredOutreach(this.affect, new Date());
+    const now = this.clock();
+    this.refreshAffectFromStorage(now);
+    this.affect = applyIgnoredOutreach(this.affect, now);
     this.save();
     return true;
   }
@@ -1054,6 +1169,7 @@ export class Session {
     // The sender calls this only after delivery, including proactive/time shortcut paths.
     this.messages.push({ role: "assistant", content: text });
     this.messages = trimWindow(this.messages, CONTEXT_WINDOW_ROUNDS);
+    this.refreshAffectFromStorage(new Date(at));
     this.affect = applyAgentTurn(this.affect, new Date(at));
     this.save();
     if (message) this.rememberLoggedMessage(message);
@@ -1209,9 +1325,11 @@ export class Session {
 
     // 允许测试锚定时间，否则同样的配置在白天和半夜测出来的长度差一倍
     const now = this.clock();
+    this.refreshAffectFromStorage(now);
     // 工作状态是缓存：先按时间衰减/过期；用户这句如果 cue 到 paused 话题，先把它接回来
     this.chatState = tickChatState(this.chatState, now);
-    this.virgoState = tickVirgoState(this.virgoState, now);
+    // 自身短期状态是跨会话共享的：取磁盘上的最新值再衰减，避免一个会话覆盖另一个。
+    this.virgoState = tickVirgoState(loadVirgoState(this.memoryDir, now), now);
     const activatedTopic = activatePausedTopicForCue(this.chatState, userText, now);
     if (activatedTopic !== this.chatState) {
       this.chatState = activatedTopic;
@@ -1238,9 +1356,6 @@ export class Session {
       this.messages = trimWindow(this.messages, CONTEXT_WINDOW_ROUNDS);
       return [answer];
     }
-    // 时间流逝造成的回落，每轮都算一次
-    this.affect = applyDecay(this.affect, now);
-
     // No model-selected fact gate or second extraction: the raw event above is authoritative.
 
     const config = this.persona.config;
@@ -1286,7 +1401,7 @@ export class Session {
       this.mind = consumeThought(this.mind, t.id);
     }
     if (offeredThoughts.length > 0) {
-      saveMind(this.memoryDir, this.mind);
+      this.saveMindCache();
       traceEvent("thoughts-offered", { texts: offeredThoughts });
     }
 
@@ -1494,8 +1609,9 @@ export class Session {
       now,
     }));
 
-    // 网页版不会"退出"结束会话，所以定期重算自我描述
-    if (this.userTurns % NARRATIVE_EVERY_TURNS === 0) {
+    // 网页版不会"退出"结束会话，所以定期重算自我描述。
+    // 自我描述是整个像的全局材料，只允许 host 会话刷新；guest 的事实不能写进去。
+    if (this.contactRole === "host" && this.userTurns % NARRATIVE_EVERY_TURNS === 0) {
       void this.refreshNarrative().catch(() => {});
     }
 
@@ -1541,6 +1657,6 @@ export class Session {
     // 已 fsync 落盘，这里只保存本地的轻量状态（affect/mind），不做
     // 任何 embedding 补算或引擎往返。
     this.save();
-    saveMind(this.memoryDir, this.mind);
+    this.saveMindCache();
   }
 }

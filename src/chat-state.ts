@@ -109,7 +109,7 @@ export function defaultVirgoState(now: Date = new Date()): VirgoState {
   };
 }
 
-function safeConversationFile(conversationId: string): string {
+export function safeConversationFile(conversationId: string): string {
   const safe = conversationId.replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 60) || "conversation";
   const hash = createHash("sha256").update(conversationId).digest("hex").slice(0, 12);
   return `${safe}-${hash}.json`;

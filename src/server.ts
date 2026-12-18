@@ -18,6 +18,13 @@ import { randomUUID } from "node:crypto";
 
 import { ChatLog } from "./chatlog/index.ts";
 import { chatlogPath } from "./paths.ts";
+import {
+  accountForContact,
+  avatarContact,
+  ensureAvatarContact,
+  ensureHostContact,
+  getContact,
+} from "./contacts.ts";
 import { Auth } from "./auth.ts";
 import { mirrorLine, shouldMirror } from "./mirror.ts";
 import { TYPING_GRACE_MS, TYPING_IDLE_MS } from "./timing.ts";
@@ -181,6 +188,12 @@ const chatlog = ChatLog.open(CHATLOG_PATH);
 
 const chUser = chatlog.upsertParticipant({ handle: "chen", displayName: "你", kind: "human" });
 const chVirgo = chatlog.upsertParticipant({ handle: PERSONA_ID, displayName: PERSONA_ID, kind: "bot" });
+const hostContact = ensureHostContact({
+  participantId: chUser.id,
+  displayName: "你",
+  channel: "web",
+});
+const HOST_CONTACT_ID = hostContact.id;
 if (!chatlog.listConversations().some((c) => c.id === CHATLOG_CONV)) {
   chatlog.createConversation({ id: CHATLOG_CONV, title: "和她的对话", members: [chUser.id, chVirgo.id] });
 }
@@ -207,20 +220,56 @@ function botIdFor(avatarId: string): string {
   return bot.id;
 }
 
-/** 像的会话 id：默认像沿用 "main"（历史记录兼容），其它像各自独立 */
-function convIdFor(avatarId: string): string {
+/** host 的默认会话 id：默认像沿用 "main"（历史记录兼容），其它像各自独立 */
+function hostConversationIdFor(avatarId: string): string {
   return avatarId === PERSONA_ID ? CHATLOG_CONV : `main:${avatarId}`;
 }
 
-function sessionFor(personaId: string, avatarId: string, fresh = false): Session {
-  const key = `${avatarId}:${personaId}`;
+/** 每个「像 × 联系人」一个 direct 会话；host 的 id 保持历史兼容。 */
+function conversationIdFor(avatarId: string, contactId: string): string {
+  const mapped = avatarContact(avatarId, contactId);
+  if (mapped) return mapped.conversationId;
+  const contact = getContact(contactId);
+  if (!contact) throw new Error(`没有这个联系人：${contactId}`);
+  const conversationId = contact.role === "host"
+    ? hostConversationIdFor(avatarId)
+    : `dm:${avatarId}:${contactId}`;
+  if (!chatlog.listConversations().some((c) => c.id === conversationId)) {
+    const account = accountForContact(contactId);
+    const humanParticipantId = account?.participantId ?? (contact.role === "host" ? chUser.id : null);
+    if (!humanParticipantId) throw new Error(`联系人没有可用的聊天账号：${contactId}`);
+    chatlog.createConversation({
+      id: conversationId,
+      title: "和她的对话",
+      members: [humanParticipantId, botIdFor(avatarId)],
+    });
+  }
+  ensureAvatarContact(avatarId, contactId, conversationId);
+  return conversationId;
+}
+
+/** host 的会话 id（原 convIdFor 的所有调用方保持语义不变）。 */
+function convIdFor(avatarId: string): string {
+  return conversationIdFor(avatarId, HOST_CONTACT_ID);
+}
+
+function sessionFor(
+  personaId: string,
+  avatarId: string,
+  fresh = false,
+  contactId: string = HOST_CONTACT_ID,
+): Session {
+  const key = `${avatarId}:${personaId}:${contactId}`;
   const existing = sessions.get(key);
   if (!fresh && existing) return existing;
+  const contact = getContact(contactId);
+  if (!contact) throw new Error(`没有这个联系人：${contactId}`);
+  const account = accountForContact(contactId);
+  const userParticipantId = account?.participantId ?? (contact.role === "host" ? chUser.id : null);
+  if (!userParticipantId) throw new Error(`联系人没有可用的聊天账号：${contactId}`);
   const bot = botIdFor(avatarId);
-  const convId = convIdFor(avatarId);
-  if (!chatlog.listConversations().some((c) => c.id === convId)) {
-    chatlog.createConversation({ id: convId, title: "和她的对话", members: [chUser.id, bot] });
-  }
+  const convId = conversationIdFor(avatarId, contactId);
+  const userName = contact.role === "host" ? "你" : contact.displayName;
   const s = new Session(
     personaId,
     llm,
@@ -228,13 +277,16 @@ function sessionFor(personaId: string, avatarId: string, fresh = false): Session
       chatlog,
       conversationId: convId,
       selfParticipantId: bot,
-      userParticipantId: chUser.id,
+      userParticipantId,
       participantNames: new Map([
-        [chUser.id, "你"],
+        [userParticipantId, userName],
         [bot, "她"],
       ]),
+      avatarId,
+      contactId,
+      includeLegacyMemory: contact.role === "host",
     },
-    // 同像共享物理目录；新表征按 persona/conversation 过滤，旧窗口/状态尚未分区。
+    // 同像共享物理目录；状态按像÷关系、窗口/缓存按会话隔离。
     personaMemoryDir(avatarId),
   );
   // 她开始翻记录时，让前端知道（显示"正在翻记录"）。
@@ -301,7 +353,7 @@ function swapSessionTo(avatarId: string, personaId: string, avatarName: string):
     const next = sessionFor(personaId, avatarId, true);
     await next.ready();
     next.rebaselineMood();
-    sessions.set(`${avatarId}:${personaId}`, next);
+    sessions.set(`${avatarId}:${personaId}:${HOST_CONTACT_ID}`, next);
     currentAvatar.id = avatarId;
     currentAvatar.name = avatarName;
     currentAvatar.currentPersona = personaId;

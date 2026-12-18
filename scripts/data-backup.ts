@@ -13,7 +13,7 @@ import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSy
 import { dirname, join, relative, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
-import { chatlogPath, dataRoot, personaDir, personaMemoryDir, registryPath } from "../src/paths.ts";
+import { chatlogPath, contactsPath, dataRoot, personaDir, personaMemoryDir, registryPath } from "../src/paths.ts";
 import { resolveDefaultPersonaId } from "../src/registry.ts";
 import { createMemoryRepository, MEMORY_SCHEMA } from "../src/memory/surreal.ts";
 
@@ -62,6 +62,22 @@ async function main(): Promise<void> {
     writeFileSync(dest, readFileSync(src), { flag: "wx" });
     recordFile(name);
   }
+  function copyTree(srcDir: string, namePrefix: string): void {
+    if (!existsSync(srcDir)) return;
+    for (const entry of readdirSync(srcDir, { withFileTypes: true })) {
+      const src = join(srcDir, entry.name);
+      const name = `${namePrefix}/${entry.name}`;
+      if (entry.isDirectory()) {
+        mkdirSync(join(backupDir, name), { recursive: true });
+        copyTree(src, name);
+      } else if (entry.isFile()) {
+        const dest = join(backupDir, name);
+        mkdirSync(dirname(dest), { recursive: true });
+        writeFileSync(dest, readFileSync(src), { flag: "wx" });
+        recordFile(name);
+      }
+    }
+  }
   function tableCounts(path: string): Record<string, number> {
     const db = new DatabaseSync(path, { readOnly: true });
     try {
@@ -97,16 +113,19 @@ async function main(): Promise<void> {
   });
   const chatlog = backupSqlite(chatlogPath(), "chat.sqlite3");
   const registry = backupSqlite(registryPath(), "registry.sqlite3");
-  for (const name of ["affect.json", "mind.json", "impressions.jsonl", "self_narrative.md", "config.json", "persona.md", "behavior.json"]) {
+  const contacts = backupSqlite(contactsPath(), "contacts.sqlite3");
+  for (const name of ["affect.json", "mind.json", "virgo-state.json", "impressions.jsonl", "life.json", "self_narrative.md", "config.json", "persona.md", "behavior.json"]) {
     const src = ["config.json", "persona.md", "behavior.json"].includes(name)
       ? join(personaDir(persona), name) : join(memoryDir, name);
     copyText(src, `persona/${name}`);
   }
+  copyTree(join(memoryDir, "chats"), "persona/memory/chats");
+  copyTree(join(memoryDir, "minds"), "persona/memory/minds");
   writeJson("manifest.json", {
     format: "pygmalion.data-backup", version: 2, complete: true,
     createdAt: new Date().toISOString(), dataRoot: root, persona, owner,
     memory: { file: "memory.snapshot.json", revision: snapshot.revision, tables: memoryCounts },
-    chatlog, registry,
+    chatlog, registry, contacts,
     scope: "One memory owner only; other personas/avatars require separate snapshots.",
     consistency: "Each database is internally consistent; stop application writes for cross-store consistency.",
     restore: "Explicit SurrealDB snapshot import required. Copying files alone does not restore memory.",

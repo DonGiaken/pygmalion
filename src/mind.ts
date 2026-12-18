@@ -16,6 +16,8 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 
+import { safeConversationFile } from "./chat-state.ts";
+
 export interface Thought {
   id: string;
   /** 那个想法本身，一句话 */
@@ -39,8 +41,31 @@ export function mindPath(dir: string): string {
   return join(dir, "mind.json");
 }
 
-export function loadMind(dir: string): Mind {
-  const path = mindPath(dir);
+/** 每个会话各自的余念缓存；旧 mind.json 不再作为运行时共享文件。 */
+export function conversationMindPath(dir: string, conversationId: string): string {
+  return join(dir, "minds", safeConversationFile(conversationId));
+}
+
+export function loadMindForConversation(
+  dir: string,
+  conversationId: string,
+  now: Date,
+  options: { legacyFallback?: boolean } = {},
+): Mind {
+  const path = conversationMindPath(dir, conversationId);
+  if (existsSync(path)) return tickMind(loadMindFile(path), now);
+  // 旧版 mind.json 属于单联系人时代的当前会话；只允许 host 的会话显式迁移。
+  if (options.legacyFallback) return tickMind(loadMind(dir), now);
+  return { lastTick: now.toISOString(), thoughts: [] };
+}
+
+export function saveMindForConversation(dir: string, conversationId: string, mind: Mind): void {
+  const path = conversationMindPath(dir, conversationId);
+  mkdirSync(join(dir, "minds"), { recursive: true });
+  writeFileSync(path, JSON.stringify(mind, null, 2), "utf8");
+}
+
+function loadMindFile(path: string): Mind {
   if (!existsSync(path)) {
     return { lastTick: new Date().toISOString(), thoughts: [] };
   }
@@ -53,6 +78,10 @@ export function loadMind(dir: string): Mind {
   } catch {
     return { lastTick: new Date().toISOString(), thoughts: [] };
   }
+}
+
+export function loadMind(dir: string): Mind {
+  return loadMindFile(mindPath(dir));
 }
 
 export function saveMind(dir: string, mind: Mind): void {

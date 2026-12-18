@@ -377,7 +377,7 @@ export interface PromptContext {
   memory: MemoryStore;
   /** 人格 + conversation 的隔离域；未传时仅使用该人格的 local 域。 */
   scopeId?: string;
-  /** 仅当前单联系人产品的迁移兼容 opt-in，不适用于未来多联系人。默认不召回旧记录。 */
+  /** 旧的无 scope 记录只允许 host 当前会话显式兼容；guest 必须为 false。 */
   includeLegacyMemory?: boolean;
   /** 纯读组装的输出；不能在这里强化记忆。 */
   memorySelection?: MemorySelection;

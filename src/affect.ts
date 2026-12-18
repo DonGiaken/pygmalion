@@ -14,12 +14,14 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 
-import type { Affect } from "./types.ts";
+import type { Affect, GlobalAffect, RelationState } from "./types.ts";
 
-export function defaultAffect(moodBaseline = 0.1): Affect {
+export function defaultGlobalAffect(moodBaseline = 0.1, now: Date = new Date()): GlobalAffect {
+  return { mood: moodBaseline, moodBaseline, updatedAt: now.toISOString() };
+}
+
+export function defaultRelationState(now: Date = new Date()): RelationState {
   return {
-    mood: moodBaseline,
-    moodBaseline,
     intimacy: 0,
     withdrawal: 0,
     lastUserAt: null,
@@ -27,8 +29,64 @@ export function defaultAffect(moodBaseline = 0.1): Affect {
     unansweredOutreach: 0,
     ended: false,
     cares: [],
-    updatedAt: new Date().toISOString(),
+    updatedAt: now.toISOString(),
   };
+}
+
+export function defaultAffect(moodBaseline = 0.1, now: Date = new Date()): Affect {
+  return { ...defaultGlobalAffect(moodBaseline, now), ...defaultRelationState(now) };
+}
+
+/** 运行时组合视图 → 持久化两层。 */
+export function splitAffect(affect: Affect): { global: GlobalAffect; relation: RelationState } {
+  return {
+    global: { mood: affect.mood, moodBaseline: affect.moodBaseline, updatedAt: affect.updatedAt },
+    relation: {
+      intimacy: affect.intimacy,
+      withdrawal: affect.withdrawal,
+      lastUserAt: affect.lastUserAt,
+      lastAgentAt: affect.lastAgentAt,
+      unansweredOutreach: affect.unansweredOutreach,
+      ended: affect.ended,
+      cares: affect.cares,
+      updatedAt: affect.updatedAt,
+    },
+  };
+}
+
+/** 两层持久化状态 → 现有行为/提示词代码使用的组合视图。 */
+export function composeAffect(global: GlobalAffect, relation: RelationState): Affect {
+  const globalTime = Date.parse(global.updatedAt);
+  const relationTime = Date.parse(relation.updatedAt);
+  const updatedAt = Number.isFinite(relationTime) && (!Number.isFinite(globalTime) || relationTime >= globalTime)
+    ? relation.updatedAt
+    : global.updatedAt;
+  return { ...global, ...relation, updatedAt };
+}
+
+/** 读取全局情绪文件；兼容旧的完整 affect.json（只取全局字段）。 */
+export function loadGlobalAffect(path: string, moodBaseline: number): GlobalAffect {
+  if (!existsSync(path)) return defaultGlobalAffect(moodBaseline);
+  try {
+    const parsed = JSON.parse(readFileSync(path, "utf8")) as Partial<GlobalAffect>;
+    return {
+      ...defaultGlobalAffect(moodBaseline),
+      ...(Number.isFinite(parsed.mood) ? { mood: parsed.mood! } : {}),
+      ...(Number.isFinite(parsed.moodBaseline) ? { moodBaseline: parsed.moodBaseline! } : {}),
+      ...(typeof parsed.updatedAt === "string" ? { updatedAt: parsed.updatedAt } : {}),
+    };
+  } catch {
+    return defaultGlobalAffect(moodBaseline);
+  }
+}
+
+export function saveGlobalAffect(path: string, global: GlobalAffect): void {
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, JSON.stringify({
+    mood: global.mood,
+    moodBaseline: global.moodBaseline,
+    updatedAt: global.updatedAt,
+  }, null, 2), "utf8");
 }
 
 export function loadAffect(path: string, moodBaseline: number): Affect {
@@ -63,34 +121,43 @@ function hoursSince(iso: string | null, now: Date): number {
  * 情绪向基线回归，半衰期约 10 小时 —— 睡一觉起来，昨天的坏情绪淡了一半，
  * 但不会消失。
  */
-export function applyDecay(affect: Affect, now: Date): Affect {
-  const hours = hoursSince(affect.updatedAt, now);
-  if (!Number.isFinite(hours) || hours <= 0) return affect;
-
+export function applyGlobalDecay(global: GlobalAffect, now: Date): GlobalAffect {
+  const hours = hoursSince(global.updatedAt, now);
+  if (!Number.isFinite(hours) || hours <= 0) return global;
   const pull = 1 - Math.exp(-hours / 14);
-  const next: Affect = {
-    ...affect,
-    mood: affect.mood + (affect.moodBaseline - affect.mood) * pull,
-    // 长时间不联系，亲密度也会慢慢回落（但没有情绪快）
-    intimacy: affect.intimacy * (1 - Math.min(0.5, hours / (24 * 60))),
+  return {
+    ...global,
+    mood: global.mood + (global.moodBaseline - global.mood) * pull,
     updatedAt: now.toISOString(),
   };
+}
 
-  // 退缩不会随时间自动消失 —— 被冷落这件事她想得起来。
-  // 但会极缓慢地软化。
-  next.withdrawal = clamp(affect.withdrawal * (1 - Math.min(0.3, hours / (24 * 30))), 0, 1);
-
+export function applyRelationDecay(relation: RelationState, now: Date): RelationState {
+  const hours = hoursSince(relation.updatedAt, now);
+  if (!Number.isFinite(hours) || hours <= 0) return relation;
+  const next: RelationState = {
+    ...relation,
+    // 长时间不联系，亲密度也会慢慢回落（但没有情绪快）
+    intimacy: relation.intimacy * (1 - Math.min(0.5, hours / (24 * 60))),
+    // 退缩不会随时间自动消失 —— 被冷落这件事她想得起来。但会极缓慢地软化。
+    withdrawal: clamp(relation.withdrawal * (1 - Math.min(0.3, hours / (24 * 30))), 0, 1),
+    updatedAt: now.toISOString(),
+  };
   // ★ 在意的话题也会慢慢淡：他很久不提，她就不再总想起。
   //   一天约衰减 8%，低于 0.05 就丢掉。
-  if (affect.cares && affect.cares.length > 0) {
+  if (relation.cares && relation.cares.length > 0) {
     const days = hours / 24;
-    const kept = affect.cares
+    next.cares = relation.cares
       .map((c) => ({ topic: c.topic, weight: c.weight * Math.exp(-0.08 * days) }))
       .filter((c) => c.weight >= 0.05);
-    next.cares = kept;
   }
-
   return next;
+}
+
+/** 兼容旧调用：对组合视图同时做全局情绪衰减和当前关系衰减。 */
+export function applyDecay(affect: Affect, now: Date): Affect {
+  const { global, relation } = splitAffect(affect);
+  return composeAffect(applyGlobalDecay(global, now), applyRelationDecay(relation, now));
 }
 
 /**

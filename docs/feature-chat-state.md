@@ -93,9 +93,9 @@ Surreal 负责窗口外的长期记忆。三者不是替代关系。
 
 ## 6. 还没做 / 边界
 
-- 目前实际仍只有一个联系人：缓存按 conversationId 分文件了，但多联系人会话切换/身份模型还没实现。
-- 跨会话的情绪/语气传导只走 `virgo-state.json` 这一条窄通道，不传话题内容。
-- 余念（`mind.json`）目前仍是一份全局文件；多联系人时需要按来源会话隔离。
+- 网页登录目前仍只接 host；host/guest 身份关系已落到 `contacts.sqlite3`，guest 通道和切换 UI 尚未做。
+- 会话窗口已从 chatlog 按 conversationId 读取；跨会话的情绪传导走全局 mood + `virgo-state.json`。
+- 余念按会话存到 `memory/minds/<safe-conversation>.json`；旧 `mind.json` 只在 host 首次启动时迁入当前会话。
 - 话题摘要来自模型，是工作记忆，不是事实；它不写进 Surreal 的事实层。
 - 缓存更新排在回复生成之后；如果回复最终被发送层取消，缓存可能已经按"她说了"更新过（缓存可自愈，不是记忆）。
 

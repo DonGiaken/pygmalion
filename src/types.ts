@@ -99,16 +99,22 @@ export interface Impression {
 }
 
 /**
- * 情绪与关系状态。
- *
- * 见 docs/spec-subject.md §2.4 —— 必须是代码，不能交给模型。
- * 关键性质：惯性、衰减、差异化衰减。
+ * 全局情绪状态：整个像共用一份，不属于任何联系人。
+ * 见 docs/plan-multi-contact.md §4.1。
  */
-export interface Affect {
+export interface GlobalAffect {
   /** 当前情绪 -1..1 */
   mood: number;
   /** 情绪基线：她会往这里回落 */
   moodBaseline: number;
+  updatedAt: string;
+}
+
+/**
+ * 一段关系（一个像 × 一个联系人）的状态。
+ * 每个联系人有自己的一份，互不影响。
+ */
+export interface RelationState {
   /** 亲密度 0..1 */
   intimacy: number;
   /**
@@ -118,9 +124,9 @@ export interface Affect {
    * 0 = 正常，1 = 已经不再主动找用户。
    */
   withdrawal: number;
-  /** 用户上次说话的时间 */
+  /** 这个用户上次说话的时间 */
   lastUserAt: string | null;
-  /** 她上次说话的时间（含主动发起） */
+  /** 她上次和这个人说话的时间（含主动发起） */
   lastAgentAt: string | null;
   /** 连续多少次主动搭话没有得到回应 */
   unansweredOutreach: number;
@@ -136,6 +142,12 @@ export interface Affect {
   cares?: Array<{ topic: string; weight: number }>;
   updatedAt: string;
 }
+
+/**
+ * 运行时组合视图：全局状态 + 当前关系。
+ * 方便现有行为/提示词代码继续读取单一对象；持久化时必须拆回 GlobalAffect / RelationState。
+ */
+export interface Affect extends GlobalAffect, RelationState {}
 
 export interface Episode {
   id: string;

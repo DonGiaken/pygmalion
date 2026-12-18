@@ -91,3 +91,8 @@ export function chatlogPath(): string {
 export function registryPath(): string {
   return join(dataRoot(), "registry.sqlite3");
 }
+
+/** 联系人（host / guest）、账号、像↔联系人会话映射与关系状态。 */
+export function contactsPath(): string {
+  return join(dataRoot(), "contacts.sqlite3");
+}

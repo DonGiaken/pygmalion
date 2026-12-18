@@ -189,6 +189,7 @@ data/                          ★ 真实数据（已 gitignore，私人数据�
   memory-surreal/              长期记忆主库（SurrealKV，按 scope 隔离）
   chatlogs/chat.sqlite3        聊天原文与搜索索引
   registry.sqlite3             人格 / 像注册表
+  contacts.sqlite3             host/guest 联系人、关系状态与会话映射
 seed/personas/virgo/           人格 seed 模板（进 git）
 
 scripts/
