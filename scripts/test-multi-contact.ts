@@ -25,6 +25,8 @@ try {
   const { ChatLog } = await import("../src/chatlog/index.ts");
   const {
     avatarContact,
+    bindChannelAccount,
+    channelAccountContact,
     contactForParticipant,
     ensureGuestContact,
     ensureHostContact,
@@ -35,6 +37,8 @@ try {
     getWebAccountById,
     getWebAccountByUsername,
     loadRelationState,
+    findGroupConversation,
+    saveGroupConversation,
     resetContactsForTest,
     setWebAccountDisabled,
   } = await import("../src/contacts.ts");

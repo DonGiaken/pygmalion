@@ -22,23 +22,32 @@ import { chatlogPath } from "./paths.ts";
 import {
   accountForContact,
   avatarContact,
+  bindAccount,
+  bindChannelAccount,
+  channelAccountContact,
   contactForParticipant,
   countWebAccounts,
   ensureAvatarContact,
   ensureGuestContact,
   ensureHostContact,
+  findGroupConversation,
   getContact,
   getHostContact,
   getWebAccountByContact,
   getWebAccountById,
   getWebAccountByUsername,
+  listChannelAccounts,
+  listContacts,
   listWebAccounts,
+  saveGroupConversation,
   setWebAccountDisabled,
   setWebAccountPassword,
+  type Contact,
   type WebAccount,
 } from "./contacts.ts";
 import { Auth, hashPassword, type AuthSession } from "./auth.ts";
 import { provisionGuestWebAccount, provisionHostWebAccount } from "./web-accounts.ts";
+import { startQqBridge, type QqBridgeRuntime, type QqIncoming } from "./qq-bridge.ts";
 import { mirrorLine, shouldMirror } from "./mirror.ts";
 import { TYPING_GRACE_MS, TYPING_IDLE_MS } from "./timing.ts";
 import { buildMiraProfile, generateAsMira, sampleNoPunct, sampleTargetChars } from "./mira.ts";
@@ -202,6 +211,27 @@ function enqueueTurn(run: () => Promise<void>, contactId: string = HOST_CONTACT_
     });
 }
 
+/** 把一段会话处理排进同一条串行队列，并把结果交还给调用方（QQ 桥用）。 */
+function enqueueTurnResult<T>(
+  run: () => Promise<T>,
+  contactId: string = HOST_CONTACT_ID,
+): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    if (shuttingDown) {
+      reject(new Error("服务正在退出"));
+      return;
+    }
+    enqueueTurn(async () => {
+      try {
+        resolve(await run());
+      } catch (error) {
+        reject(error);
+        throw error;
+      }
+    }, contactId);
+  });
+}
+
 // ---------------------------------------------------------------- 服务
 
 const llm = readLlmConfig();
@@ -333,6 +363,187 @@ function sessionFor(
   if (!fresh) sessions.set(key, s);
   allSessions.add(s);
   return s;
+}
+
+/**
+ * QQ 渠道账号 → 联系人。
+ *
+ * 第一次见到某个 QQ OpenID 时建立一个 guest 联系人；同一 OpenID 以后都回到
+ * 同一个联系人。网页账号/管理员后续可以再把这个渠道账号绑定给已有联系人。
+ */
+function ensureQqContact(incoming: QqIncoming): Contact {
+  const known = channelAccountContact("qq", incoming.externalUserId);
+  if (known) {
+    if (!accountForContact(known.id)) {
+      const participant = chatlog.upsertParticipant({
+        handle: `qq:${incoming.externalUserId}`,
+        displayName: incoming.displayName,
+        kind: "human",
+      });
+      bindAccount(participant.id, known.id, "qq");
+    }
+    if (!accountForContact(known.id)) {
+      throw new Error(`QQ 联系人没有可用的聊天账号：${known.id}`);
+    }
+    return known;
+  }
+
+  const participant = chatlog.upsertParticipant({
+    handle: `qq:${incoming.externalUserId}`,
+    displayName: incoming.displayName,
+    kind: "human",
+  });
+  const contact = ensureGuestContact({
+    participantId: participant.id,
+    displayName: incoming.displayName,
+    channel: "qq",
+  });
+  bindChannelAccount({
+    channel: "qq",
+    externalId: incoming.externalUserId,
+    contactId: contact.id,
+    displayName: incoming.displayName,
+  });
+  return contact;
+}
+
+/** QQ 群 → 当前像下的一份群会话（群消息共享窗口，成员各自是联系人）。 */
+function ensureQqGroupConversation(incoming: QqIncoming, avatarId: string): string {
+  const externalId = incoming.groupId;
+  if (!externalId) throw new Error("QQ 群消息缺少 group openid");
+  const existing = findGroupConversation("qq", externalId, avatarId);
+  let conversationId = existing?.conversationId ?? `qq-group:${avatarId}:${externalId}`;
+  const exists = chatlog.listConversations().some((c) => c.id === conversationId);
+  if (!exists) {
+    chatlog.createConversation({
+      id: conversationId,
+      title: incoming.groupName ? `QQ群 · ${incoming.groupName}` : "QQ群",
+      kind: "group",
+      members: [botIdFor(avatarId)],
+    });
+  }
+  saveGroupConversation({
+    channel: "qq",
+    externalId,
+    avatarId,
+    conversationId,
+    groupName: incoming.groupName,
+  });
+  return conversationId;
+}
+
+function qqGroupParticipantNames(
+  conversationId: string,
+  botId: string,
+  speakerId: string,
+  speakerLabel: string,
+): Map<string, string> {
+  const names = new Map<string, string>();
+  for (const participant of chatlog.listMembers(conversationId)) {
+    names.set(
+      participant.id,
+      participant.id === botId
+        ? "她"
+        : (participant.displayName?.trim() || (participant.kind === "bot" ? "她" : "群成员")),
+    );
+  }
+  names.set(speakerId, speakerLabel);
+  return names;
+}
+
+function groupSessionFor(
+  avatarId: string,
+  personaId: string,
+  conversationId: string,
+  speaker: { contactId: string; userParticipantId: string; label: string; participantNames: Map<string, string> },
+): Session {
+  const key = `${avatarId}:${personaId}:group:${conversationId}`;
+  const existing = sessions.get(key);
+  if (existing) return existing;
+  const bot = botIdFor(avatarId);
+  const s = new Session(
+    personaId,
+    llm,
+    {
+      chatlog,
+      conversationId,
+      selfParticipantId: bot,
+      userParticipantId: speaker.userParticipantId,
+      participantNames: speaker.participantNames,
+      avatarId,
+      contactId: speaker.contactId,
+      includeLegacyMemory: false,
+      groupConversation: true,
+    },
+    personaMemoryDir(avatarId),
+  );
+  s.onRecall = () => {};
+  sessions.set(key, s);
+  allSessions.add(s);
+  return s;
+}
+
+/** QQ 入站消息：写聊天库、走会话、把她的回复返回给桥。 */
+async function respondAsQq(s: Session, incoming: QqIncoming): Promise<string[]> {
+  const messageId = `qq:${incoming.messageId}`;
+  const logged = s.logUserMessage(incoming.text, messageId);
+  const messages = await s.respond(incoming.text, {
+    messageId: logged?.id ?? messageId,
+    logUserMessage: false,
+    recallBeforeAt: logged?.createdAt,
+  });
+  for (const message of messages) s.logAgentMessage(message);
+  if (messages.length > 0) {
+    void s.flush().catch((error) => reportProblem(`QQ 后台记忆写入失败：${(error as Error).message}`));
+  }
+  return messages;
+}
+
+async function handleQqIncoming(incoming: QqIncoming): Promise<string[]> {
+  const contact = ensureQqContact(incoming);
+  const avatarId = currentAvatar.id;
+  const personaId = currentAvatar.currentPersona;
+
+  if (incoming.kind === "private") {
+    return enqueueTurnResult(async () => {
+      const s = sessionFor(personaId, avatarId, false, contact.id);
+      await s.ready();
+      return respondAsQq(s, incoming);
+    }, contact.id);
+  }
+
+  const groupId = incoming.groupId;
+  if (!groupId) return [];
+  const conversationId = ensureQqGroupConversation(incoming, avatarId);
+  const account = accountForContact(contact.id);
+  if (!account) throw new Error(`QQ 群成员没有可用的聊天账号：${contact.id}`);
+  chatlog.addMember(conversationId, account.participantId);
+  const label = contact.role === "host"
+    ? "你"
+    : (incoming.displayName.trim() || contact.displayName || "群成员");
+  const participantNames = qqGroupParticipantNames(
+    conversationId,
+    botIdFor(avatarId),
+    account.participantId,
+    label,
+  );
+
+  return enqueueTurnResult(async () => {
+    const s = groupSessionFor(avatarId, personaId, conversationId, {
+      contactId: contact.id,
+      userParticipantId: account.participantId,
+      label,
+      participantNames,
+    });
+    await s.ready();
+    s.setGroupSpeaker({
+      contactId: contact.id,
+      userParticipantId: account.participantId,
+      label,
+      participantNames,
+    });
+    return respondAsQq(s, incoming);
+  }, contact.id);
 }
 
 /** 当前在用的 Session（换人格/换像时整体替换；记忆目录不变则记忆连贯） */
@@ -1635,12 +1846,78 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     const username = typeof body["username"] === "string" ? body["username"] : "";
     const password = typeof body["password"] === "string" ? body["password"] : "";
     const displayName = typeof body["displayName"] === "string" ? body["displayName"] : undefined;
+    const contactId = typeof body["contactId"] === "string" ? body["contactId"] : undefined;
     try {
-      const account = provisionGuestWebAccount(chatlog, { username, password, displayName });
+      const account = provisionGuestWebAccount(chatlog, { username, password, displayName, contactId });
       json(res, 200, { ok: true, account: publicWebAccount(account) });
     } catch (error) {
       json(res, 400, { error: (error as Error).message });
     }
+    return;
+  }
+
+  if (req.method === "GET" && url.pathname === "/api/contacts") {
+    if (!requireHost(res)) return;
+    json(res, 200, {
+      contacts: listContacts().map((contact) => {
+        const web = getWebAccountByContact(contact.id);
+        return {
+          id: contact.id,
+          displayName: contact.displayName,
+          role: contact.role,
+          createdAt: contact.createdAt,
+          webAccount: web ? { username: web.username, disabled: web.disabled } : null,
+          channels: listChannelAccounts(contact.id).map((account) => ({
+            channel: account.channel,
+            externalId: account.externalId,
+            displayName: account.displayName,
+            createdAt: account.createdAt,
+          })),
+        };
+      }),
+    });
+    return;
+  }
+
+  // 把外部渠道账号（目前 QQ 官方 OpenID）显式绑定到已有联系人。
+  // 这样管理员可以把一个已经聊过的 QQ 访客，或者一个网页 guest，绑成同一个人。
+  if (req.method === "POST" && url.pathname === "/api/contacts/bind-channel") {
+    if (!requireHost(res)) return;
+    let body: Record<string, unknown> = {};
+    try {
+      body = JSON.parse(await readBody(req)) as Record<string, unknown>;
+    } catch {
+      json(res, 400, { error: "请求体不是合法 JSON" });
+      return;
+    }
+    const contactId = typeof body["contactId"] === "string" ? body["contactId"] : "";
+    const channel = typeof body["channel"] === "string" ? body["channel"].trim() : "";
+    const externalId = typeof body["externalId"] === "string" ? body["externalId"].trim() : "";
+    const displayName = typeof body["displayName"] === "string" ? body["displayName"] : undefined;
+    if (!/^[a-z0-9_-]{2,20}$/.test(channel) || !externalId) {
+      json(res, 400, { error: "缺 channel 或 externalId" });
+      return;
+    }
+    const contact = getContact(contactId);
+    if (!contact) {
+      json(res, 404, { error: "没有这个联系人" });
+      return;
+    }
+    const existing = channelAccountContact(channel, externalId);
+    if (existing && existing.id !== contact.id) {
+      json(res, 409, { error: "这个渠道账号已经绑定给另一个联系人" });
+      return;
+    }
+    if (!accountForContact(contact.id)) {
+      const participant = chatlog.upsertParticipant({
+        handle: `${channel}:${externalId}`,
+        displayName: displayName?.trim() || contact.displayName,
+        kind: "human",
+      });
+      bindAccount(participant.id, contact.id, channel);
+    }
+    bindChannelAccount({ channel, externalId, contactId: contact.id, displayName });
+    json(res, 200, { ok: true });
     return;
   }
 
@@ -2144,6 +2421,27 @@ server.on("error", (error: NodeJS.ErrnoException) => {
   process.exit(1);
 });
 
+let qqRuntime: QqBridgeRuntime | null = null;
+
+function startQqIfConfigured(): void {
+  const appId = (process.env["QQ_BOT_APP_ID"] ?? "").trim();
+  const appSecret = (process.env["QQ_BOT_APP_SECRET"] ?? "").trim();
+  if (!appId && !appSecret) return;
+  if (!appId || !appSecret) {
+    console.error("[pygmalion] QQ 机器人配置不完整：需要同时设置 QQ_BOT_APP_ID 与 QQ_BOT_APP_SECRET");
+    return;
+  }
+  const mode = (process.env["QQ_BOT_GROUP_REPLY"] ?? "at").trim() === "all" ? "all" : "at";
+  qqRuntime = startQqBridge({
+    appId,
+    appSecret,
+    groupReplyMode: mode,
+    handle: handleQqIncoming,
+    log: (message) => console.log(`[pygmalion] ${message}`),
+  });
+  console.log(`[pygmalion] QQ 官方机器人已启动（群回复模式：${mode === "all" ? "全部消息" : "仅@"}）`);
+}
+
 server.listen(PORT, HOST, () => {
   const state = session.stateSummary();
   console.log(
@@ -2163,6 +2461,7 @@ server.listen(PORT, HOST, () => {
     }
   }
   console.log("");
+  startQqIfConfigured();
 });
 
 /**
@@ -2242,6 +2541,7 @@ for (const signal of ["SIGINT", "SIGTERM"] as const) {
   process.on(signal, () => {
     if (shuttingDown) return;
     shuttingDown = true;
+    void qqRuntime?.stop();
     server.close();
     console.log("\n[pygmalion] 保存中…");
     // 关键：退出时绝不调用嵌入式 SurrealKV 的 close/flush —— 它会触发主线程上的

@@ -4,6 +4,9 @@
  *   pnpm account list
  *   pnpm account create-host --username=chen --password=...
  *   pnpm account create-guest --username=alice --password=... --display-name=Alice
+ *   pnpm account create-guest --username=alice --password=... --contact-id=guest-...
+ *   pnpm account contacts
+ *   pnpm account bind-qq --contact-id=guest-... --openid=...
  *   pnpm account set-password --username=alice --password=...
  *   pnpm account disable --username=alice
  *   pnpm account enable --username=alice
@@ -14,9 +17,16 @@
 import { ChatLog } from "../src/chatlog/index.ts";
 import { chatlogPath } from "../src/paths.ts";
 import {
+  accountForContact,
+  bindAccount,
+  bindChannelAccount,
+  channelAccountContact,
   ensureHostContact,
   getContact,
+  getWebAccountByContact,
   getWebAccountByUsername,
+  listChannelAccounts,
+  listContacts,
   listWebAccounts,
   setWebAccountDisabled,
   setWebAccountPassword,
@@ -57,12 +67,41 @@ if (command === "list") {
   const username = arg("username") ?? "";
   const password = arg("password") ?? "";
   const displayName = arg("display-name");
+  const contactId = arg("contact-id");
   try {
-    const account = provisionGuestWebAccount(chatlog, { username, password, displayName });
+    const account = provisionGuestWebAccount(chatlog, { username, password, displayName, contactId });
     console.log(`guest 账号已创建：${account.username}，联系人 ${account.contactId}`);
   } catch (error) {
     console.error((error as Error).message);
     process.exitCode = 1;
+  }
+} else if (command === "contacts") {
+  for (const contact of listContacts()) {
+    const web = getWebAccountByContact(contact.id);
+    const channels = listChannelAccounts(contact.id).map((a) => `${a.channel}:${a.externalId}`).join(",");
+    console.log(`${contact.role}\t${contact.id}\t${contact.displayName}\tweb=${web?.username ?? "-"}\t${channels}`);
+  }
+} else if (command === "bind-qq") {
+  const contactId = arg("contact-id") ?? "";
+  const openid = arg("openid") ?? arg("external-id") ?? "";
+  const contact = getContact(contactId);
+  const existing = openid ? channelAccountContact("qq", openid) : null;
+  if (!contact) {
+    console.error(`没有这个联系人：${contactId}`);
+    process.exitCode = 1;
+  } else if (!openid) {
+    console.error("缺 --openid");
+    process.exitCode = 1;
+  } else if (existing && existing.id !== contact.id) {
+    console.error(`这个 QQ 已经绑定给另一个联系人：${existing.id}`);
+    process.exitCode = 1;
+  } else {
+    if (!accountForContact(contact.id)) {
+      const participant = chatlog.upsertParticipant({ handle: `qq:${openid}`, displayName: contact.displayName, kind: "human" });
+      bindAccount(participant.id, contact.id, "qq");
+    }
+    bindChannelAccount({ channel: "qq", externalId: openid, contactId: contact.id, displayName: contact.displayName });
+    console.log(`QQ ${openid} → ${contact.id}`);
   }
 } else if (command === "set-password") {
   const username = arg("username") ?? "";

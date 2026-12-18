@@ -2,11 +2,13 @@
 
 > *eburnea virgo* — 象牙少女
 
-情感陪伴型机器人。**长期关系型**，单用户。记忆主库为**进程内嵌入式 SurrealDB（SurrealKV）**，随应用进程运行、持久化到 `data/memory-surreal/`，无独立数据库容器、无账号/token、无网络往返；聊天记录/人格注册表仍使用 SQLite。
+情感陪伴型机器人。**长期关系型**，部署内有一个 host 主人账号和若干 guest 访客联系人（各自独立聊天/关系状态）。记忆主库为**进程内嵌入式 SurrealDB（SurrealKV）**，随应用进程运行、持久化到 `data/memory-surreal/`，无独立数据库容器、无账号/token、无网络往返；聊天记录/人格注册表/联系人/网页账号仍使用 SQLite。
 
 > **记忆存储已切换**：已有记忆从聊天记录重新生成，不再要求导入旧记忆 SQLite。每条聊天消息先保存，模型只评定初始 `strength`，不决定是否记住；提炼出的事实排在**回想之后**写入，带 `validFrom` / `validTo` 现实有效期（「我过去是程序员」不等于现在也是）。原 Qwen embedding 配置继续使用。见[部署与聊天重建指南](<docs/memory-surreal-migration.md>)与[事实提炼与时间有效性](<docs/feature-fact-extraction.md>)。开发测试不读取真实聊天或调用真实模型。
 
 > **当前聊天状态是缓存**：话题线、未说完的线索、短期语气/长度保存在 `memory/chats/` 与 `memory/virgo-state.json`，不是长期记忆；24 小时不聊会回基准。上下文窗口已从 12 轮扩到 24 轮。见[当前聊天状态](<docs/feature-chat-state.md>)。
+
+> **多账号与 QQ**：`.env` 的 `PYGMALION_USER/PASSWORD` 只在首次启动、数据库还没有 host 网页账号时引导一次；之后登录以数据库为准，不开放公开注册。host 在网页「账号」面板或 `pnpm account` 里创建 guest。guest 只能聊天/看自己的状态，不能改人格、像、账号设置。QQ 官方机器人（WebSocket）通过 `QQ_BOT_APP_ID/QQ_BOT_APP_SECRET` 接入，QQ OpenID 映射到联系人；群聊默认只回 @，`QQ_BOT_GROUP_REPLY=all` 需先在平台开启接收所有群消息。
 
 > 想先看现状？读 [docs/STATUS.md](docs/STATUS.md) —— 一页读完，数字、边界、已知缺陷。
 > 想知道卡在哪？读 [docs/DECISIONS.md](docs/DECISIONS.md) —— 需要你拍板的事。
@@ -36,16 +38,28 @@
 推荐沿用本机 Docker 部署（已有 nginx 共享网络）：
 
 ```bash
-cp .env.example .env     # 首次配置；已有 .env 不要覆盖。填写 LLM、Web 登录和 NGINX_NETWORK
+cp .env.example .env     # 首次配置；已有 .env 不要覆盖。填写 LLM、首次 host 引导/令牌和 NGINX_NETWORK
 # 已有聊天记录先按下面指南停写、备份并重建记忆；不需要找旧记忆 SQLite
 # 全新部署，或完成聊天重建后：
 docker compose up -d --build
 # 网页版 → http://127.0.0.1:8791（nginx 仍反代 pygmalion:8787）
+# host 登录后右上角「账号」可创建 guest；也可在宿主机：
+# pnpm account create-guest --username=alice --password=... --display-name=Alice
 ```
 
 [完整部署](<docs/deploy.md>) · [已有聊天记录的一组重建命令](<docs/memory-surreal-migration.md#2-历史重建>)。记忆是进程内嵌入式 SurrealKV，持久化在宿主机 `data/memory-surreal/`（容器内 `/app/data/memory-surreal`），随 `data/` 一并备份，不能热拷 SurrealKV 文件。删除/重建容器不删这个目录，但手动删它会丢记忆。
 
 自行部署数据库并在宿主机配置连接的开发模式仍可使用 `pnpm install && pnpm web` 或命令行版 `pnpm chat`；USER/PASSWORD 与 TOKEN 二选一。它不会自动连接未发布端口的 Compose 数据库。
+
+### 接入 QQ 官方机器人（可选）
+
+1. 在 [QQ 开放平台](https://bot.q.qq.com/open) 创建机器人，拿到 AppID / AppSecret；按平台要求配置 IP 白名单。
+2. `.env` 填 `QQ_BOT_APP_ID`、`QQ_BOT_APP_SECRET`；群聊默认 `QQ_BOT_GROUP_REPLY=at`（只回 @机器人）。
+   如果要回群里所有消息，先在平台/群设置里让机器人接收所有消息，再设 `QQ_BOT_GROUP_REPLY=all`。
+3. 重启服务。QQ 用户的 OpenID 第一次出现时会自动成为一个 guest 联系人；同一 OpenID 以后都回到同一个人。
+   host 可以在网页「账号」面板新建 guest；给已有联系人（包括 QQ 自动识别出的 guest）开网页登录，用 `pnpm account contacts` 查看联系人，再执行 `pnpm account create-guest --contact-id=...`；`pnpm account bind-qq` 可把 QQ OpenID 绑定到已有联系人。
+4. 群聊消息会进入同一份群会话，按发言人显示姓名；群成员各自仍是独立联系人。
+
 
 任何 **OpenAI 兼容**接口都可以：DeepSeek / OpenAI / Moonshot / 本地 vLLM 等。
 
@@ -131,6 +145,10 @@ node --no-warnings --experimental-strip-types --test scripts/test-memory-embedde
 
 ```bash
 pnpm new-persona <id> [--seed=N] [--force]   # 生成一个新的她
+pnpm account list                            # 查看网页账号
+pnpm account create-guest --username=alice --password=... --display-name=Alice
+pnpm account contacts                        # 查看联系人与渠道账号
+pnpm account bind-qq --contact-id=guest-... --openid=...
 bash scripts/smoke-test.sh                 # 类型检查 + 隔离记忆回归（非完整 HTTP E2E）
 node --experimental-strip-types scripts/check-expression.ts   # 采样回归
 ```
@@ -189,7 +207,7 @@ data/                          ★ 真实数据（已 gitignore，私人数据�
   memory-surreal/              长期记忆主库（SurrealKV，按 scope 隔离）
   chatlogs/chat.sqlite3        聊天原文与搜索索引
   registry.sqlite3             人格 / 像注册表
-  contacts.sqlite3             host/guest 联系人、关系状态与会话映射
+  contacts.sqlite3             host/guest 联系人、网页账号、渠道账号、关系状态与会话映射
 seed/personas/virgo/           人格 seed 模板（进 git）
 
 scripts/
@@ -201,6 +219,9 @@ src/
   session.ts                   ★ 会话层：CLI 与网页共用，避免两份实现漂移
   index.ts                     CLI 入口
   server.ts                    网页版入口（HTTP + 轮询，零依赖）
+  web-accounts.ts              网页账号开通（host 引导 / guest）
+  qq-bridge.ts                 QQ 官方机器人 WebSocket 协议层
+  auth.ts                      scrypt 密码摘要 + 多账号会话
   prompt.ts                    prompt 组装
   llm.ts                       OpenAI 兼容客户端
   state.ts                     精力曲线
@@ -285,8 +306,10 @@ src/
 - **记忆全量快照检索** —— 已有同模型/同维数的向量检索与字面降级，SurrealDB（嵌入式 SurrealKV）为权威存储；暂未实现远端 ANN、分页加载或大规模性能验证
 - **守卫层未实现** —— 没有"她今天不像她"的检测
 - **情绪只有效价，没有唤醒度**
-- **网页版没有鉴权** —— 绑定 `0.0.0.0` 时同网络任何人都能打开；要在不可信网络用，需要 SSH 转发
-- **单会话** —— 网页版同时只服务一个对话流，多标签页会共享同一份状态
+- **公开注册未实现，也不开放** —— host 创建 guest 账号；第一个 host 仍由 `.env` 一次性引导或 `pnpm account create-host`
+- **host 不自动看到 guest 的聊天** —— 每个联系人只看自己的会话；host 目前也没有跨 guest 的浏览界面（数据在库里，需后续做管理视图）
+- **QQ 群聊的默认回复范围是 @机器人** —— 群全量消息需要平台/群主授权，且可能产生大量模型调用
+- **群聊/多渠道绑定仍在初始阶段** —— 网页账号、QQ OpenID、群成员都映射到联系人，但「把两个已存在的账号合并成一个」还没有确认流程
 
 ---
 

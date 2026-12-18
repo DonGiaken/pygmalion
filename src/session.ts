@@ -332,6 +332,11 @@ export class Session {
   private memoryWriteFailure: Error | null = null;
   /** 旧的无 scope 记忆只允许 host 的当前会话兼容；guest 永远关闭。 */
   private includeLegacyMemory = false;
+  /**
+   * 群聊会话：一个群共享一个窗口/记忆 scope，但每收到一条消息都要把
+   * contactId / userParticipantId / 关系切到当前发言者。
+   */
+  private groupConversation = false;
 
   constructor(
     personaId: string,
@@ -347,6 +352,8 @@ export class Session {
       contactId?: string;
       /** 仅 host 的旧记录兼容；guest 不应打开。 */
       includeLegacyMemory?: boolean;
+      /** 群聊：不把当前发言者绑定到该群的 avatar_contacts（那是 1:1 映射）。 */
+      groupConversation?: boolean;
     },
     /**
      * 记忆目录覆盖 —— 「像」用：
@@ -365,6 +372,7 @@ export class Session {
       this.selfParticipantId = chatlogOptions.selfParticipantId;
       this.userParticipantId = chatlogOptions.userParticipantId;
       this.participantNames = chatlogOptions.participantNames;
+      this.groupConversation = chatlogOptions.groupConversation === true;
     } else if (process.env["PYGMALION_NO_CHATLOG"] !== "1") {
       // ★ 没显式注入时，默认也写聊天库。
       //   否则命令行聊过的话永远不出现在界面里 ——
@@ -405,7 +413,7 @@ export class Session {
         throw new Error(`账号已绑定给另一个联系人：${this.userParticipantId}`);
       }
     }
-    if (this.chatlog && this.chatlogConversationId) {
+    if (this.chatlog && this.chatlogConversationId && !this.groupConversation) {
       ensureAvatarContact(this.avatarId, this.contactId, this.chatlogConversationId);
     }
 
@@ -416,7 +424,7 @@ export class Session {
       this.participantNames.has(this.selfParticipantId ?? "") &&
       this.participantNames.has(this.userParticipantId ?? "")
     );
-    this.includeLegacyMemory = singleContact && this.contactRole === "host"
+    this.includeLegacyMemory = !this.groupConversation && singleContact && this.contactRole === "host"
       && (chatlogOptions?.includeLegacyMemory ?? true);
     this.baseline = loadExpressionBaseline();
 
@@ -452,6 +460,30 @@ export class Session {
     this.extractor = new Extractor(llm);
     this.rng = rngFromEnv();
     this.messages = [];
+  }
+
+  /**
+   * 群聊里切换当前发言者：要保留上一个发言者的关系状态，再用新发言者的
+   * 关系/聊天账号继续同一份群窗口。窗口和记忆 scope 不变。
+   */
+  setGroupSpeaker(input: {
+    contactId: string;
+    userParticipantId: string;
+    label: string;
+    participantNames?: Map<string, string>;
+  }): void {
+    if (!this.groupConversation) {
+      throw new Error("只有群聊会话可以切换发言者");
+    }
+    this.save();
+    const contact = getContact(input.contactId);
+    if (!contact) throw new Error(`没有这个联系人：${input.contactId}`);
+    this.contactId = contact.id;
+    this.contactRole = contact.role;
+    this.contactLabel = input.label || (contact.role === "host" ? "他" : contact.displayName) || "群成员";
+    this.userParticipantId = input.userParticipantId;
+    if (input.participantNames) this.participantNames = input.participantNames;
+    this.refreshAffectFromStorage(this.clock());
   }
 
   /** 所有入口先等待权威快照；初始化失败不伪装成空记忆。 */
@@ -516,7 +548,11 @@ export class Session {
    * 图像存储保持原样（文件 + 记忆表征），这里只按 messageId 找回 caption。
    */
   private windowContent(message: Message): string {
-    if (message.type !== "image") return message.content;
+    if (message.type !== "image") {
+      if (!this.groupConversation) return message.content;
+      const name = this.speakerName(message);
+      return `${name}：${message.content}`;
+    }
     const isSelf = message.senderId === this.selfParticipantId;
     const options = { scopeId: this.memoryScopeId, includeLegacy: this.includeLegacyMemory };
     const imageId = this.memory.findImageByMessageId(message.id, options);
@@ -524,10 +560,19 @@ export class Session {
       ? this.memory.recallImage(imageId, options).main?.text?.replace(/^他给我看过一张照片[，,]\s*/, "") ?? null
       : null;
     if (isSelf) return caption ? `（你发了一张图片：${caption}）` : "（你发了一张图片）";
-    const from = this.contactLabel || "他";
+    const from = this.groupConversation
+      ? this.speakerName(message)
+      : (this.contactLabel || "他");
     return caption
       ? `（${from}发来一张图片，你看到的是：${caption}）`
       : `（${from}发来一张图片，但你没能看清里面是什么）`;
+  }
+
+  private speakerName(message: Message): string {
+    return this.participantNames.get(message.senderId)
+      ?? (message.senderId === this.userParticipantId
+        ? this.contactLabel
+        : (this.groupConversation ? "群成员" : "他"));
   }
 
   // ------------------------------------------------------------ 查询
@@ -1358,7 +1403,10 @@ export class Session {
     const timeAnswer = pureTimeAnswer(userText, now);
     if (timeAnswer) {
       const answer = timeAnswer;
-      this.messages.push({ role: "user", content: userText });
+      this.messages.push({
+        role: "user",
+        content: this.groupConversation ? `${this.contactLabel}：${userText}` : userText,
+      });
       this.messages = trimWindow(this.messages, CONTEXT_WINDOW_ROUNDS);
       return [answer];
     }
@@ -1468,7 +1516,10 @@ export class Session {
     //   提炼随后在后台写入，不会挤进这一轮的回忆。
     this.trackTask(this.extractFactsAfterRecall(memoryInput, writeContext, memorySelection));
 
-    this.messages.push({ role: "user", content: userText });
+    this.messages.push({
+      role: "user",
+      content: this.groupConversation ? `${this.contactLabel}：${userText}` : userText,
+    });
     // ★ 窗口恒定：只保留最近 CONTEXT_WINDOW_ROUNDS 轮。否则服务跑得越久上下文越长，
     //   和提示词里写的窗口轮数自相矛盾（见 CONTEXT_WINDOW_ROUNDS）。
     this.messages = trimWindow(this.messages, CONTEXT_WINDOW_ROUNDS);

@@ -8,8 +8,11 @@
 import { hashPassword } from "./auth.ts";
 import type { ChatLog } from "./chatlog/index.ts";
 import {
+  accountForContact,
+  bindAccount,
   createWebAccount,
   ensureGuestContact,
+  getContact,
   getHostContact,
   getWebAccountByContact,
   getWebAccountByUsername,
@@ -47,22 +50,41 @@ export function provisionGuestWebAccount(chatlog: ChatLog, input: {
   username: string;
   password: string;
   displayName?: string;
+  /** 给已存在的 guest 联系人开网页登录（例如先通过 QQ 识别到的人）。 */
+  contactId?: string;
 }): WebAccount {
   const username = input.username.trim();
   if (!USERNAME.test(username)) throw new Error("用户名需为 2–32 位字母数字/._-");
   validatePassword(input.password);
   if (getWebAccountByUsername(username)) throw new Error(`用户名已存在：${username}`);
-  const displayName = input.displayName?.trim().slice(0, 40) || username;
-  const participant = chatlog.upsertParticipant({
-    handle: `web:${username.toLowerCase()}`,
-    displayName,
-    kind: "human",
-  });
-  const contact = ensureGuestContact({
-    participantId: participant.id,
-    displayName,
-    channel: "web",
-  });
+
+  let contact;
+  if (input.contactId) {
+    contact = getContact(input.contactId);
+    if (!contact) throw new Error(`没有这个联系人：${input.contactId}`);
+    if (contact.role !== "guest") throw new Error("只能给 guest 联系人创建网页登录");
+    if (getWebAccountByContact(contact.id)) throw new Error("这个联系人已经有网页账号了");
+    if (!accountForContact(contact.id)) {
+      const participant = chatlog.upsertParticipant({
+        handle: `web:${username.toLowerCase()}`,
+        displayName: input.displayName?.trim().slice(0, 40) || contact.displayName || username,
+        kind: "human",
+      });
+      bindAccount(participant.id, contact.id, "web");
+    }
+  } else {
+    const displayName = input.displayName?.trim().slice(0, 40) || username;
+    const participant = chatlog.upsertParticipant({
+      handle: `web:${username.toLowerCase()}`,
+      displayName,
+      kind: "human",
+    });
+    contact = ensureGuestContact({
+      participantId: participant.id,
+      displayName,
+      channel: "web",
+    });
+  }
   return createWebAccount({
     username,
     passwordHash: hashPassword(input.password),

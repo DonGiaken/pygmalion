@@ -55,6 +55,25 @@ export interface WebAccount {
   updatedAt: string;
 }
 
+export interface ChannelAccount {
+  channel: string;
+  externalId: string;
+  contactId: string;
+  displayName: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface GroupConversation {
+  channel: string;
+  externalId: string;
+  avatarId: string;
+  conversationId: string;
+  groupName: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
 const DDL = `
 CREATE TABLE IF NOT EXISTS contacts (
   id           TEXT PRIMARY KEY,
@@ -95,6 +114,29 @@ CREATE TABLE IF NOT EXISTS web_accounts (
   updated_at    TEXT NOT NULL
 );
 CREATE UNIQUE INDEX IF NOT EXISTS web_accounts_one_host ON web_accounts(role) WHERE role = 'host';
+
+CREATE TABLE IF NOT EXISTS channel_accounts (
+  channel      TEXT NOT NULL,
+  external_id  TEXT NOT NULL,
+  contact_id   TEXT NOT NULL REFERENCES contacts(id) ON DELETE CASCADE,
+  display_name TEXT,
+  created_at   TEXT NOT NULL,
+  updated_at   TEXT NOT NULL,
+  PRIMARY KEY (channel, external_id)
+);
+CREATE INDEX IF NOT EXISTS channel_accounts_contact ON channel_accounts(contact_id);
+
+CREATE TABLE IF NOT EXISTS group_conversations (
+  channel         TEXT NOT NULL,
+  external_id     TEXT NOT NULL,
+  avatar_id       TEXT NOT NULL,
+  conversation_id TEXT NOT NULL,
+  group_name      TEXT,
+  created_at      TEXT NOT NULL,
+  updated_at      TEXT NOT NULL,
+  PRIMARY KEY (channel, external_id, avatar_id),
+  UNIQUE (conversation_id)
+);
 
 CREATE TABLE IF NOT EXISTS contact_relations (
   avatar_id  TEXT NOT NULL,
@@ -360,6 +402,111 @@ export function setWebAccountDisabled(id: string, disabled: boolean): boolean {
   return Number(info.changes ?? 0) > 0;
 }
 
+function rowToChannelAccount(row: Record<string, unknown>): ChannelAccount {
+  return {
+    channel: String(row["channel"]),
+    externalId: String(row["external_id"]),
+    contactId: String(row["contact_id"]),
+    displayName: row["display_name"] === null ? null : String(row["display_name"]),
+    createdAt: String(row["created_at"]),
+    updatedAt: String(row["updated_at"]),
+  };
+}
+
+function rowToGroupConversation(row: Record<string, unknown>): GroupConversation {
+  return {
+    channel: String(row["channel"]),
+    externalId: String(row["external_id"]),
+    avatarId: String(row["avatar_id"]),
+    conversationId: String(row["conversation_id"]),
+    groupName: row["group_name"] === null ? null : String(row["group_name"]),
+    createdAt: String(row["created_at"]),
+    updatedAt: String(row["updated_at"]),
+  };
+}
+
+export function channelAccountContact(channel: string, externalId: string): Contact | null {
+  const row = open().prepare(
+    `SELECT c.* FROM contacts c JOIN channel_accounts a ON a.contact_id = c.id
+     WHERE a.channel = ? AND a.external_id = ?`,
+  ).get(channel, externalId) as Record<string, unknown> | undefined;
+  return row ? rowToContact(row) : null;
+}
+
+export function getChannelAccount(channel: string, externalId: string): ChannelAccount | null {
+  const row = open().prepare(
+    "SELECT * FROM channel_accounts WHERE channel = ? AND external_id = ?",
+  ).get(channel, externalId) as Record<string, unknown> | undefined;
+  return row ? rowToChannelAccount(row) : null;
+}
+
+export function bindChannelAccount(input: {
+  channel: string;
+  externalId: string;
+  contactId: string;
+  displayName?: string;
+}): ChannelAccount {
+  if (!getContact(input.contactId)) throw new Error(`没有这个联系人：${input.contactId}`);
+  const externalId = input.externalId.trim();
+  if (!externalId) throw new Error("渠道账号 externalId 不能为空");
+  const at = nowIso();
+  open().prepare(
+    `INSERT INTO channel_accounts (channel, external_id, contact_id, display_name, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?)
+     ON CONFLICT(channel, external_id) DO UPDATE SET
+       contact_id = excluded.contact_id,
+       display_name = COALESCE(excluded.display_name, channel_accounts.display_name),
+       updated_at = excluded.updated_at`,
+  ).run(input.channel, externalId, input.contactId, input.displayName?.trim() || null, at, at);
+  return getChannelAccount(input.channel, externalId)!;
+}
+
+export function listChannelAccounts(contactId?: string): ChannelAccount[] {
+  const rows = contactId
+    ? open().prepare("SELECT * FROM channel_accounts WHERE contact_id = ? ORDER BY created_at").all(contactId)
+    : open().prepare("SELECT * FROM channel_accounts ORDER BY created_at").all();
+  return (rows as Array<Record<string, unknown>>).map(rowToChannelAccount);
+}
+
+export function findGroupConversation(
+  channel: string,
+  externalId: string,
+  avatarId: string,
+): GroupConversation | null {
+  const row = open().prepare(
+    "SELECT * FROM group_conversations WHERE channel = ? AND external_id = ? AND avatar_id = ?",
+  ).get(channel, externalId, avatarId) as Record<string, unknown> | undefined;
+  return row ? rowToGroupConversation(row) : null;
+}
+
+export function saveGroupConversation(input: {
+  channel: string;
+  externalId: string;
+  avatarId: string;
+  conversationId: string;
+  groupName?: string;
+}): GroupConversation {
+  const at = nowIso();
+  open().prepare(
+    `INSERT INTO group_conversations
+       (channel, external_id, avatar_id, conversation_id, group_name, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(channel, external_id, avatar_id) DO UPDATE SET
+       conversation_id = excluded.conversation_id,
+       group_name = COALESCE(excluded.group_name, group_conversations.group_name),
+       updated_at = excluded.updated_at`,
+  ).run(
+    input.channel,
+    input.externalId,
+    input.avatarId,
+    input.conversationId,
+    input.groupName?.trim() || null,
+    at,
+    at,
+  );
+  return findGroupConversation(input.channel, input.externalId, input.avatarId)!;
+}
+
 export function loadRelationState(avatarId: string, contactId: string): RelationState | null {
   const row = open().prepare(
     "SELECT state_json FROM contact_relations WHERE avatar_id = ? AND contact_id = ?",
@@ -385,6 +532,8 @@ export function saveRelationState(avatarId: string, contactId: string, state: Re
 /** 测试用：清空联系人/账号/关系表并关闭句柄。 */
 export function resetContactsForTest(): void {
   if (db) {
+    db.exec("DELETE FROM group_conversations");
+    db.exec("DELETE FROM channel_accounts");
     db.exec("DELETE FROM web_accounts");
     db.exec("DELETE FROM contact_relations");
     db.exec("DELETE FROM avatar_contacts");
