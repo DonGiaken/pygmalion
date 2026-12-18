@@ -10,6 +10,7 @@
  * ★ 失败返回 null：上层降级为"她看到了，但说不清"，永不阻塞聊天。
  */
 
+import { logWarn } from "./log.ts";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
@@ -112,7 +113,7 @@ async function requestVision(
     });
 
     if (!response.ok) {
-      const errBody = await response.text().catch(() => "");
+      const errBody = await response.text().catch((error) => { logWarn("vision/errorBody", error); return ""; });
       traceEvent(`${traceKind}-err`, {
         status: response.status,
         detail: errBody.slice(0, 300),
@@ -224,7 +225,8 @@ export function parseElements(raw: string): ElementBox[] {
         out.push({ label, box: [x1, y1, x2, y2], weight });
       }
       return out.slice(0, 8);
-    } catch {
+    } catch (error) {
+      logWarn("vision/elements-candidate", error);
       /* 试下一个候选 */
     }
   }
@@ -258,7 +260,8 @@ export function parseConcepts(raw: string): ImageConcepts {
       if (caption) {
         return { objects, palette, mood, composition, caption };
       }
-    } catch {
+    } catch (error) {
+      logWarn("vision/concepts-candidate", error);
       // 这个候选不是合法 JSON，试下一个
     }
   }

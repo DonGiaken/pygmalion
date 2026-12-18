@@ -12,6 +12,7 @@
  */
 
 import { randomUUID } from "node:crypto";
+import { logError, logWarn } from "./log.ts";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 
@@ -97,7 +98,7 @@ import {
   type VirgoState,
 } from "./chat-state.ts";
 import { conversationMemoryContext, rememberChatMessage, type ChatMemoryInput } from "./conversation-memory.ts";
-import { PROJECT_ROOT, personaDir, personaMemoryDir } from "./paths.ts";
+import { PROJECT_ROOT, personaMemoryDir } from "./paths.ts";
 import {
   buildContextPrompt,
   buildIdentityPrompt,
@@ -379,7 +380,8 @@ export class Session {
       //   "聊天工具中显示以往所有记录"就漏了一半。
       try {
         this.attachDefaultChatLog(personaId);
-      } catch {
+      } catch (error) {
+        logWarn("session/attachDefaultChatLog", error);
         /* 打不开就算了，不能因为记录功能拖垮对话 */
       }
     }
@@ -496,7 +498,10 @@ export class Session {
     })();
     this.initialization = init;
     // 初始化失败不要永久缓存 rejected promise，允许后续请求在数据库恢复后重试。
-    init.catch(() => { if (this.initialization === init) this.initialization = null; });
+    init.catch((error: unknown) => {
+      logError("session/init", error);
+      if (this.initialization === init) this.initialization = null;
+    });
     return init;
   }
 
@@ -612,7 +617,8 @@ export class Session {
       const parsed = JSON.parse(readFileSync(path, "utf8")) as unknown;
       if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
       raw = parsed as Record<string, unknown>;
-    } catch {
+    } catch (error) {
+      logWarn("session/migrateLegacyAffect", error);
       return;
     }
     const legacy = ["intimacy", "withdrawal", "lastUserAt", "lastAgentAt", "unansweredOutreach", "ended", "cares"]
@@ -719,17 +725,6 @@ export class Session {
     return this.memory.forget(id);
   }
 
-  /**
-   * 最近几轮她自己消息的平均字数，用于"热络度"。
-   * 让长度有惯性的另一半：聊开了会连着长。
-   */
-  private recentAvgChars(): number {
-    const recent = this.messages.filter((m) => m.role === "assistant").slice(-4);
-    if (recent.length === 0) return 20;
-    const total = recent.reduce((sum, m) => sum + m.content.length, 0);
-    return total / recent.length;
-  }
-
   /** 她最近连续问了几轮 —— 防止连珠炮（见 src/expression.ts） */
   private countConsecutiveQuestions(): number {
     let count = 0;
@@ -768,7 +763,8 @@ export class Session {
       if (!message && this.chatlog) {
         try {
           message = this.chatlog.getMessage(options.messageId);
-        } catch {
+        } catch (error) {
+          logWarn("session/getMessage", error);
           /* 记录库故障时仍保留本轮稳定 id，但不伪造已持久化的 sourceRef。 */
         }
       }
@@ -1035,7 +1031,8 @@ export class Session {
           new Date(),
         );
         this.saveMindCache();
-      } catch {
+      } catch (error) {
+        logWarn("session/offerThoughts", error);
         /* 余念生成失败不影响对话 */
       }
     })();
@@ -1200,7 +1197,8 @@ export class Session {
         senderId,
         content,
       });
-    } catch {
+    } catch (error) {
+      logError("session/logAgentMessage", error);
       /* 记录失败不该打断对话 */
       return null;
     }
@@ -1330,7 +1328,8 @@ export class Session {
         let payload: Record<string, unknown> = {};
         try {
           payload = JSON.parse(call.function.arguments || "{}") as Record<string, unknown>;
-        } catch {
+        } catch (error) {
+          logWarn("session/toolArguments", error);
           payload = {};
         }
 
@@ -1597,7 +1596,8 @@ export class Session {
         } else {
           traceEvent("retry-kept", { kept: reply.trim().length, retry: retry.trim().length });
         }
-      } catch {
+      } catch (error) {
+        logWarn("session/retry", error);
         /* 重试失败就用原来的 */
       }
     }
@@ -1673,7 +1673,7 @@ export class Session {
     // 网页版不会"退出"结束会话，所以定期重算自我描述。
     // 自我描述是整个像的全局材料，只允许 host 会话刷新；guest 的事实不能写进去。
     if (this.contactRole === "host" && this.userTurns % NARRATIVE_EVERY_TURNS === 0) {
-      void this.refreshNarrative().catch(() => {});
+      void this.refreshNarrative().catch((error: unknown) => logError("session/refreshNarrative", error));
     }
 
     return result;

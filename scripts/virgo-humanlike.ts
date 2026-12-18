@@ -14,6 +14,7 @@
  */
 
 import { basename, dirname, join, resolve } from "node:path";
+import { logWarn } from "../src/log.ts";
 import { cpSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 
 import { assertNotRealData, personaDir, personasRoot } from "../src/paths.ts";
@@ -140,7 +141,7 @@ async function main(): Promise<void> {
           ? c.map((p) => String((p as Record<string, unknown>)["text"] ?? "")).join("").trim()
           : "";
         if (t && !t.startsWith("Current runtime context")) out.push(t);
-      } catch { /* 跳过坏行 */ }
+      } catch (error) { logWarn("virgo-humanlike", error); /* 跳过坏行 */ }
     }
     return { user: out };
   });

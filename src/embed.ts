@@ -13,6 +13,7 @@
  *   检索时只对同模型向量做点积，其余回退到文本相似度（见 src/memory.ts）。
  */
 
+import { logWarn } from "./log.ts";
 import { isTestMode } from "./paths.ts";
 
 /** 兜底模型的标识；云模型的标识用配置里的 EMBED_MODEL 原名 */
@@ -158,7 +159,7 @@ function cloudEmbedder(cfg: EmbedConfig): Embedder {
     });
 
     if (!response.ok) {
-      const body = await response.text().catch(() => "");
+      const body = await response.text().catch((error) => { logWarn("embed/errorBody", error); return ""; });
       throw new Error(
         `Embedding 请求失败 ${response.status} ${response.statusText}\n${body.slice(0, 500)}`,
       );

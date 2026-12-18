@@ -15,6 +15,7 @@
  * ★ 写入方（new-persona / mira-build）：写文件后调用 syncPersonaFromDisk()。
  */
 
+import { logWarn } from "./log.ts";
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -240,7 +241,8 @@ export function loadConfigFromRegistry(id: string): PersonaConfig | null {
   if (!rec) return null;
   try {
     return JSON.parse(rec.configJson) as PersonaConfig;
-  } catch {
+  } catch (error) {
+    logWarn("registry/loadConfig", error);
     return null;
   }
 }
@@ -250,7 +252,8 @@ export function loadBehaviorFromRegistry(id: string): BehaviorSpec | null {
   if (!rec?.behaviorJson) return null;
   try {
     return JSON.parse(rec.behaviorJson) as BehaviorSpec;
-  } catch {
+  } catch (error) {
+    logWarn("registry/loadBehavior", error);
     return null;
   }
 }
@@ -285,7 +288,8 @@ export function resetRegistry(): void {
   }
   try {
     rmSync(registryPath(), { force: true });
-  } catch {
+  } catch (error) {
+    logWarn("registry/reset", error);
     /* 文件不存在就算了 */
   }
 }

@@ -2,6 +2,7 @@
 import { DEFAULT_INITIAL_STRENGTH, coerceInitialStrength, type Extractor } from "./extract.ts";
 import type { MemoryStore, MemoryWriteContext } from "./memory.ts";
 import type { Fact } from "./types.ts";
+import { logWarn } from "./log.ts";
 
 export interface ChatMemoryInput {
   id: string;
@@ -61,7 +62,8 @@ export async function rememberChatMessage(
   try {
     const raw = await extractor.rateInitialStrength(input.text, input.role, new Date(input.createdAt));
     rating = { ...coerceInitialStrength(raw), ...(raw.failed ? { failed: true } : {}) };
-  } catch {
+  } catch (error) {
+    logWarn("conversation-memory/rateInitialStrength", error);
     rating = { initialStrength: DEFAULT_INITIAL_STRENGTH, moodDelta: 0, failed: true };
   }
   // Only model errors are optional; failed durable writes must reach the caller/session flush.

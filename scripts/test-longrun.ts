@@ -26,7 +26,6 @@ import {
   caresFromFacts,
   defaultAffect,
   intimacyCeiling,
-  shouldReachOut,
 } from "../src/affect.ts";
 import {
   addThought,
@@ -257,7 +256,6 @@ console.log("\n── 跨会话：放置三年后打开会怎样 ──");
   else bad("系统从不单方面终结关系", "ended 被置真了");
 
   // 长期放置后她仍会尝试一次（人会软化），但不是骚扰循环
-  const reach = shouldReachOut(a, now, { energy: 0.8, extraversion: 28 });
   console.log(`    三年后：mood ${a.mood.toFixed(2)} 亲密 ${a.intimacy.toFixed(2)} 退缩 ${a.withdrawal.toFixed(2)}`);
   if (a.withdrawal < 0.85) ok("时间会软化退缩，允许她再试一次");
   else bad("时间会软化退缩", `退缩仍是 ${a.withdrawal.toFixed(2)}，永远不会再主动`);

@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { isAbsolute, relative, resolve, sep } from "node:path";
 import { dataRoot, isTestMode } from "../paths.ts";
+import { logWarn } from "../log.ts";
 
 /** Durable domain records. Payloads are nested under data, so domain id/in/out are safe. */
 export type MemoryTable = "memory_trace" | "memory_evidence" | "memory_episode" |
@@ -140,7 +141,7 @@ export function validateMemoryChange(change: MemoryChange): void {
     strings("keywords");
     if (d.meta !== null) {
       if (typeof d.meta !== "string") invalid();
-      try { canonicalMemoryJson(JSON.parse(d.meta as string)); } catch { invalid(); }
+      try { canonicalMemoryJson(JSON.parse(d.meta as string)); } catch (error) { logWarn("memory/repository/meta", error); invalid(); }
     }
     if (d.embedding !== null && (!Array.isArray(d.embedding) || d.embedding.length === 0 ||
         !d.embedding.every((v) => typeof v === "number" && Number.isFinite(v)))) invalid();

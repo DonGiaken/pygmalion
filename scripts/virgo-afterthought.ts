@@ -17,6 +17,7 @@
  */
 
 import { basename, dirname, join, resolve } from "node:path";
+import { logWarn } from "../src/log.ts";
 import { cpSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { assertNotRealData, personaDir, personasRoot } from "../src/paths.ts";
 
@@ -43,7 +44,8 @@ function forceDue(): void {
     const now = new Date(base - 1000).toISOString();
     for (const t of mind.thoughts) t.dueAt = now;
     writeFileSync(path, JSON.stringify(mind, null, 2), "utf8");
-  } catch {
+  } catch (error) {
+          logWarn("virgo-afterthought", error);
     /* 还没有 mind.json */
   }
 }
@@ -51,7 +53,8 @@ function forceDue(): void {
 function readThoughts(): Mind["thoughts"] {
   try {
     return (JSON.parse(readFileSync(`${DIR}/memory/mind.json`, "utf8")) as Mind).thoughts;
-  } catch {
+  } catch (error) {
+          logWarn("virgo-afterthought", error);
     return [];
   }
 }

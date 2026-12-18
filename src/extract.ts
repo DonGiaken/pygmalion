@@ -12,6 +12,7 @@ import { nowLine } from "./prompt.ts";
 import type { NewFactInput } from "./memory.ts";
 import { PROJECT_ROOT } from "./paths.ts";
 import type { ChatState } from "./chat-state.ts";
+import { logWarn } from "./log.ts";
 
 export interface ExtractionResult {
   facts: NewFactInput[];
@@ -37,14 +38,16 @@ export function parseJsonLoose(raw: string): unknown {
 
   try {
     return JSON.parse(candidate);
-  } catch {
+  } catch (error) {
+    logWarn("extract/parseJsonLoose", error);
     // 退一步：找第一个 { 到最后一个 }
     const start = candidate.indexOf("{");
     const end = candidate.lastIndexOf("}");
     if (start === -1 || end === -1 || end <= start) return null;
     try {
       return JSON.parse(candidate.slice(start, end + 1));
-    } catch {
+    } catch (error) {
+      logWarn("extract/parseJsonLoose", error);
       return null;
     }
   }
@@ -224,7 +227,8 @@ export class Extractor {
       const rating = coerceInitialStrength(parseJsonLoose(raw));
       if (rating.failed) this.failures++;
       return rating;
-    } catch {
+    } catch (error) {
+      logWarn("extract/rateInitialStrength", error);
       this.failures++;
       return { initialStrength: DEFAULT_INITIAL_STRENGTH, moodDelta: 0, failed: true };
     }
@@ -266,7 +270,8 @@ export class Extractor {
         return EMPTY_FACT_EXTRACTION;
       }
       return coerceFactExtraction(parsed, anchorSec, subject);
-    } catch {
+    } catch (error) {
+      logWarn("extract/extractFacts", error);
       this.failures++;
       return EMPTY_FACT_EXTRACTION;
     }
@@ -312,7 +317,8 @@ export class Extractor {
       return typeof parsed === "object" && parsed !== null
         ? parsed as Record<string, unknown>
         : null;
-    } catch {
+    } catch (error) {
+      logWarn("extract/updateChatState", error);
       this.failures++;
       return null;
     }
@@ -363,7 +369,8 @@ export async function generateSelfNarrative(
     );
     const text = raw.trim();
     return text.length > 0 ? text : null;
-  } catch {
+  } catch (error) {
+    logWarn("extract/generateSelfNarrative", error);
     return null;
   }
 }

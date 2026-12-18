@@ -10,6 +10,7 @@
  * 聊天原文仍归 chatlog，长期记忆仍归 SurrealDB；这里只做身份、会话映射和关系状态。
  */
 
+import { logWarn } from "./log.ts";
 import { randomUUID } from "node:crypto";
 import { mkdirSync, rmSync } from "node:fs";
 import { dirname } from "node:path";
@@ -515,7 +516,8 @@ export function loadRelationState(avatarId: string, contactId: string): Relation
   try {
     const parsed = JSON.parse(row.state_json) as unknown;
     return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed as RelationState : null;
-  } catch {
+  } catch (error) {
+    logWarn("contacts/loadRelationState", error);
     return null;
   }
 }
@@ -545,7 +547,8 @@ export function resetContactsForTest(): void {
   }
   try {
     rmSync(contactsPath(), { force: true });
-  } catch {
+  } catch (error) {
+    logWarn("contacts/reset", error);
     /* 文件不存在就算了 */
   }
 }

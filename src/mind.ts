@@ -12,6 +12,7 @@
  * ★ 来源约束：余念只能从**真实发生过的对话**里长出来，不允许凭空编造经历。
  */
 
+import { logWarn } from "./log.ts";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
@@ -75,7 +76,8 @@ function loadMindFile(path: string): Mind {
       lastTick: parsed.lastTick ?? new Date().toISOString(),
       thoughts: Array.isArray(parsed.thoughts) ? parsed.thoughts : [],
     };
-  } catch {
+  } catch (error) {
+    logWarn("mind/loadMind", error);
     return { lastTick: new Date().toISOString(), thoughts: [] };
   }
 }

@@ -12,6 +12,7 @@
  *   3. 登录失败会限速（默认 10 次 / 10 分钟 / IP），挡住在线爆破
  */
 
+import { logWarn } from "./log.ts";
 import { createHash, randomBytes, scryptSync, timingSafeEqual } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -57,7 +58,8 @@ function loadSessions(): AuthSession[] {
   try {
     const raw = JSON.parse(readFileSync(path, "utf8")) as AuthSession[];
     return Array.isArray(raw) ? raw : [];
-  } catch {
+  } catch (error) {
+    logWarn("auth/loadSessions", error);
     return [];
   }
 }
@@ -95,7 +97,8 @@ export function verifyPassword(password: string, stored: string): boolean {
     if (expected.length === 0) return false;
     const actual = scryptSync(password, Buffer.from(saltHex, "hex"), expected.length);
     return actual.length === expected.length && timingSafeEqual(actual, expected);
-  } catch {
+  } catch (error) {
+    logWarn("auth/verifyPassword", error);
     return false;
   }
 }
@@ -145,7 +148,8 @@ export class Auth {
     try {
       const c = this.credentialSource();
       return { user: c.user ?? "", password: c.password ?? "" };
-    } catch {
+    } catch (error) {
+      logWarn("auth/current", error);
       return { user: "", password: "" };
     }
   }

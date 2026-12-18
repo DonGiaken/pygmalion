@@ -7,8 +7,6 @@
  *   3. 登录失败会限速，挡住在线爆破
  */
 
-import { rmSync } from "node:fs";
-
 import { Auth, safeEqual } from "../src/auth.ts";
 
 let pass = 0;

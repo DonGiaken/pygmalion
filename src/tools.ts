@@ -8,6 +8,7 @@
  */
 
 import type { LlmConfig, ToolDef } from "./llm.ts";
+import { logWarn } from "./log.ts";
 
 const WEEKDAYS = ["日", "一", "二", "三", "四", "五", "六"];
 
@@ -118,7 +119,8 @@ export async function runSearch(query: string, llm: LlmConfig): Promise<string> 
     }
 
     return formatSearchResults(await res.json(), q);
-  } catch {
+  } catch (error) {
+    logWarn("tools/search", error);
     return "搜索请求没发出去（网络问题）。如实告诉他现在搜不了。";
   }
 }

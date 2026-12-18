@@ -14,6 +14,7 @@
  * --limit=N 调整条数；--full 不截断文本。
  */
 import { personaMemoryDir } from "../src/paths.ts";
+import { logWarn } from "../src/log.ts";
 import { createMemoryRepository } from "../src/memory/surreal.ts";
 
 interface Options {
@@ -62,7 +63,8 @@ function rawMeta(data: Record<string, unknown>): Record<string, unknown> | null 
     const meta = JSON.parse(data["meta"]) as unknown;
     return meta && typeof meta === "object" && typeof (meta as Record<string, unknown>)["rawText"] === "string"
       ? meta as Record<string, unknown> : null;
-  } catch {
+  } catch (error) {
+          logWarn("memory-inspect", error);
     return null;
   }
 }

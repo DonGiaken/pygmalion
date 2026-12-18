@@ -55,7 +55,7 @@ try {
   const t0 = now.getTime() - 30 * 60_000;
   const scope = await add("c1", "user", "我最近老是失眠，三点还醒着", t0);
   await add("c1", "assistant", "那就别硬躺着了", t0 + 1000);
-  const otherScope = await add("c2", "user", "另一个会话里的失眠记录", t0);
+  await add("c2", "user", "另一个会话里的失眠记录", t0);
 
   console.log("\n── 工具定义 ──");
   eq("工具名是 recall", RECALL_TOOL.function.name, "recall");

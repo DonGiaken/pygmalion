@@ -11,6 +11,7 @@
  */
 
 import { readFileSync } from "node:fs";
+import { logWarn } from "../src/log.ts";
 
 import { chat, readLlmConfig } from "../src/llm.ts";
 import {
@@ -29,7 +30,7 @@ function load(path: string): { user: string[]; agent: string[] } {
   for (const line of readFileSync(path, "utf8").split("\n")) {
     if (!line.trim()) continue;
     let obj: Json;
-    try { obj = JSON.parse(line) as Json; } catch { continue; }
+    try { obj = JSON.parse(line) as Json; } catch (error) { logWarn("mira-l1-probe", error); continue; }
     const data = obj["data"] as Json | undefined;
     const grab = (c: unknown) =>
       Array.isArray(c) ? c.map((p) => String((p as Json)["text"] ?? "")).join("").trim() : "";

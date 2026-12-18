@@ -10,6 +10,7 @@
  * ★ 按 conversationId 分文件，多个联系人/会话各自一份，互不覆盖。
  */
 
+import { logWarn } from "./log.ts";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -231,7 +232,8 @@ export function loadChatState(memoryDir: string, conversationId: string, now: Da
         : [],
     };
     return tickChatState(state, now);
-  } catch {
+  } catch (error) {
+    logWarn("chat-state/loadChatState", error);
     return fallback;
   }
 }
@@ -273,7 +275,8 @@ export function loadVirgoState(memoryDir: string, now: Date): VirgoState {
       lengthBias: clampLengthBias(parsed.lengthBias),
     };
     return tickVirgoState(state, now);
-  } catch {
+  } catch (error) {
+    logWarn("chat-state/loadVirgoState", error);
     return fallback;
   }
 }

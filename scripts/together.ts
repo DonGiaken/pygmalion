@@ -15,6 +15,7 @@
  */
 
 import { basename, dirname, join, resolve } from "node:path";
+import { logWarn } from "../src/log.ts";
 import { cpSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { createInterface } from "node:readline/promises";
 
@@ -28,7 +29,7 @@ function loadUser(path: string): string[] {
   for (const line of readFileSync(path, "utf8").split("\n")) {
     if (!line.trim()) continue;
     let obj: Json;
-    try { obj = JSON.parse(line) as Json; } catch { continue; }
+    try { obj = JSON.parse(line) as Json; } catch (error) { logWarn("together", error); continue; }
     if (obj["type"] !== "user/message") continue;
     const c = (obj["data"] as Json | undefined)?.["content"];
     const t = Array.isArray(c) ? c.map((p) => String((p as Json)["text"] ?? "")).join("").trim() : "";
@@ -104,7 +105,8 @@ async function main(): Promise<void> {
     let line = "";
     try {
       line = (await rl.question("你：")).trim();
-    } catch {
+    } catch (error) {
+          logWarn("together", error);
       break;
     }
     if (line === "/quit") break;

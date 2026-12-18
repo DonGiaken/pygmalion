@@ -40,8 +40,6 @@ function looksSubjectless(text: string): boolean {
   return true;
 }
 
-const log = (s: string) => { if (!JSON_ONLY) console.log(s); };
-
 // ---------------------------------------------------------------- 聊天记录
 
 const chatDbPath = chatlogPath();

@@ -9,6 +9,7 @@
  * 再恢复本地文件。仅复制文件不会恢复远端记忆；本脚本不实现或触发恢复。
  */
 import { createHash, randomUUID } from "node:crypto";
+import { logWarn } from "../src/log.ts";
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -141,7 +142,7 @@ async function main(): Promise<void> {
       const manifest = JSON.parse(readFileSync(join(path, "manifest.json"), "utf8")) as Record<string, unknown>;
       return manifest["format"] === "pygmalion.data-backup" && manifest["version"] === 2 && manifest["complete"] === true
         && manifest["persona"] === persona;
-    } catch { return false; }
+    } catch (error) { logWarn("data-backup", error); return false; }
   }).sort().reverse();
   for (const name of completed.slice(keep)) {
     const target = resolve(canonicalBackups, name);

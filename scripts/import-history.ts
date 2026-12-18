@@ -18,6 +18,7 @@
  */
 
 import { createHash } from "node:crypto";
+import { logWarn } from "../src/log.ts";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 
@@ -57,7 +58,8 @@ for (const line of readFileSync(historyPath, "utf8").split("\n")) {
         typeof parsed.content === "string" && typeof parsed.at === "string") {
       turns.push(parsed as Turn);
     }
-  } catch {
+  } catch (error) {
+          logWarn("import-history", error);
     /* 坏行跳过 */
   }
 }

@@ -8,6 +8,7 @@
  * 身份：使用事件里的 author.id（QQ 官方 OpenID，稳定），不是真实 QQ 号。
  */
 
+import { logWarn } from "./log.ts";
 import { Bot, ReceiverMode, type GroupMessageEvent, type PrivateMessageEvent } from "qq-official-bot";
 
 export type QqGroupReplyMode = "at" | "all";
@@ -170,7 +171,8 @@ export function startQqBridge(options: QqBridgeOptions): QqBridgeRuntime {
     async stop(): Promise<void> {
       try {
         await bot.stop();
-      } catch {
+      } catch (error) {
+        logWarn("qq-bridge/stop", error);
         /* 关闭时连接可能已经断了 */
       }
     },

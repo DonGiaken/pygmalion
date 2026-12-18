@@ -11,6 +11,7 @@
 import { Surreal, createRemoteEngines } from "surrealdb";
 import { isTestMode } from "../paths.ts";
 import { traceEvent } from "../llm.ts";
+import { errorSummary, logError, logWarn } from "../log.ts";
 import {
   MEMORY_TABLES, MemoryConflictError, isId, isObject,
   memoryStoreId, testMemoryRepository,
@@ -29,16 +30,9 @@ export class SurrealMemoryError extends Error {
 }
 function fail(code: SurrealMemoryErrorCode, message: string): never { throw new SurrealMemoryError(code, message); }
 
-function safeErrorSummary(error: unknown): string {
-  let message = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
-  // Never echo credentials embedded in a URL, even if the transport includes it.
-  message = message.replace(/(https?:\/\/)[^\s/@:]+:[^\s/@]+@/gi, "$1<redacted>@");
-  return message.length > 300 ? `${message.slice(0, 300)}…` : message;
-}
-
 function reportMemoryFailure(stage: string, error: unknown): void {
-  const message = safeErrorSummary(error);
-  console.error(`[memory] SurrealDB ${stage} failed: ${message}`);
+  const message = errorSummary(error);
+  logError(`memory/SurrealDB/${stage}`, error);
   traceEvent("surreal-memory-error", { stage, error: message });
 }
 
@@ -145,7 +139,7 @@ export class SurrealMemoryRepository implements MemoryRepository {
           this.#db = db;
           return db;
         } catch (error: unknown) {
-          try { await db.close(); } catch { /* best effort */ }
+          try { await db.close(); } catch (error) { logWarn("memory/surreal/close", error); }
           reportMemoryFailure(`connect/${stage}`, error);
           fail("unavailable", `SurrealDB connect/${stage} failed.`);
         }

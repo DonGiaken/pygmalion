@@ -10,13 +10,14 @@
  *   每人一份 behavior.json。采样器复用 expression.ts 的启发式与 verbosity 漂移。
  */
 
+import { logWarn } from "./log.ts";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { driftVerbosity, looksLikeQuestion, looksNegative } from "./expression.ts";
 import { personaDir } from "./paths.ts";
 import { loadBehaviorFromRegistry } from "./registry.ts";
-import type { Affect, PersonaConfig } from "./types.ts";
+import type { Affect } from "./types.ts";
 
 // ---------------------------------------------------------------- 类型
 
@@ -198,7 +199,8 @@ export function loadBehavior(personaDir: string): BehaviorSpec {
   if (!existsSync(path)) return defaultBehavior();
   try {
     return JSON.parse(readFileSync(path, "utf8")) as BehaviorSpec;
-  } catch {
+  } catch (error) {
+    logWarn("behavior/loadBehavior", error);
     // 文件坏了也不该让人格无法启动
     return defaultBehavior();
   }

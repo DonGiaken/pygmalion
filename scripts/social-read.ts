@@ -13,8 +13,9 @@
  */
 
 import { chat, readLlmConfig } from "../src/llm.ts";
+import { logWarn } from "../src/log.ts";
 import { addImpression, loadImpressions, prune, saveImpressions } from "../src/impression.ts";
-import { fetchBilibili, fetchBilibiliComments, fetchExternal, type SourceName } from "../src/social.ts";
+import { fetchBilibiliComments, fetchExternal, type SourceName } from "../src/social.ts";
 import { personaMemoryDir } from "../src/paths.ts";
 import { resolveDefaultPersonaId } from "../src/registry.ts";
 
@@ -67,7 +68,8 @@ async function main(): Promise<void> {
   if (source === "bilibili" && top?.oid) {
     try {
       comments = await fetchBilibiliComments(top.oid, 6);
-    } catch {
+    } catch (error) {
+          logWarn("social-read", error);
       /* 取不到评论也能继续 */
     }
   }
@@ -94,7 +96,8 @@ async function main(): Promise<void> {
   try {
     const m = raw.match(/\[[\s\S]*\]/);
     parsed = m ? (JSON.parse(m[0]) as typeof parsed) : [];
-  } catch {
+  } catch (error) {
+          logWarn("social-read", error);
     parsed = [];
   }
 

@@ -32,7 +32,6 @@ import {
   ensureHostContact,
   findGroupConversation,
   getContact,
-  getHostContact,
   getWebAccountByContact,
   getWebAccountById,
   getWebAccountByUsername,
@@ -62,6 +61,7 @@ import { cosine } from "./embed.ts";
 import { browseOnce, shouldBrowse } from "./life.ts";
 import { loadPersona } from "./prompt.ts";
 import { PROJECT_ROOT, dataRoot, personaDir, personaMemoryDir } from "./paths.ts";
+import { logError, logWarn } from "./log.ts";
 import {
   getPersonaRecord,
   listPersonas,
@@ -104,9 +104,9 @@ const requestScope = new AsyncLocalStorage<{ identity: RequestIdentity | null }>
 //   否则容器会陷入“崩溃→重启→重新加载整库→再崩溃”的循环，低内存机器很容易被拖死。
 //   只记录错误并继续运行；数据库写入失败会在具体请求/轮询结果中明确体现。
 function handleProcessFailure(message: string, event: string): void {
-  // 兜底处理自身绝不能再抛异常，否则仍会把进程带崩。
-  try { reportProblem(`${event}（进程继续运行）：${message}`); } catch { /* ignore */ }
-  try { traceEvent(event, { message }); } catch { /* ignore */ }
+  // 兜底处理自身绝不能再抛异常，否则仍会把进程带崩；但失败必须留痕。
+  try { reportProblem(`${event}（进程继续运行）：${message}`); } catch (error) { logError("server/processFailure/report", error); }
+  try { traceEvent(event, { message }); } catch (error) { logError("server/processFailure/trace", error); }
 }
 process.on("unhandledRejection", (reason) => {
   handleProcessFailure(reason instanceof Error ? reason.message : String(reason), "后台异步错误");
@@ -494,7 +494,7 @@ async function respondAsQq(s: Session, incoming: QqIncoming): Promise<string[]> 
   });
   for (const message of messages) s.logAgentMessage(message);
   if (messages.length > 0) {
-    void s.flush().catch((error) => reportProblem(`QQ 后台记忆写入失败：${(error as Error).message}`));
+    void s.flush().catch((error) => { logError("server/qq-flush", error); reportProblem(`QQ 后台记忆写入失败：${(error as Error).message}`); });
   }
   return messages;
 }
@@ -567,7 +567,8 @@ function personaDetails(rec: {
   let cfg: Record<string, unknown> = {};
   try {
     cfg = JSON.parse(rec.configJson) as Record<string, unknown>;
-  } catch {
+  } catch (error) {
+    logWarn("server/persona-config", error);
     /* 坏配置给空 */
   }
   const traits = (cfg.traits ?? {}) as Record<string, unknown>;
@@ -693,7 +694,7 @@ async function pushMessages(messages: string[], sender: Session): Promise<void> 
 
   // 记忆抽取在后台跑；等它结束再让状态可查，
   // 否则界面上"她记得的事"要刷新页面才更新。
-  void sender.flush().catch(() => reportProblem("后台记忆写入失败或未确认，请检查 SurrealDB；不能视为已经记住"));
+  void sender.flush().catch((error) => { logError("server/sender-flush", error); reportProblem("后台记忆写入失败或未确认，请检查 SurrealDB；不能视为已经记住"); });
 }
 
 async function handleSend(req: IncomingMessage, res: ServerResponse): Promise<void> {
@@ -732,7 +733,8 @@ async function handleSend(req: IncomingMessage, res: ServerResponse): Promise<vo
       if (parsed) image = parsed;
       else imageInvalid = true;
     }
-  } catch {
+  } catch (error) {
+    logWarn("server/request-body", error);
     json(res, 400, { error: "请求体不是合法 JSON" });
     return;
   }
@@ -1028,7 +1030,8 @@ function loadCorpus(): string[] {
         ? c.map((x) => String((x as Record<string, unknown>)["text"] ?? "")).join("").trim()
         : "";
       if (t && !t.startsWith("Current runtime context")) out.push(t);
-    } catch {
+    } catch (error) {
+      logWarn("server/qq-message-parse", error);
       /* 跳过坏行 */
     }
   }
@@ -1092,6 +1095,7 @@ const lastUserTypingAtByContact = new Map<string, number>();
 function reportProblem(message: string): void {
   lastProblem = { message, at: Date.now() };
   console.error(`[pygmalion] 出错：${message}`);
+  logError("server/problem", new Error(message));
 }
 
 /** 每个联系人最近那句话（用于判断"是不是还没说完"）。 */
@@ -1392,7 +1396,8 @@ document.getElementById("f").addEventListener("submit", async (e) => {
     });
     if (r.ok) { location.href = "./"; return; }
     err.textContent = "用户名或密码不对";
-  } catch {
+  } catch (error) {
+    logWarn("server/login-ui", error);
     err.textContent = "连不上服务器";
   }
   b.disabled = false;
@@ -1444,7 +1449,8 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       const body = JSON.parse(raw) as { user?: unknown; password?: unknown };
       user = String(body.user ?? "");
       password = String(body.password ?? "");
-    } catch {
+    } catch (error) {
+      logWarn("server/request-body", error);
       json(res, 400, { error: "请求体不是合法 JSON" });
       return;
     }
@@ -1580,7 +1586,8 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       try {
         const body = JSON.parse(await readBody(req)) as { messageId?: unknown };
         messageId = typeof body.messageId === "string" ? body.messageId.trim() : "";
-      } catch {
+      } catch (error) {
+        logWarn("server/request-body", error);
         json(res, 400, { error: "请求体不是合法 JSON" });
         return;
       }
@@ -1618,7 +1625,8 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
                 `data:image/png;base64,${out.b64}`,
               );
               if (vGen) fidelity = Math.max(0, cosine(vImage, vGen));
-            } catch {
+            } catch (error) {
+              logWarn("server/image-fidelity", error);
               fidelity = null;
             }
           }
@@ -1696,7 +1704,8 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
           json(res, 400, { error: "缺 messageId 或 image" });
           return;
         }
-      } catch {
+      } catch (error) {
+        logWarn("server/request-body", error);
         json(res, 400, { error: "请求体不是合法 JSON" });
         return;
       }
@@ -1853,7 +1862,8 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     let body: Record<string, unknown> = {};
     try {
       body = JSON.parse(await readBody(req)) as Record<string, unknown>;
-    } catch {
+    } catch (error) {
+      logWarn("server/request-body", error);
       json(res, 400, { error: "请求体不是合法 JSON" });
       return;
     }
@@ -1900,7 +1910,8 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     let body: Record<string, unknown> = {};
     try {
       body = JSON.parse(await readBody(req)) as Record<string, unknown>;
-    } catch {
+    } catch (error) {
+      logWarn("server/request-body", error);
       json(res, 400, { error: "请求体不是合法 JSON" });
       return;
     }
@@ -1940,7 +1951,8 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     let body: Record<string, unknown> = {};
     try {
       body = JSON.parse(await readBody(req)) as Record<string, unknown>;
-    } catch {
+    } catch (error) {
+      logWarn("server/request-body", error);
       json(res, 400, { error: "请求体不是合法 JSON" });
       return;
     }
@@ -1966,7 +1978,8 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     let body: Record<string, unknown> = {};
     try {
       body = JSON.parse(await readBody(req)) as Record<string, unknown>;
-    } catch {
+    } catch (error) {
+      logWarn("server/request-body", error);
       json(res, 400, { error: "请求体不是合法 JSON" });
       return;
     }
@@ -2007,7 +2020,8 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       let name = "";
       try {
         name = String((JSON.parse(raw) as { name?: unknown }).name ?? "").trim().slice(0, 32);
-      } catch {
+      } catch (error) {
+        logWarn("server/request-body", error);
         json(res, 400, { error: "请求体不是合法 JSON" });
         return;
       }
@@ -2034,6 +2048,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
         console.log(`[pygmalion] 像「${currentAvatar.name}」新增人格 ${id}（记忆连贯）`);
         json(res, 200, { ok: true, persona: personaDetails(getPersonaRecord(id)!) });
       } catch (error) {
+        logError("server/api", error);
         json(res, 400, { error: (error as Error).message });
       }
     })();
@@ -2048,7 +2063,8 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       let body: Record<string, unknown> = {};
       try {
         body = JSON.parse(raw) as Record<string, unknown>;
-      } catch {
+      } catch (error) {
+        logWarn("server/request-body", error);
         json(res, 400, { error: "请求体不是合法 JSON" });
         return;
       }
@@ -2136,6 +2152,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
         }
         json(res, 200, { ok: true, persona: personaDetails(getPersonaRecord(id)!) });
       } catch (error) {
+        logError("server/api", error);
         json(res, 400, { error: (error as Error).message });
       }
     })();
@@ -2151,7 +2168,8 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       let body: Record<string, unknown> = {};
       try {
         body = JSON.parse(raw) as Record<string, unknown>;
-      } catch {
+      } catch (error) {
+        logWarn("server/request-body", error);
         json(res, 400, { error: "请求体不是合法 JSON" });
         return;
       }
@@ -2224,6 +2242,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
         }
         json(res, 200, { ok: true, persona: personaDetails(getPersonaRecord(id)!) });
       } catch (error) {
+        logError("server/api", error);
         json(res, 400, { error: (error as Error).message });
       }
     })();
@@ -2237,7 +2256,8 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       let id = "";
       try {
         id = String((JSON.parse(raw) as { id?: unknown }).id ?? "").trim();
-      } catch {
+      } catch (error) {
+        logWarn("server/request-body", error);
         json(res, 400, { error: "请求体不是合法 JSON" });
         return;
       }
@@ -2246,6 +2266,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
         await sessionFor(id, currentAvatar.id).ready(); // 远端不可用不能假称预热成功
         json(res, 200, { ok: true, active: id });
       } catch (error) {
+        logError("server/api", error);
         json(res, 404, { error: (error as Error).message });
       }
     })();
@@ -2263,7 +2284,8 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       let id = "";
       try {
         id = String((JSON.parse(raw) as { id?: unknown }).id ?? "");
-      } catch {
+      } catch (error) {
+        logWarn("server/request-body", error);
         json(res, 400, { error: "请求体不是合法 JSON" });
         return;
       }
@@ -2319,7 +2341,8 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
         const body = JSON.parse(raw) as { avatarId?: unknown; personaId?: unknown };
         avatarId = typeof body.avatarId === "string" ? body.avatarId.trim() : "";
         personaId = typeof body.personaId === "string" ? body.personaId.trim() : "";
-      } catch {
+      } catch (error) {
+        logWarn("server/request-body", error);
         json(res, 400, { error: "请求体不是合法 JSON" });
         return;
       }
@@ -2341,6 +2364,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
         console.log(`[pygmalion] 切换到像「${fresh.name}」的人格 ${targetPersona}`);
         json(res, 200, { ok: true, avatarId: targetAvatarId, personaId: targetPersona });
       } catch (error) {
+        logError("server/api", error);
         json(res, 404, { error: (error as Error).message });
       }
     })();
@@ -2354,7 +2378,8 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       let name = "";
       try {
         name = String((JSON.parse(raw) as { name?: unknown }).name ?? "").trim().slice(0, 32);
-      } catch {
+      } catch (error) {
+        logWarn("server/request-body", error);
         json(res, 400, { error: "请求体不是合法 JSON" });
         return;
       }
@@ -2390,6 +2415,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
         console.log(`[pygmalion] 新建像「${name}」（${id}）：人格与记忆全新独立`);
         json(res, 200, { ok: true, avatarId: id, personaId: id, displayName: config.displayName ?? id });
       } catch (error) {
+        logError("server/api", error);
         json(res, 400, { error: (error as Error).message });
       }
     })();
@@ -2403,7 +2429,8 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       let personaId = "";
       try {
         personaId = String((JSON.parse(raw) as { personaId?: unknown }).personaId ?? "").trim();
-      } catch {
+      } catch (error) {
+        logWarn("server/request-body", error);
         json(res, 400, { error: "请求体不是合法 JSON" });
         return;
       }
@@ -2578,7 +2605,8 @@ for (const signal of ["SIGINT", "SIGTERM"] as const) {
         clearTimeout(deadline);
         console.log(`[pygmalion] 已保存。共 ${sessions.size} 个会话。`);
         process.exit(0);
-      } catch {
+      } catch (error) {
+        logError("server/shutdown", error);
         console.error("[pygmalion] 退出时未能确认持久化，不能确认全部已保存。");
         process.exit(1);
       }

@@ -8,7 +8,6 @@
  */
 
 import { mkdirSync } from "node:fs";
-import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 
 import {
@@ -24,6 +23,7 @@ import { assertNotRealData } from "./paths.ts";
 import type { Fact } from "./types.ts";
 import { MemoryGraph, memoryIdentity } from "./memory/graph.ts";
 import { createMemoryRepository } from "./memory/surreal.ts";
+import { logError, logWarn } from "./log.ts";
 import { MemoryConflictError, sameMemoryValue, type MemoryRepository, type MemoryRecord, type MemorySnapshot, type MemoryChange } from "./memory/repository.ts";
 import type { MemoryActivation, MemoryBinding, MemoryLink, MemoryTrace, MemoryWriteContext, RecallOptions } from "./memory/model.ts";
 export type { MemoryWriteContext, RecallOptions } from "./memory/model.ts";
@@ -266,10 +266,6 @@ export class MemoryStore {
     this.repository = repository ?? createMemoryRepository(dir);
   }
 
-  private path(name: string): string {
-    return join(this.dir, name);
-  }
-
   /** Pure reads use the last acknowledged snapshot; only async boundaries talk to storage. */
   private assertLoaded(): void {
     if (!this.loaded) throw new Error("MemoryStore.load() must be awaited before use");
@@ -381,7 +377,7 @@ export class MemoryStore {
         revision = await this.repository.commit({ expectedRevision: this.revision, operationId: randomUUID(), changes });
       } catch (error) {
         if (error instanceof MemoryConflictError) {
-          try { await this.reload(); } catch { this.writeBlocked = true; }
+          try { await this.reload(); } catch (error) { logError("memory/conflict-reload", error); this.writeBlocked = true; }
         } else {
           // Transport rejection may mean a committed transaction with a lost ACK. No blind retry.
           this.writeBlocked = true;
@@ -770,7 +766,8 @@ export class MemoryStore {
             const m = JSON.parse(row.meta) as Record<string, unknown>;
             if (Array.isArray(m["box"])) box = m["box"].map(Number);
             if (typeof m["weight"] === "number") weight = m["weight"];
-          } catch {
+          } catch (error) {
+            logWarn("memory/image-meta", error);
             /* 坏 meta 忽略 */
           }
         }
@@ -780,7 +777,8 @@ export class MemoryStore {
     if (main?.meta) {
       try {
         meta = JSON.parse(main.meta) as Record<string, unknown>;
-      } catch {
+      } catch (error) {
+        logWarn("memory/main-meta", error);
         meta = null;
       }
     }
@@ -795,7 +793,8 @@ export class MemoryStore {
       try {
         const meta = JSON.parse(row.meta) as Record<string, unknown>;
         if (meta["chatMessageId"] === messageId) return row.id;
-      } catch {
+      } catch (error) {
+        logWarn("memory/findImageByMessageId", error);
         /* 坏 meta 跳过 */
       }
     }
@@ -1259,7 +1258,8 @@ export class MemoryStore {
     try {
       const [vec] = await this.embedder.embed([text]);
       remember(vec ?? null);
-    } catch {
+    } catch (error) {
+      logWarn("memory/prepareQuery", error);
       // 云端失败不阻塞聊天：这一轮降级为 Jaccard
       remember(null);
     }
@@ -1341,7 +1341,7 @@ export class MemoryStore {
         try {
           const parsed = JSON.parse(row.meta) as unknown;
           if (parsed && typeof parsed === "object") meta = parsed as Record<string, unknown>;
-        } catch { /* malformed non-message rows are ignored */ }
+        } catch (error) { logWarn("memory/recallMessages-meta", error); /* malformed non-message rows are ignored */ }
       }
       const rawText = meta && typeof meta["rawText"] === "string" ? meta["rawText"] : "";
       if (!rawText) continue;
@@ -1489,7 +1489,10 @@ export class MemoryStore {
     if (!ids.length) return;
     // Always handle background rejection immediately. flushEmbeddings surfaces it to the owner.
     this.embedChain = this.embedChain.then(() => this.embedIds([...ids])).catch((error: unknown) => {
-      this.embeddingError ??= error;
+      if (!this.embeddingError) {
+        this.embeddingError = error;
+        logWarn("memory/embedChain", error);
+      }
     });
   }
 
@@ -1503,7 +1506,8 @@ export class MemoryStore {
       let vectors: Float32Array[];
       try {
         vectors = await this.embedder.embed(batch.map((row) => row.text));
-      } catch {
+      } catch (error) {
+        logWarn("memory/embedIds", error);
         // Encoder outages preserve lexical recall. Repository failures below are not swallowed.
         continue;
       }

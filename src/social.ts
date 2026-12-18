@@ -141,14 +141,11 @@ export function parseXTimeline(json: unknown, limit = 8): ExternalItem[] {
   };
 
   const tweets = parsed.globalObjects?.tweets ?? {};
-  const users = parsed.globalObjects?.users ?? {};
-
   const rows: Array<ExternalItem & { fav: number }> = [];
   for (const t of Object.values(tweets)) {
     const text = String(t["text"] ?? "").replace(/\s+/g, " ").trim();
     // 转推不算"她看到的新东西"
     if (!text || text.startsWith("RT @")) continue;
-    const u = users[String(t["user_id_str"] ?? "")] ?? {};
     rows.push({
       title: text.slice(0, 90),
       source: "x",

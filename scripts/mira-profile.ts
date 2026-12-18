@@ -12,6 +12,7 @@
  */
 
 import { readFileSync, writeFileSync } from "node:fs";
+import { logWarn } from "../src/log.ts";
 
 import { extractStyle, formatStyleReport, type StyledMessage } from "../src/style.ts";
 
@@ -82,7 +83,8 @@ function main(): void {
     let obj: Json;
     try {
       obj = JSON.parse(line) as Json;
-    } catch {
+    } catch (error) {
+          logWarn("mira-profile", error);
       continue;
     }
     const role = roleOf(obj);

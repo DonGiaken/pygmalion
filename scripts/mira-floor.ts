@@ -15,6 +15,7 @@
  */
 
 import { readFileSync } from "node:fs";
+import { logWarn } from "../src/log.ts";
 
 import { chat, readLlmConfig } from "../src/llm.ts";
 
@@ -34,7 +35,8 @@ function load(path: string): Corpus {
     let obj: Json;
     try {
       obj = JSON.parse(line) as Json;
-    } catch {
+    } catch (error) {
+          logWarn("mira-floor", error);
       continue;
     }
     const data = obj["data"] as Json | undefined;

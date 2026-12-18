@@ -22,6 +22,7 @@
  * NOT a claim of constant-memory rebuild overall. No content is printed.
  */
 import { resolve } from "node:path";
+import { logWarn } from "../src/log.ts";
 import { pathToFileURL } from "node:url";
 import { ChatRebuildReader, MIRROR_CONVERSATION_ID, type RebuildMessage } from "../src/chatlog/rebuild-reader.ts";
 import { chatlogPath, personaMemoryDir } from "../src/paths.ts";
@@ -100,7 +101,8 @@ export async function replayMessages(
       }
       summary.completed++;
       log(`  #${message.seq} 完成 ${summary.completed}/${planned} · 新增 ${summary.created} · 已有 ${summary.deduplicated} · 评分回退 ${summary.ratingFallbacks}`);
-    } catch {
+    } catch (error) {
+          logWarn("data-rebuild", error);
       // Upstream exceptions may contain message text, HTTP bodies or credentials.
       throw new RebuildCliError(`#${message.seq} 持久化/处理失败，立即停止，未跳过后续消息。修复后原命令重跑；已持久化消息按同一 ID 去重。`);
     }

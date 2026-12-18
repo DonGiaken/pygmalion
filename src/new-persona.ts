@@ -9,6 +9,7 @@
  *   重测问卷只改变"推荐"，不改变她。
  */
 
+import { logWarn } from "./log.ts";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
@@ -55,7 +56,8 @@ function main(): void {
         config.createdAt = previous.createdAt;
         console.log(`（保留原出生时间 ${previous.createdAt}）`);
       }
-    } catch {
+    } catch (error) {
+      logWarn("new-persona/previous-config", error);
       /* 旧文件坏了就忽略 */
     }
   }

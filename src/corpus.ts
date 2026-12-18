@@ -13,6 +13,7 @@
  */
 
 import { readFileSync } from "node:fs";
+import { logWarn } from "./log.ts";
 
 type Json = Record<string, unknown>;
 
@@ -92,7 +93,8 @@ export function parseCorpusLines(raw: string): CorpusMessage[] {
     let obj: Json;
     try {
       obj = JSON.parse(line) as Json;
-    } catch {
+    } catch (error) {
+      logWarn("corpus/parseCorpusLines", error);
       continue;
     }
     const role = roleOf(obj);
@@ -110,7 +112,8 @@ export function parseCorpusFile(path: string): CorpusMessage[] {
   let raw: string;
   try {
     raw = readFileSync(path, "utf8");
-  } catch {
+  } catch (error) {
+    logWarn("corpus/parseCorpusFile", error);
     return [];
   }
   return parseCorpusLines(raw);

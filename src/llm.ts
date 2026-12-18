@@ -67,6 +67,7 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 
 import { dataRoot } from "./paths.ts";
+import { logWarn } from "./log.ts";
 
 /**
  * 解析 .env 文件（KEY=VALUE，去掉注释和引号）。
@@ -91,7 +92,8 @@ function readEnvFile(path: string): Record<string, string> {
       }
       out[t.slice(0, eq).trim()] = v;
     }
-  } catch {
+  } catch (error) {
+    logWarn("llm/readEnvFile", error);
     /* 读不到就算了 */
   }
   return out;
@@ -124,7 +126,8 @@ function traceOn(): boolean {
   if (traceByEnv) return true;
   try {
     return existsSync(TRACE_FLAG_PATH);
-  } catch {
+  } catch (error) {
+    logWarn("llm/traceFlag", error);
     return false;
   }
 }
@@ -236,7 +239,7 @@ export async function chat(
   });
 
   if (!response.ok) {
-    const errBody = await response.text().catch(() => "");
+    const errBody = await response.text().catch((error) => { logWarn("llm/errorBody", error); return ""; });
     traceLine({
       event: "err",
       seq,
@@ -317,7 +320,7 @@ export async function chatWithTools(
   });
 
   if (!response.ok) {
-    const errBody = await response.text().catch(() => "");
+    const errBody = await response.text().catch((error) => { logWarn("llm/errorBody", error); return ""; });
     traceLine({
       event: "err",
       seq,
@@ -397,7 +400,7 @@ export async function chatVision(config: LlmConfig, dataUrl: string): Promise<st
   });
 
   if (!response.ok) {
-    const errBody = await response.text().catch(() => "");
+    const errBody = await response.text().catch((error) => { logWarn("llm/errorBody", error); return ""; });
     traceLine({
       event: "err",
       seq,

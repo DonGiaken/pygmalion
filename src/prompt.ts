@@ -15,10 +15,10 @@
  *   故人格块独立、只读，不参与任何运行时改写。
  */
 
+import { logWarn } from "./log.ts";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 
-import { describeAffect } from "./affect.ts";
 import {
   activeTopic,
   activeTopicQuery,
@@ -30,7 +30,7 @@ import {
 import { daysSince, type MemoryStore } from "./memory.ts";
 import { PROJECT_ROOT, personaDir } from "./paths.ts";
 import { getPersonaRecord, syncPersonaFromDisk } from "./registry.ts";
-import { describeEnergy, energyAt } from "./state.ts";
+import { energyAt } from "./state.ts";
 import { tzParts } from "./tz.ts";
 import type { Affect, Fact, PersonaConfig } from "./types.ts";
 
@@ -117,7 +117,8 @@ export function loadPersona(personaId: string): LoadedPersona {
         config: JSON.parse(rec.configJson) as PersonaConfig,
         personaText: rec.personaMd,
       };
-    } catch {
+    } catch (error) {
+      logWarn("prompt/loadPersona-registry", error);
       // 库里内容坏了 → 走文件兜底
     }
   }

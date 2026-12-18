@@ -15,6 +15,7 @@
  * 零新依赖：纯 node fetch + 现有 LLM 客户端，直接跑在服务进程内。
  */
 
+import { logWarn } from "./log.ts";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
@@ -56,7 +57,8 @@ function loadLife(dir: string): LifeState {
           ? parsed.lastBrowseAt
           : null,
     };
-  } catch {
+  } catch (error) {
+    logWarn("life/loadLifeState", error);
     return { lastBrowseAt: null };
   }
 }

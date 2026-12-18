@@ -11,6 +11,7 @@
  *   - 退缩：用户冷淡时她的主动会后退（docs/spec-subject.md §5.3）
  */
 
+import { logWarn } from "./log.ts";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 
@@ -75,7 +76,8 @@ export function loadGlobalAffect(path: string, moodBaseline: number): GlobalAffe
       ...(Number.isFinite(parsed.moodBaseline) ? { moodBaseline: parsed.moodBaseline! } : {}),
       ...(typeof parsed.updatedAt === "string" ? { updatedAt: parsed.updatedAt } : {}),
     };
-  } catch {
+  } catch (error) {
+    logWarn("affect/loadGlobalAffect", error);
     return defaultGlobalAffect(moodBaseline);
   }
 }
@@ -94,7 +96,8 @@ export function loadAffect(path: string, moodBaseline: number): Affect {
   try {
     const parsed = JSON.parse(readFileSync(path, "utf8")) as Partial<Affect>;
     return { ...defaultAffect(moodBaseline), ...parsed };
-  } catch {
+  } catch (error) {
+    logWarn("affect/loadAffect", error);
     // 坏了就重来，不要让一个坏文件卡死她
     return defaultAffect(moodBaseline);
   }

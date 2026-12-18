@@ -3,6 +3,7 @@
  * 全部使用临时数据根 / 合成消息，不读取真实数据。
  */
 import assert from "node:assert/strict";
+import { logWarn } from "../src/log.ts";
 import { cpSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -25,8 +26,6 @@ try {
   const { ChatLog } = await import("../src/chatlog/index.ts");
   const {
     avatarContact,
-    bindChannelAccount,
-    channelAccountContact,
     contactForParticipant,
     ensureGuestContact,
     ensureHostContact,
@@ -37,8 +36,6 @@ try {
     getWebAccountById,
     getWebAccountByUsername,
     loadRelationState,
-    findGroupConversation,
-    saveGroupConversation,
     resetContactsForTest,
     setWebAccountDisabled,
     setWebAccountPassword,
@@ -198,7 +195,7 @@ try {
   log.close();
   console.log("PASS: multi-contact host/guest isolation");
 } finally {
-  try { resetContacts?.(); } catch { /* ignore */ }
+  try { resetContacts?.(); } catch (error) { logWarn("test-multi-contact", error); /* ignore */ }
   for (const [key, value] of oldEnv) {
     if (value === undefined) delete process.env[key];
     else process.env[key] = value;
