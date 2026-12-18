@@ -40,6 +40,7 @@ export function memoryPhysicalTable(table: MemoryTable): string { return MEMORY_
 
 const NS = "pygmalion";
 const DB = "memory";
+const QUERY_TIMEOUT_MS = 15_000;
 
 export interface RemoteSurrealOptions {
   storeId: string;
@@ -52,13 +53,13 @@ export interface RemoteSurrealOptions {
 
 async function loadSnapshot(db: Surreal, storeId: string): Promise<MemorySnapshot> {
   const [owners] = await db.query(
-    `SELECT data FROM ${MEMORY_PREFIX}owner WHERE storeId = $sid;`, { sid: storeId }).collect();
+    `SELECT data FROM ${MEMORY_PREFIX}owner WHERE storeId = $sid;`, { sid: storeId }).requestTimeout(QUERY_TIMEOUT_MS).collect();
   const owner = Array.isArray(owners) ? (owners[0] as { data?: unknown } | undefined) : undefined;
   const revision = owner && isObject(owner.data) ? Number((owner.data as Record<string, unknown>).revision ?? 0) : 0;
   const records: MemoryRecord[] = [];
   for (const table of MEMORY_TABLES) {
     const [rows] = await db.query(
-      `SELECT sourceId, data FROM ${memoryPhysicalTable(table)} WHERE storeId = $sid;`, { sid: storeId }).collect();
+      `SELECT sourceId, data FROM ${memoryPhysicalTable(table)} WHERE storeId = $sid;`, { sid: storeId }).requestTimeout(QUERY_TIMEOUT_MS).collect();
     if (!Array.isArray(rows)) continue;
     for (const row of rows as Array<{ sourceId: string; data: Record<string, unknown> }>) {
       if (!isObject(row.data)) fail("schema", "SurrealDB memory record is missing nested data.");
@@ -70,7 +71,7 @@ async function loadSnapshot(db: Surreal, storeId: string): Promise<MemorySnapsho
 
 async function readRevision(db: Surreal, storeId: string): Promise<number> {
   const [owners] = await db.query(
-    `SELECT data FROM ${MEMORY_PREFIX}owner WHERE storeId = $sid;`, { sid: storeId }).collect();
+    `SELECT data FROM ${MEMORY_PREFIX}owner WHERE storeId = $sid;`, { sid: storeId }).requestTimeout(QUERY_TIMEOUT_MS).collect();
   const owner = Array.isArray(owners) ? (owners[0] as { data?: unknown } | undefined) : undefined;
   return owner && isObject(owner.data) ? Number((owner.data as Record<string, unknown>).revision ?? 0) : 0;
 }
@@ -81,16 +82,16 @@ async function commitChanges(db: Surreal, storeId: string, input: MemoryCommit):
       const table = memoryPhysicalTable(change.table);
       if (change.data === null) {
         await db.query(`DELETE ${table} WHERE storeId = $sid AND sourceId = $id;`,
-          { sid: storeId, id: change.id }).collect();
+          { sid: storeId, id: change.id }).requestTimeout(QUERY_TIMEOUT_MS).collect();
       } else {
         await db.query(
           `UPSERT ${table} CONTENT { storeId: $sid, sourceId: $id, data: $data } WHERE storeId = $sid AND sourceId = $id;`,
-          { sid: storeId, id: change.id, data: change.data }).collect();
+          { sid: storeId, id: change.id, data: change.data }).requestTimeout(QUERY_TIMEOUT_MS).collect();
       }
     }
     await db.query(
       `UPSERT ${MEMORY_PREFIX}owner CONTENT { storeId: $sid, data: { revision: $rev } } WHERE storeId = $sid;`,
-      { sid: storeId, rev: input.expectedRevision + 1 }).collect();
+      { sid: storeId, rev: input.expectedRevision + 1 }).requestTimeout(QUERY_TIMEOUT_MS).collect();
     return input.expectedRevision + 1;
   } catch (error: unknown) {
     if (error instanceof MemoryConflictError) throw error;
@@ -133,9 +134,9 @@ export class SurrealMemoryRepository implements MemoryRepository {
           stage = "schema";
           // Ensure the schema exists on a fresh namespace. Idempotent, once per connection.
           for (const table of MEMORY_TABLES) {
-            await db.query(`DEFINE TABLE IF NOT EXISTS ${memoryPhysicalTable(table)} SCHEMALESS;`).collect();
+            await db.query(`DEFINE TABLE IF NOT EXISTS ${memoryPhysicalTable(table)} SCHEMALESS;`).requestTimeout(QUERY_TIMEOUT_MS).collect();
           }
-          await db.query(`DEFINE TABLE IF NOT EXISTS ${MEMORY_PREFIX}owner SCHEMALESS;`).collect();
+          await db.query(`DEFINE TABLE IF NOT EXISTS ${MEMORY_PREFIX}owner SCHEMALESS;`).requestTimeout(QUERY_TIMEOUT_MS).collect();
           this.#db = db;
           return db;
         } catch (error: unknown) {
