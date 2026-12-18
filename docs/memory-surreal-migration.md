@@ -107,6 +107,51 @@ docker compose exec -T pygmalion \
   --persona=virgo --filter=名字 --limit=200 --full
 ```
 
+## 2.1 语义检索（recall）
+
+`recall` 工具现在按语义检索 **SurrealDB 里的原始聊天记忆**，不再搜索 SQLite 关键词。
+查询文本会用 `EMBED_MODEL` 生成查询向量，再对当前 scope 下的 `pyg_memory_v1_trace`
+原始消息做余弦检索；`beforeAt` 仍然保证不会翻到当前或未来轮次。没有可用查询向量时才
+退化为文本相似度。`recall` 只读，不会强化记忆或改写数据库。
+
+- 当前 `EMBED_MODEL` 必须是 Qwen3-VL-Embedding 才会使用 Qwen3-VL 向量；线上可查
+  `docker compose exec -T pygmalion sh -lc 'echo "$EMBED_MODEL"'`。
+- 文本记忆、图像记忆和 `recall` 查询共用同一个 embedding 空间。换模型后旧行的
+  `embeddingModel` 不同，应用会在加载/写入时自动补算；补算完成前旧行退化字面匹配。
+
+### 手动向量查询
+
+SurrealDB 自身不调用 embedding API；先取得和记忆同模型的查询向量，再在 SQL 里算余弦。
+在服务器上用应用的 `EMBED_*` 配置生成向量：
+
+```bash
+set -a; . ./.env; set +a
+curl -sS "$EMBED_BASE_URL/embeddings" \
+  -H "Authorization: Bearer $EMBED_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"'"$EMBED_MODEL"'","input":["他是不是说过自己失眠"]}' \
+  | python3 -c 'import sys,json; print(json.load(sys.stdin)["data"][0]["embedding"])'
+```
+
+把输出的数组粘贴到 `surreal sql`：
+
+```sql
+LET $q = [这里粘贴查询向量];
+
+SELECT sourceId, data.text, data.source, data.importance,
+       vector::similarity::cosine($q, data.embedding) AS score
+FROM pyg_memory_v1_trace
+WHERE storeId = 'personas/virgo/memory'
+  AND data.embedding != NULL
+  AND data.embeddingModel = 'Qwen/Qwen3-VL-Embedding-8B'
+  AND data.archivedAt = NULL
+ORDER BY score DESC
+LIMIT 20;
+```
+
+当前没有 HNSW 向量索引，这是全表扫描；对现有记忆规模足够。不同模型/维度的向量不能
+混用，查询前先用 `SELECT data.embeddingModel, count() ... GROUP BY` 确认实际模型。
+
 ## 3. 每条消息都记住，模型只评定强度
 
 实时对话与历史重建共用[消息记忆入口](<../src/conversation-memory.ts>)：

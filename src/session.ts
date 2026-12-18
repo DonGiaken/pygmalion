@@ -1336,9 +1336,9 @@ export class Session {
           case "recall": {
             const query = String(payload["query"] ?? "");
             this.onRecall?.(query);
-            ({ text } = runRecall(
-              this.chatlog,
-              this.chatlogConversationId,
+            ({ text } = await runRecall(
+              this.memory,
+              this.memoryScopeId,
               query,
               this.participantNames,
               this.clock(),

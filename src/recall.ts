@@ -1,55 +1,32 @@
 /**
  * 她的"去翻一下以前的聊天记录"。
  *
- * ★ 为什么必须是工具，而不是把历史塞进上下文：
- *   真人不会记得所有对话。他记得大概，需要时会**去找**：
- *   往回翻、按关键词想、找到之后再想起来。
- *   这个过程本身就是"像人"的一部分 —— 而且它让上下文保持有界。
- *
- * 窗口内的对话她直接看得到（HISTORY_REPLAY 条）；
- * 更早的必须主动查。查不到就是查不到，不许编。
+ * ★ 翻的是 SurrealDB 里的聊天原文记忆，走语义向量检索，不是 SQLite 关键词搜索。
+ *   当前窗口里的对话她直接看得到；更早的必须主动按"意思"回忆。
+ *   查询至少要用完整的意思（不必是消息里的原词），找到的节选仍带原始时间。
+ *   查不到就是查不到，不许编。
  */
 
-import type { ChatLog, Message } from "./chatlog/index.ts";
+import type { MemoryStore } from "./memory.ts";
 import type { ToolDef } from "./llm.ts";
 
-/**
- * 旧版清晰度权重工具（仅兼容已有调用/测试，不再过滤实际档案查询）。
- *
- * ★ 需求：和"多久以前"强相关 —— 这次对话里的、以及不久前的更容易记住，
- *   越久越容易忘。所以不复设条数上限，而是**按时间加权**：
- *   太旧的东西即使关键词命中，也可能只留下"有这么回事"的模糊感。
- *
- * 曲线：
- *   2 小时内（同一次对话）  → 权重 1.0
- *   之后按 5 天半衰期衰减
- *   超过约一个月（权重 < 0.03）→ 基本想不起来
- */
-const SESSION_WINDOW_HOURS = 2;
-const HALF_LIFE_DAYS = 5;
-/** 纯安全边界（避免极端情况下把整个库倒出来），不是产品规则 */
-const SAFETY_BOUND = 200;
-
-export function recencyWeight(ageMs: number): number {
-  const sessionMs = SESSION_WINDOW_HOURS * 3_600_000;
-  if (!Number.isFinite(ageMs) || ageMs <= sessionMs) return 1;
-  const days = (ageMs - sessionMs) / 86_400_000;
-  return Math.exp((-days * Math.LN2) / HALF_LIFE_DAYS);
-}
+/** 纯安全边界；一次 recall 最多返回多少条语义最相近的原文。 */
+const RECALL_LIMIT = 12;
 
 export const RECALL_TOOL: ToolDef = {
   type: "function",
   function: {
     name: "recall",
     description:
-      "翻找更早的聊天记录。只在你想确认某件以前说过的事时才用 —— " +
+      "按语义检索更早的聊天记忆（她保存的真实聊天原文）。只在你想确认某件以前说过的事时才用 —— " +
       "不记得就说不记得，不要凭印象编。当前窗口里的对话你本来就看得到，不需要查。",
     parameters: {
       type: "object",
       properties: {
         query: {
           type: "string",
-          description: "要找的关键词或短句，用你记得的那个词，比如「失眠」「面试」",
+          description:
+            "要检索的意思或问题，用完整短句描述即可，不要求复制原话。例如「他是不是说过自己失眠」或「他以前住哪里」",
         },
       },
       required: ["query"],
@@ -66,62 +43,56 @@ export interface RecallHit {
 }
 
 /**
- * 执行一次 recall。
+ * 执行一次语义 recall。
  *
- * 返回给她看的文本：只给**她当时说的话和对方说的话**，
- * 不带任何内部字段（id、会话 id 之类她不该知道的东西）。
+ * 只返回原始的聊天记录节选，不带内部字段（id、会话 id、向量等）。
+ * query 会通过当前 EMBED_MODEL 生成查询向量，并对同一 owner/scope 下的
+ * 原始消息做余弦检索；没有可用向量时才退化为文本相似度。
  *
- * beforeAt：只翻**这条用户消息之前**的记录。
- * ★ 排队模式下用户消息"到达即写库"，她还在回上一条时你新发的消息已经进库了。
- *   如果不设截止，这一轮生成中的 recall 会把**下一轮才该看见的话**翻出来，
- *   她就拿"你刚说还没轮到的内容"回答当前问题 —— 表现为答非所问。
+ * beforeAt：只翻**这条用户消息之前**的记录。排队模式下用户消息到达即写库，
+ * 不设截止会把下一轮才该看见的话翻出来，表现为答非所问。
  */
-export function runRecall(
-  chatlog: ChatLog,
-  conversationId: string,
+export async function runRecall(
+  memory: MemoryStore,
+  scopeId: string,
   query: string,
   participantNames: Map<string, string>,
   _now: Date = new Date(),
   beforeAt?: number,
-): { hits: RecallHit[]; text: string; vague: boolean } {
+): Promise<{ hits: RecallHit[]; text: string; vague: boolean }> {
   const q = query.trim();
   if (!q) {
-    return { hits: [], text: "（你没给出要查的词）", vague: false };
+    return { hits: [], text: "（你没给出要查的内容）", vague: false };
   }
 
-  let found: Message[] = chatlog.search(q, {
-    conversationId,
-    limit: SAFETY_BOUND,
+  const found = await memory.recallMessages(q, {
+    scopeId,
+    beforeAt,
+    limit: RECALL_LIMIT,
   });
-
-  // 只翻比"正在回应的这条"更早的记录：这条本身在窗口里，之后的还没轮到
-  if (beforeAt !== undefined) {
-    found = found.filter((m) => m.createdAt < beforeAt);
-  }
 
   if (found.length === 0) {
     return {
       hits: [],
       vague: false,
       text:
-        `你翻了以前的记录，没找到和「${q}」有关的。\n` +
+        `你按语义翻了以前的记忆，没找到和「${q}」有关的聊天记录。\n` +
         `★ 找不到就是找不到 —— 不要编，就说记不清了。`,
     };
   }
 
-  // Deliberate archive lookup is evidence access, not spontaneous recollection.
-  // Do not hide real excerpts or fabricate vagueness simply because they are old.
-  const hits: RecallHit[] = [...found].sort((a, b) => a.createdAt - b.createdAt).map((m) => ({
-    at: new Date(m.createdAt).toISOString().slice(0, 16).replace("T", " "),
-    who: participantNames.get(m.senderId) ?? "某人",
-    text: m.content.length > 120 ? `${m.content.slice(0, 120)}…（节选）` : m.content,
+  const hits: RecallHit[] = found.map((message) => ({
+    at: new Date(message.createdAt * 1000).toISOString().slice(0, 16).replace("T", " "),
+    who: participantNames.get(message.senderId) ?? "某人",
+    text: message.text.length > 120 ? `${message.text.slice(0, 120)}…（节选）` : message.text,
     clarity: 1,
   }));
   const lines = hits.map((h) => `· ${h.at}  ${h.who}：${h.text}`);
   return {
-    hits, vague: false,
+    hits,
+    vague: false,
     text: [
-      `你翻到了 ${hits.length} 条和「${q}」有关的记录：`, "", ...lines, "",
+      `你按语义翻到了 ${hits.length} 条和「${q}」有关的记忆：`, "", ...lines, "",
       "★ 这是带时间的聊天记录节选，不等于当前事实。请区分当时的说法、现在的解释与自己的推测；不要补造缺失细节。",
     ].join("\n"),
   };

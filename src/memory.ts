@@ -28,6 +28,16 @@ import { MemoryConflictError, sameMemoryValue, type MemoryRepository, type Memor
 import type { MemoryActivation, MemoryBinding, MemoryLink, MemoryTrace, MemoryWriteContext, RecallOptions } from "./memory/model.ts";
 export type { MemoryWriteContext, RecallOptions } from "./memory/model.ts";
 
+export interface ChatMessageRecallHit {
+  id: string;
+  chatMessageId: string;
+  senderId: string;
+  role: "user" | "assistant";
+  text: string;
+  createdAt: number;
+  score: number;
+}
+
 // ---------------------------------------------------------------- 文本工具
 
 /**
@@ -1304,6 +1314,59 @@ export class MemoryStore {
     const top = scored.slice(0, limit);
 
     return top.map(({ row }) => this.rowToFact(row));
+  }
+
+
+  /**
+   * 语义翻旧消息：只在当前 scope、指定时间之前的原始聊天记忆里做向量检索。
+   * raw messages 的 embedding 与普通事实同一模型空间；没有向量时退回字面匹配。
+   * 归档的原文也允许被主动翻出来，但不会修改它的访问强度。
+   */
+  async recallMessages(
+    query: string,
+    options: { scopeId: string; beforeAt?: number; limit?: number },
+  ): Promise<ChatMessageRecallHit[]> {
+    this.assertLoaded();
+    const text = query.trim();
+    if (!text) return [];
+    await this.prepareQuery(text);
+    const queryVec = this.queryVectors.get(text) ?? null;
+    const beforeSec = options.beforeAt === undefined ? undefined : options.beforeAt / 1000;
+    const limit = Math.max(1, Math.min(200, options.limit ?? 12));
+    const hits: ChatMessageRecallHit[] = [];
+    for (const row of this.rows) {
+      if (row.kind !== "fact") continue;
+      let meta: Record<string, unknown> | null = null;
+      if (row.meta) {
+        try {
+          const parsed = JSON.parse(row.meta) as unknown;
+          if (parsed && typeof parsed === "object") meta = parsed as Record<string, unknown>;
+        } catch { /* malformed non-message rows are ignored */ }
+      }
+      const rawText = meta && typeof meta["rawText"] === "string" ? meta["rawText"] : "";
+      if (!rawText) continue;
+      const binding = this.graph.binding(row.id);
+      if (!binding || binding.scopeId !== options.scopeId) continue;
+      if (beforeSec !== undefined && row.createdAt >= beforeSec) continue;
+      const vectorMatch = !!queryVec && !!row.embedding &&
+        row.embeddingModel === this.embedder.model && queryVec.length === row.embedding.length;
+      const lexical = jaccard(tokenize(text), tokenize(rawText));
+      const vectorScore = vectorMatch ? Math.max(0, cosine(queryVec!, row.embedding!)) : 0;
+      const similarity = Math.max(vectorScore, lexical);
+      if (similarity < (vectorMatch ? 0.25 : 0.08) && lexical < 0.08) continue;
+      const role = meta && meta["role"] === "assistant" ? "assistant" : "user";
+      hits.push({
+        id: row.id,
+        chatMessageId: meta && typeof meta["chatMessageId"] === "string" ? meta["chatMessageId"] : "",
+        senderId: binding.subjectIds[0] ?? "",
+        role,
+        text: rawText,
+        createdAt: row.createdAt,
+        score: similarity,
+      });
+    }
+    hits.sort((a, b) => b.score - a.score || b.createdAt - a.createdAt);
+    return hits.slice(0, limit);
   }
 
   /**
