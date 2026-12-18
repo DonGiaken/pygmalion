@@ -524,9 +524,10 @@ export class Session {
       ? this.memory.recallImage(imageId, options).main?.text?.replace(/^他给我看过一张照片[，,]\s*/, "") ?? null
       : null;
     if (isSelf) return caption ? `（你发了一张图片：${caption}）` : "（你发了一张图片）";
+    const from = this.contactLabel || "他";
     return caption
-      ? `（他发来一张图片，你看到的是：${caption}）`
-      : "（他发来一张图片，但你没能看清里面是什么）";
+      ? `（${from}发来一张图片，你看到的是：${caption}）`
+      : `（${from}发来一张图片，但你没能看清里面是什么）`;
   }
 
   // ------------------------------------------------------------ 查询
