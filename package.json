@@ -14,6 +14,7 @@
     "mira": "node --experimental-strip-types scripts/mira.ts",
     "chatlog": "node --no-warnings --experimental-strip-types scripts/chatlog.ts",
     "memorycheck": "node --no-warnings --env-file-if-exists=.env --experimental-strip-types scripts/check-memory.ts",
+    "memory:inspect": "node --no-warnings --experimental-strip-types scripts/memory-inspect.ts",
     "vectorcheck": "node --no-warnings --env-file-if-exists=.env --experimental-strip-types scripts/check-vector.ts",
     "vectors": "node --no-warnings --env-file-if-exists=.env --experimental-strip-types scripts/mem-vectors.ts",
     "calibrate": "node --no-warnings --env-file-if-exists=.env --experimental-strip-types scripts/calibrate-thresholds.ts",
