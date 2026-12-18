@@ -67,12 +67,14 @@ export function parseTemporalValue(value: unknown): number | null {
   return Number.isFinite(ms) ? Math.floor(ms / 1000) : null;
 }
 
-/** 事实主语必须是「他」。模型偶尔会写第一人称，这里兜底改写。 */
-function ensureUserSubject(text: string): string {
+/** 事实主语：host 是「他」，guest 是显示名；模型偶尔会写第一人称，这里兜底改写。 */
+function ensureUserSubject(text: string, subject = "他"): string {
   const trimmed = text.trim();
-  if (/^我/.test(trimmed)) return `他${trimmed.slice(1)}`;
+  if (/^我/.test(trimmed)) return `${subject}${trimmed.slice(1)}`;
+  if (subject !== "他" && /^他/.test(trimmed)) return `${subject}${trimmed.slice(1)}`;
   if (/^(他|她|用户|对方|他们)/.test(trimmed)) return trimmed;
-  return `他${trimmed}`;
+  if (subject !== "他" && trimmed.startsWith(subject)) return trimmed;
+  return `${subject}${trimmed}`;
 }
 
 /**
@@ -86,6 +88,7 @@ function ensureUserSubject(text: string): string {
 export function coerceFactExtraction(
   parsed: unknown,
   anchorSec?: number,
+  subject = "他",
 ): FactExtractionResult {
   if (typeof parsed !== "object" || parsed === null) return EMPTY_FACT_EXTRACTION;
   const root = parsed as Record<string, unknown>;
@@ -114,7 +117,7 @@ export function coerceFactExtraction(
     if (validFrom != null && validTo != null && validFrom >= validTo) validFrom = null;
 
     facts.push({
-      text: ensureUserSubject(rawText),
+      text: ensureUserSubject(rawText, subject),
       confidence: clampNumber(record["confidence"], 0, 1, 0.6),
       importance: clampNumber(record["importance"], 0, 1, 0.4),
       keywords,
@@ -239,11 +242,14 @@ export class Extractor {
     text: string;
     occurredAt: Date;
     recalled?: ReadonlyArray<{ id: string; text: string }>;
+    /** 当前联系人的称呼：host 用「他」，guest 用显示名。 */
+    subject?: string;
   }): Promise<FactExtractionResult> {
     const anchorSec = Math.floor(input.occurredAt.getTime() / 1000);
+    const subject = input.subject?.trim() || "他";
     try {
       const raw = await chat(this.llm, [
-        { role: "system", content: `${nowLine(input.occurredAt)}\n\n${this.factPrompt}` },
+        { role: "system", content: `${nowLine(input.occurredAt)}\n\n${this.factPrompt.replaceAll("{{contact}}", subject)}` },
         {
           role: "user",
           content: JSON.stringify({
@@ -259,7 +265,7 @@ export class Extractor {
         this.failures++;
         return EMPTY_FACT_EXTRACTION;
       }
-      return coerceFactExtraction(parsed, anchorSec);
+      return coerceFactExtraction(parsed, anchorSec, subject);
     } catch {
       this.failures++;
       return EMPTY_FACT_EXTRACTION;

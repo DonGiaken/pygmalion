@@ -176,6 +176,18 @@ export class ChatLog {
     };
   }
 
+  listParticipants(): Participant[] {
+    const rows = this.db
+      .prepare("SELECT id, handle, display_name, kind FROM participants ORDER BY created_at, id")
+      .all() as Array<{ id: string; handle: string; display_name: string | null; kind: string }>;
+    return rows.map((r) => ({
+      id: r.id,
+      handle: r.handle,
+      displayName: r.display_name,
+      kind: r.kind as ParticipantKind,
+    }));
+  }
+
   // ------------------------------------------------------------ 会话
 
   createConversation(input: {

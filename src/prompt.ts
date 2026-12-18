@@ -152,7 +152,7 @@ export function loadSelfNarrative(personaId: string): string | null {
  *   而是已经算好的、可以直接执行的指令。
  *   和字数一样：算好，塞进去，模型照做。
  */
-function stateDirective(energy: number, affect: Affect): string {
+function stateDirective(energy: number, affect: Affect, person = "他"): string {
   const lines: string[] = [];
 
   if (energy < 0.2) lines.push("你困得快睡着，只回一两个字，不展开。");
@@ -167,19 +167,19 @@ function stateDirective(energy: number, affect: Affect): string {
   else if (delta > -0.35) lines.push("心情比平时差，话变少。");
   else lines.push("心情很差，不太想说话。");
 
-  if (affect.intimacy > 0.6) lines.push("你和他很熟，直接说，可以开他玩笑。");
-  else if (affect.intimacy > 0.25) lines.push("你和他聊过一阵，自然但不越界。");
-  else lines.push("你和他还不熟，有距离感，不装熟。");
+  if (affect.intimacy > 0.6) lines.push(`你和${person}很熟，直接说，可以开${person}玩笑。`);
+  else if (affect.intimacy > 0.25) lines.push(`你和${person}聊过一阵，自然但不越界。`);
+  else lines.push(`你和${person}还不熟，有距离感，不装熟。`);
 
-  if (affect.withdrawal > 0.6) lines.push("他最近没理你，你这轮不想主动，回得偏冷偏短。");
-  else if (affect.withdrawal > 0.2) lines.push("他冷落过你，你还没完全缓过来，会试探，不马上恢复原样。");
+  if (affect.withdrawal > 0.6) lines.push(`${person}最近没理你，你这轮不想主动，回得偏冷偏短。`);
+  else if (affect.withdrawal > 0.2) lines.push(`${person}冷落过你，你还没完全缓过来，会试探，不马上恢复原样。`);
 
   const topCares = (affect.cares ?? [])
     .filter((c) => c.weight >= 0.5)
     .slice(0, 3)
     .map((c) => c.topic);
   if (topCares.length > 0) {
-    lines.push(`他在意的话题里，这几个你会特别上心：${topCares.join("、")}。`);
+    lines.push(`${person}在意的话题里，这几个你会特别上心：${topCares.join("、")}。`);
   }
 
   return lines.join("");
@@ -189,6 +189,7 @@ export function buildStateBlock(
   config: PersonaConfig,
   affect: Affect,
   now: Date,
+  person = "他",
 ): string {
   const energy = energyAt(now, config.chronotype, config.chronotypeDrift);
 
@@ -196,10 +197,10 @@ export function buildStateBlock(
     "## 当前状态",
     "",
     nowLine(now),
-    "★ 这就是现在的时间，你**知道**它。他问时间/日期就直接答这一行，",
+    `★ 这就是现在的时间，你**知道**它。${person}问时间/日期就直接答这一行，`,
     "  或调 get_time；绝不要说「看不到」「不知道」—— 时间不是你看不到的东西。",
     "",
-    `这一轮的你：${stateDirective(energy, affect)}`,
+    `这一轮的你：${stateDirective(energy, affect, person)}`,
     "",
     "这些状态可以用说话方式体现，也可以顺口直接说出来（比如「今天有点累」）。",
     "像人一样，想到了就提一句，不必每轮汇报，也不解释 —— 说出来不等于要对方哄你。",
@@ -213,6 +214,7 @@ export function buildMemoryBlock(
   now: Date,
   hints?: ReadonlyMap<string, readonly MemoryHint[]>,
   related?: readonly Fact[],
+  person = "他",
 ): string {
   if (facts.length === 0) {
     return [
@@ -235,7 +237,7 @@ export function buildMemoryBlock(
         const subject = h.text
           .replace(/^他给我看过一张照片[，,]\s*/, "")
           .trim();
-        return `    ↳ 眼前闪过他给你看过的一张照片：${subject}`;
+        return `    ↳ 眼前闪过${person}给你看过的一张照片：${subject}`;
       }
       return `    ↳ 顺带想起：${memoryText(h)}`;
     });
@@ -256,7 +258,7 @@ export function buildMemoryBlock(
     "不要每次都挑最严重的那条说 —— 那样像在盯着人家的痛处。",
     "",
     "★ 上面这份是**背景知识**，不是你们聊天的内容。",
-    "  如果他问「我们上次聊到哪了」「我刚说什么了」这类关于对话本身的问题，",
+    `  如果${person}问「我们上次聊到哪了」「我刚说什么了」这类关于对话本身的问题，`,
     "  要凭**你们实际说过的话**回答（就在下面的对话记录里），",
     "  不要从这份清单里挑一条 —— 那会答非所问。",
   ];
@@ -280,7 +282,7 @@ export function buildMemoryBlock(
         if (r.binding) return `- 顺带想起：${memoryText(r)}${validityLabel(r, now)}`;
         if (r.kind === "image") {
           const subject = r.text.replace(/^他给我看过一张照片[，,]\s*/, "").trim();
-          return `- 眼前闪过他给你看过的一张照片：${subject}`;
+          return `- 眼前闪过${person}给你看过的一张照片：${subject}`;
         }
         // ★ 浏览见闻不补「他」主语：那是外面的世界，不是他的事
         if (r.source === "browse") {
@@ -310,7 +312,7 @@ export function buildMemoryBlock(
  *   不补「他」主语、不参与改口检测，明确标注不是关于他、也不是亲身经历。
  *   细节记不清，只记得大概 —— 与印象层同一口径。
  */
-export function buildBrowseBlock(facts: readonly Fact[], now: Date): string {
+export function buildBrowseBlock(facts: readonly Fact[], now: Date, person = "他"): string {
   if (facts.length === 0) return "";
   const lines = facts.map((fact) => {
     const age = daysSince(fact.updatedAt, now);
@@ -324,7 +326,7 @@ export function buildBrowseBlock(facts: readonly Fact[], now: Date): string {
     "",
     ...lines,
     "",
-    "这些是你最近在网上刷到/看到的，**不是关于他**的，也不是你亲身经历的。",
+    `这些是你最近在网上刷到/看到的，**不是关于${person}**的，也不是你亲身经历的。`,
     "具体细节你记不清，只说大概 —— 不要编细节。",
     "聊到相关话题时自然带一句，不要念清单，也不要为了说而说。",
   ].join("\n");
@@ -342,7 +344,7 @@ const TONE_WORDS: Record<ChatTone, string> = {
  *
  * 只写"在聊什么、还没接上什么、这轮语气"，不把摘要当事实复述。
  */
-function buildChatStateBlock(chat: ChatState, own?: VirgoState): string {
+function buildChatStateBlock(chat: ChatState, own?: VirgoState, person = "他"): string {
   const active = activeTopic(chat);
   const paused = chat.topics.filter((topic) => topic.status === "paused").slice(0, 3);
   const tone = own ? effectiveTone(chat, own) : chat.tone;
@@ -356,7 +358,7 @@ function buildChatStateBlock(chat: ChatState, own?: VirgoState): string {
       for (const loop of active.openLoops.slice(0, 4)) lines.push(`- ${loop}`);
     }
   } else {
-    lines.push("现在没有明确的话题，顺着他的话聊。");
+    lines.push(`现在没有明确的话题，顺着${person}的话聊。`);
   }
   if (paused.length > 0) {
     lines.push(`之前搁下的话头：${paused.map((topic) => topic.title).join("、")}。`);
@@ -364,7 +366,7 @@ function buildChatStateBlock(chat: ChatState, own?: VirgoState): string {
   lines.push(`这一轮的说话语气偏：${TONE_WORDS[tone]}。`);
   lines.push(
     "",
-    "这是你这一轮的背景，不是他说过的话；不要照着摘要复述或宣布「我们在聊……」。",
+    `这是你这一轮的背景，不是${person}说过的话；不要照着摘要复述或宣布「我们在聊……」。`,
     "自然的时候可以接回没说完的线索，也可以不提。",
   );
   return lines.join("\n");
@@ -402,6 +404,8 @@ export interface PromptContext {
   chatState?: ChatState;
   /** Virgo 自己的短期状态（跨会话） */
   ownState?: VirgoState;
+  /** 当前联系人的称呼：host 用「他」，guest 用显示名。 */
+  contactName?: string;
   /** 这轮可选说出口的新话题种子 */
   topicSeeds?: readonly string[];
   /** 她能不能去翻更早的聊天记录 */
@@ -500,6 +504,7 @@ export function nowLine(now: Date): string {
 
 export function buildContextPrompt(context: PromptContext): string {
   const { persona, memory, affect, query, now } = context;
+  const person = context.contactName ?? "他";
 
   const recallOptions = {
     scopeId: context.scopeId ?? `${context.personaId}:local`,
@@ -556,15 +561,15 @@ export function buildContextPrompt(context: PromptContext): string {
   //   给一句完整的话让她原样说，才对。
   if (!context.proactive && asksTime(query)) {
     blocks.push(
-      `他问的是时间。这一轮你的回复就写这一句，一个字都不改：`,
+      `${person}问的是时间。这一轮你的回复就写这一句，一个字都不改：`,
       `${timeWords(now)}。`,
       "",
     );
   }
 
-  blocks.push(buildMemoryBlock(facts, conflicts, now, hints, related));
+  blocks.push(buildMemoryBlock(facts, conflicts, now, hints, related, person));
 
-  const browseBlock = buildBrowseBlock(browseFacts, now);
+  const browseBlock = buildBrowseBlock(browseFacts, now, person);
   if (browseBlock) {
     blocks.push("", "---", "", browseBlock);
   }
@@ -582,10 +587,10 @@ export function buildContextPrompt(context: PromptContext): string {
     context.memorySelection.associatedIds = [...associated];
   }
 
-  blocks.push("", "---", "", buildStateBlock(persona.config, affect, now));
+  blocks.push("", "---", "", buildStateBlock(persona.config, affect, now, person));
 
   if (context.chatState) {
-    blocks.push("", "---", "", buildChatStateBlock(context.chatState, context.ownState));
+    blocks.push("", "---", "", buildChatStateBlock(context.chatState, context.ownState, person));
   }
 
   if (context.turnDirective) {
@@ -614,7 +619,7 @@ export function buildContextPrompt(context: PromptContext): string {
       `你直接看得到最近 ${context.recentTurns ?? "十几"} 轮对话原文；更早的事仍可能通过上面的自动记忆想起。`,
       "自动记忆是带来源和不确定性的摘要，不等于聊天原文，也不保证完整。",
       "",
-      "他问起具体说法、先后顺序，或你不确定某件事有没有发生过时，",
+      `${person}问起具体说法、先后顺序，或你不确定某件事有没有发生过时，`,
       "**去翻记录**（调用 recall）核对原文，不要把自动记忆当逐字记录。",
       "**尤其不要直接说「没提过」「没说过」** —— 那可能只是你没看见。",
       "翻完再回答：找到了就说，翻不到就说记不清。",
@@ -629,7 +634,7 @@ export function buildContextPrompt(context: PromptContext): string {
       "你手上有三个工具，需要时自己调用，不需要就当没有：",
       "",
       "- recall —— 翻更早的聊天记录（见上）",
-      "- get_time —— 查现在的日期和时间。他问「今天几号」「星期几」「几点了」时用，别凭感觉说。",
+      `- get_time —— 查现在的日期和时间。${person}问「今天几号」「星期几」「几点了」时用，别凭感觉说。`,
       "- search_web —— 联网搜**新的事实**（新闻、天气、最新进展）。凭记忆答不了的问题先搜再答；搜不到就直说。",
     );
   }
@@ -643,7 +648,7 @@ export function buildContextPrompt(context: PromptContext): string {
       "",
       ...context.thoughts.map((t) => `- 「${t}」`),
       "",
-      "这些是你自己的念头，不是他说的话。",
+      `这些是你自己的念头，不是${person}说的话。`,
       "时机合适可以自然带出来，也可以不提——不要为了说而说。",
     );
   }
@@ -670,11 +675,11 @@ export function buildContextPrompt(context: PromptContext): string {
       "",
       "# 这次是你先开口的",
       "",
-      "你有一阵子没跟他说话了，所以你先发了消息。",
+      `你有一阵子没跟${person}说话了，所以你先发了消息。`,
       "",
       "## 真人是这样起头的（照这个来）",
       "",
-      "- 提到他之前说过的某件**具体的事**：「你上次说的那个怎么样了」",
+      `- 提到${person}之前说过的某件**具体的事**：「你上次说的那个怎么样了」`,
       "- 说一件刚发生的、**很小的事**：「今天好热」「刚吃完饭」",
       "- 直接问一句：「在干嘛」「睡了没」",
       "- 就发很短的一句，什么正事都没有",
@@ -687,7 +692,7 @@ export function buildContextPrompt(context: PromptContext): string {
       "- ❌ 客套：「好久不见」「最近怎么样」",
       "",
       "★ 如果你脑子里冒出来的只有抽象的想法，**那就别发那种** ——",
-      "  换成一句短的问候，或者从他记忆里找一件具体的事。",
+      `  换成一句短的问候，或者从${person}的记忆里找一件具体的事。`,
       "★ 宁可只发四个字，也不要发一段有哲理的话。",
       "★ 你是要跟人说话，不是在念台词。",
     );

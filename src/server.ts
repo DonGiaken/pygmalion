@@ -21,7 +21,9 @@ import { chatlogPath } from "./paths.ts";
 import {
   accountForContact,
   avatarContact,
+  contactForParticipant,
   ensureAvatarContact,
+  ensureGuestContact,
   ensureHostContact,
   getContact,
 } from "./contacts.ts";
@@ -194,6 +196,17 @@ const hostContact = ensureHostContact({
   channel: "web",
 });
 const HOST_CONTACT_ID = hostContact.id;
+// 聊天库里已有的其他人都是 guest（host 唯一）；新渠道账号到达后也走同一规则。
+for (const participant of chatlog.listParticipants()) {
+  if (participant.kind !== "human" || participant.id === chUser.id) continue;
+  if (!contactForParticipant(participant.id)) {
+    ensureGuestContact({
+      participantId: participant.id,
+      displayName: participant.displayName ?? participant.handle,
+      channel: "web",
+    });
+  }
+}
 if (!chatlog.listConversations().some((c) => c.id === CHATLOG_CONV)) {
   chatlog.createConversation({ id: CHATLOG_CONV, title: "和她的对话", members: [chUser.id, chVirgo.id] });
 }

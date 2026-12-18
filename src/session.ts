@@ -276,6 +276,8 @@ export class Session {
   avatarId: string;
   contactId: string;
   contactRole: ContactRole;
+  /** 给提示词/抽取用的当前联系人称呼：host 用「他」，guest 用显示名。 */
+  contactLabel: string;
   persona: LoadedPersona;
   baseline: string;
   memory: MemoryStore;
@@ -393,6 +395,7 @@ export class Session {
     }
     this.contactId = contact.id;
     this.contactRole = contact.role;
+    this.contactLabel = contact.role === "host" ? "他" : (contact.displayName.trim() || "对方");
 
     // 账号归属要明确；已有绑定不覆盖，避免把 root/guest 静默合并。
     if (this.userParticipantId) {
@@ -791,6 +794,7 @@ export class Session {
       text: input.text,
       occurredAt: new Date(input.createdAt),
       recalled,
+      subject: this.contactLabel,
     });
     if (result.facts.length === 0 && result.invalidates.length === 0) return;
 
@@ -1075,6 +1079,7 @@ export class Session {
         now: reachNow,
         proactive: true,
         thoughts: offeredThoughts,
+        contactName: this.contactLabel,
       };
       // ★ 三段式（docs/agent-architecture.md）：设定 / 本轮资料 / 纯对话
       const reply = await chat(this.llm, [
@@ -1444,6 +1449,7 @@ export class Session {
       affect: this.affect,
       query: userText,
       now,
+      contactName: this.contactLabel,
       turnDirective: renderDirective(sample, this.behavior),
       impressions: describeImpressions(loadImpressions(this.memoryDir), now),
       canRecall: this.chatlog !== null,

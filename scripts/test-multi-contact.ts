@@ -36,6 +36,8 @@ try {
   resetContacts = resetContactsForTest;
   const { Session } = await import("../src/session.ts");
   const { defaultAffect } = await import("../src/affect.ts");
+  const { coerceFactExtraction } = await import("../src/extract.ts");
+  const { buildStateBlock } = await import("../src/prompt.ts");
 
   const personaId = "mc-persona";
   const avatarId = "mc-avatar";
@@ -133,6 +135,14 @@ try {
   guestSession.shouldReachOut();
   assert.equal(guestSession.affect.withdrawal, 0, "guest 会话看到的是自己的关系");
   assert.ok(Math.abs(guestSession.affect.mood - hostSession.affect.mood) < 0.02, "全局情绪可跨会话读到");
+
+  const guestFact = coerceFactExtraction({ facts: [{ text: "喜欢茶", confidence: 0.8, importance: 0.3 }] }, undefined, "小林");
+  assert.equal(guestFact.facts[0]?.text, "小林喜欢茶", "guest 事实主语是联系人名字");
+  const hostFact = coerceFactExtraction({ facts: [{ text: "喜欢茶", confidence: 0.8, importance: 0.3 }] }, undefined, "他");
+  assert.equal(hostFact.facts[0]?.text, "他喜欢茶", "host 事实主语保持「他」");
+  const pronounFact = coerceFactExtraction({ facts: [{ text: "他喜欢茶", confidence: 0.8, importance: 0.3 }] }, undefined, "小林");
+  assert.equal(pronounFact.facts[0]?.text, "小林喜欢茶", "guest 模型写「他」时兜底改姓名");
+  assert.ok(buildStateBlock(hostSession.persona.config, guestSession.affect, new Date(), "小林").includes("小林"), "guest 的状态块使用联系人称呼");
 
   log.close();
   console.log("PASS: multi-contact host/guest isolation");
