@@ -7,12 +7,12 @@ import assert from "node:assert/strict";
 import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
-import type { AppendMessageInput, Message } from "../src/chatlog/index.ts";
+import { ChatLog, type AppendMessageInput, type Message } from "../src/chatlog/index.ts";
 import type { MemoryStore } from "../src/memory.ts";
 import type { ChatMemoryInput } from "../src/conversation-memory.ts";
 import type { MemoryActivation, MemoryWriteContext, RecallOptions } from "../src/memory/model.ts";
 import type { LoadedPersona, MemorySelection } from "../src/prompt.ts";
-import type { Fact, Turn } from "../src/types.ts";
+import type { Fact } from "../src/types.ts";
 
 const tempParent = realpathSync(tmpdir());
 const fixtureRoot = mkdtempSync(join(tempParent, "pygmalion-session-regression-"));
@@ -71,7 +71,6 @@ try {
       activations: [] as MemoryActivation[],
       writes: [] as Array<{ facts: readonly Fact[]; context: MemoryWriteContext }>,
       flushes: 0,
-      history: [] as Turn[],
       reads: [] as RecallOptions[],
     };
     const check = (options: RecallOptions) => {
@@ -126,10 +125,7 @@ try {
       async load() {},
       async refresh() {},
       async applyForgetting() { return 0; },
-      recentTurns() { return []; },
       async flushEmbeddings() { state.flushes++; },
-      appendTurn(turn: Turn) { state.history.push(turn); },
-      saveHistory() {},
     };
     return { memory: implementation as unknown as MemoryStore, state };
   }
@@ -158,6 +154,53 @@ try {
   buildContextPrompt({ ...promptContext, memory: emptyMemory.memory });
   assert.deepEqual(selection, { directIds: [], associatedIds: [] });
   console.log("✓ prompt 纯读、scope/source 参数、实际展示 ids、认识边界与旧记录主语兼容");
+
+  // 窗口必须来自聊天库并严格按 conversationId 隔离；图片消息仍按记忆里的 caption 呈现给模型。
+  {
+    const log = ChatLog.open(join(fixtureRoot, "window-chat.sqlite3"));
+    const user = log.upsertParticipant({ handle: "window-user", displayName: "你", kind: "human" });
+    const bot = log.upsertParticipant({ handle: "window-bot", displayName: "她", kind: "bot" });
+    log.createConversation({ id: "window-a", title: "A", members: [user.id, bot.id] });
+    log.createConversation({ id: "window-b", title: "B", members: [user.id, bot.id] });
+    log.createConversation({ id: "window-image", title: "图片", members: [user.id, bot.id] });
+    for (let i = 0; i < 30; i++) {
+      log.appendMessage({ conversationId: "window-a", senderId: user.id, content: `window-${i}`, createdAt: now.getTime() + i });
+    }
+    log.appendMessage({ conversationId: "window-b", senderId: user.id, content: "其他会话的消息", createdAt: now.getTime() + 40 });
+    const image = log.appendMessage({
+      conversationId: "window-image", senderId: user.id, type: "image",
+      content: "uploads/window.png", createdAt: now.getTime() + 50,
+    });
+    const memory = {
+      async load() {},
+      async applyForgetting() { return 0; },
+      findImageByMessageId(id: string) { return id === image.id ? "window-image-memory" : null; },
+      recallImage() {
+        return { main: { text: "他给我看过一张照片，一只白猫" }, details: [], meta: null, elements: [] };
+      },
+    } as unknown as MemoryStore;
+    const session = Object.create(Session.prototype) as InstanceType<typeof Session>;
+    Object.assign(session, {
+      personaId: "p", chatlog: log, chatlogConversationId: "window-a", selfParticipantId: bot.id,
+      memory, includeLegacyMemory: false, initialization: null,
+    });
+    await session.ready();
+    const window = (session as unknown as { messages: Array<{ role: string; content: string }> }).messages;
+    assert.equal(window.length, 24, "窗口按 24 个用户轮次裁剪");
+    assert.equal(window[0]?.content, "window-6", "只保留最近 24 个用户轮次");
+    assert.ok(!window.some((message) => message.content === "其他会话的消息"), "别的会话不能进入窗口");
+
+    const imageSession = Object.create(Session.prototype) as InstanceType<typeof Session>;
+    Object.assign(imageSession, {
+      personaId: "p", chatlog: log, chatlogConversationId: "window-image", selfParticipantId: bot.id,
+      memory, includeLegacyMemory: false, initialization: null,
+    });
+    await imageSession.ready();
+    const imageWindow = (imageSession as unknown as { messages: Array<{ role: string; content: string }> }).messages;
+    assert.equal(imageWindow[0]?.content, "（他发来一张图片，你看到的是：一只白猫）", "图片消息在窗口里使用记忆 caption");
+    log.close();
+  }
+  console.log("✓ 窗口从聊天库按会话回灌；截断到 24 轮；图片窗口使用 caption");
 
   function makeSession(options: { reply?: string; silent?: boolean; fails?: boolean; deferred?: boolean; stateUpdate?: Record<string, unknown> | null } = {}) {
     // 绕过构造器，避免加载任何真实人格/聊天记录；只运行待测会话逻辑。
@@ -263,7 +306,9 @@ try {
   assert.equal(success.state.activations[0]!.turnId, success.state.activations[1]!.turnId);
   assert.deepEqual(success.state.activations[0]!.ids, ["direct", "browse"]);
   assert.equal(success.state.writes.length, 1, "unsent assistant generation has no memory");
-  assert.equal(success.state.history.filter((turn) => turn.role === "agent").length, 0);
+  const assistantRecords = () =>
+    [...success.records.values()].filter((message) => message.senderId === "real-bot").length;
+  assert.equal(assistantRecords(), 0, "unsent assistant generation has no chatlog delivery");
   success.session.logAgentMessage("实际送达的回复", "delivered-reply");
   await success.ratingStarted;
   let flushed = false;
@@ -435,7 +480,9 @@ try {
     await assert.rejects(failed.session.respond("小林换工作"), /activation persistence failure/);
     const window = failed.session as unknown as { messages: Array<{ role: string; content: string }> };
     assert.equal(window.messages.filter((m) => m.role === "assistant").length, 0, "未提交激活的回复不能残留为已说过的话");
-    assert.equal(failed.state.history.filter((turn) => turn.role === "agent").length, 0);
+    const failedAssistantRecords = () =>
+      [...failed.records.values()].filter((message) => message.senderId === "real-bot").length;
+    assert.equal(failedAssistantRecords(), 0);
     assert.equal(failed.state.writes.length, 1, "失败回复不调度 generated 记忆写回");
     failed.session.memory.recordActivation = activate;
     const delivered = await failed.session.respond("重试小林换工作");
@@ -443,7 +490,7 @@ try {
     for (const reply of delivered) failed.session.logAgentMessage(reply);
     await failed.session.flush();
     assert.equal(window.messages.filter((m) => m.role === "assistant").length, 1);
-    assert.equal(failed.state.history.filter((turn) => turn.role === "agent").length, 1);
+    assert.equal(failedAssistantRecords(), 1);
   }
   console.log("✓ 直接/关联激活提交失败都不污染上下文或历史，显式重试只出现一条成功回复");
 

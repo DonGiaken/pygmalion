@@ -136,7 +136,6 @@ async function main(): Promise<void> {
       "behavior.json    行为参数（实测特征映射）",
       "persona.md       人格说明书（LLM 反推，附真实原句）",
       "SurrealDB owner          事实记忆与图记录（语料抽取，原始时间戳）",
-      "memory/history.jsonl      对话史（角色翻转后的语料）",
       "memory/self_narrative.md  第一人称自我叙事",
       "memory/mind.json          余念状态（空）",
       "memory/affect.json        关系状态（在意话题由事实推导）",
@@ -295,19 +294,7 @@ async function main(): Promise<void> {
   if (failed > 0) process.exitCode = 1;
   console.log(`  记忆抽取完成：新增 ${added} 条 · 合并 ${merged} 条 · 失败 ${failed} 批。`);
 
-  // ── 4. 对话史（角色翻转：他说的话是"她"的话）
-  const historyLines = all
-    .map((m) =>
-      JSON.stringify({
-        role: m.role === "user" ? "agent" : "user",
-        content: m.content,
-        at: m.atMs > 0 ? new Date(m.atMs).toISOString() : new Date().toISOString(),
-      }),
-    )
-    .join("\n") + "\n";
-  writeFileSync(join(memoryDir, "history.jsonl"), historyLines, "utf8");
-
-  // ── 5. 自我叙事
+  // ── 4. 自我叙事
   let narrative: string | null = null;
   const topFacts = memory.topByImportance(100);
   try {

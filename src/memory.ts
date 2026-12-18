@@ -7,12 +7,7 @@
  * Embeddings are candidate signals: same model AND dimensions, otherwise lexical fallback.
  */
 
-import {
-  existsSync,
-  mkdirSync,
-  readFileSync,
-  writeFileSync,
-} from "node:fs";
+import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 
@@ -26,7 +21,7 @@ import {
 } from "./embed.ts";
 import { rngFromEnv } from "./rng.ts";
 import { assertNotRealData } from "./paths.ts";
-import type { Fact, Turn } from "./types.ts";
+import type { Fact } from "./types.ts";
 import { MemoryGraph, memoryIdentity } from "./memory/graph.ts";
 import { createMemoryRepository } from "./memory/surreal.ts";
 import { MemoryConflictError, sameMemoryValue, type MemoryRepository, type MemoryRecord, type MemorySnapshot, type MemoryChange } from "./memory/repository.ts";
@@ -223,30 +218,6 @@ export interface ElementMatch {
   sim: number;
 }
 
-function readJsonl<T>(path: string): T[] {
-  if (!existsSync(path)) return [];
-  const raw = readFileSync(path, "utf8");
-  const out: T[] = [];
-  for (const line of raw.split("\n")) {
-    const trimmed = line.trim();
-    if (!trimmed) continue;
-    try {
-      out.push(JSON.parse(trimmed) as T);
-    } catch {
-      // 坏行跳过，不要让一行脏数据毁掉整个记忆
-    }
-  }
-  return out;
-}
-
-function writeJsonl<T>(path: string, rows: readonly T[]): void {
-  writeFileSync(
-    path,
-    rows.map((row) => JSON.stringify(row)).join("\n") + (rows.length ? "\n" : ""),
-    "utf8",
-  );
-}
-
 function toIso(epoch: number): string {
   return new Date(epoch * 1000).toISOString();
 }
@@ -255,8 +226,6 @@ function toIso(epoch: number): string {
 
 export class MemoryStore {
   dir: string;
-  /** 对话窗口（工作记忆），与长期记忆分开存 */
-  history: Turn[] = [];
 
   private graph = new MemoryGraph();
   private readonly repository: MemoryRepository;
@@ -339,7 +308,6 @@ export class MemoryStore {
     await this.serial(async () => {
       await this.reload();
       mkdirSync(this.dir, { recursive: true });
-      this.history = readJsonl<Turn>(this.path("history.jsonl"));
     });
     this.reindexMissing();
   }
@@ -1525,23 +1493,8 @@ export class MemoryStore {
     if (this.writeBlocked) throw new Error("Memory commit is unconfirmed; refresh/reconcile before confirming persistence.");
   }
 
-  // ------------------------------------------------------------ 对话窗口
-
   saveFacts(): void {
     // 兼容旧调用：每次异步 mutation 已经持久化，这里无需整文件回写。
     // （向量补算的落盘用 flushEmbeddings，由会话退出路径负责。）
-  }
-
-  saveHistory(): void {
-    writeJsonl(this.path("history.jsonl"), this.history);
-  }
-
-  appendTurn(turn: Turn): void {
-    this.history.push(turn);
-  }
-
-  /** 最近 n 轮，按时间正序 */
-  recentTurns(n: number): Turn[] {
-    return this.history.slice(-n);
   }
 }

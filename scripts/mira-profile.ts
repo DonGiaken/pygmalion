@@ -2,7 +2,7 @@
  * 从真实对话记录里提取风格特征 —— Mira 的第一步。
  *
  * 用法：
- *   node --experimental-strip-types scripts/mira-profile.ts <history.jsonl> [--role=user]
+ *   node --experimental-strip-types scripts/mira-profile.ts <对话记录.jsonl> [--role=user]
  *
  * 支持的记录格式（自动识别）：
  *   {"role":"user","content":"..."}
@@ -69,7 +69,7 @@ function main(): void {
   const role = roleArg === "agent" ? "agent" : "user";
 
   if (!path) {
-    console.error("用法: mira-profile.ts <history.jsonl> [--role=user|agent]");
+    console.error("用法: mira-profile.ts <对话记录.jsonl> [--role=user|agent]");
     process.exitCode = 1;
     return;
   }

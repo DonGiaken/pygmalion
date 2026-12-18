@@ -408,7 +408,7 @@ Mira 档案
 
 | 阶段 | 内容 | 为什么先做 |
 |---|---|---|
-| **1** | **L3 特征提取** —— 从 `history.jsonl` 直接算风格特征 | 不需要生成、不需要训练，立刻能看见"他实际怎么说话"，并且是所有后续的输入 |
+| **1** | **L3 特征提取** —— 从导出的对话 JSONL 直接算风格特征 | 不需要生成、不需要训练，立刻能看见"他实际怎么说话"，并且是所有后续的输入 |
 | **2** | **噪声地板** —— 同一人前后期消息的判别基线 | 没有地板，后面所有数字都没有意义 |
 | **3** | **L1 归属判别** —— 本人 vs 对照人群 | 有地板之后，第一个可解释的指标 |
 | **4** | **L2 成对判别** + 生成器迭代 | 主指标 |
@@ -711,8 +711,7 @@ pnpm mira build mira/corpus.jsonl --yes --id=mira
 | `config.json` | 五维分数由 LLM 从语料反推（`prompts/mira-persona.md`）；作息由消息时间戳实测；情绪基线沿用人格模块（`src/persona/`）公式 |
 | `behavior.json` | 可测量参数全部由 L3 特征直接换算（条数分布网格拟合、长度分位数、无标点率、提问率、emoji 率、词表），不靠提示词 |
 | `persona.md` | LLM 反推，第三人称"他"，附**真实原句**；结尾固定"身份与边界"块 |
-| `memory/memories.sqlite3` | 语料逐批抽取事实（`prompts/mira-facts.md`），**带原始时间戳**——衰减按真实过去算 |
-| `memory/history.jsonl` | 语料原样，角色翻转（他说的话 = "agent"） |
+| SurrealDB owner | 语料逐批抽取事实（`prompts/mira-facts.md`），**带原始时间戳**——衰减按真实过去算 |
 | `memory/self_narrative.md` | 事实 + 人格说明书 → 第一人称自我叙事，语气照他 |
 | `memory/mind.json` / `affect.json` | 空余念；在意话题由事实推导（与 data-rebuild 同款初始化） |
 

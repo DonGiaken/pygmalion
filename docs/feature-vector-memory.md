@@ -23,7 +23,7 @@
 | 去重/改口 | Jaccard 阈值 0.85 / 0.5 | 优先余弦（0.92 / 0.65），向量不可用时回退 Jaccard |
 | 遗忘 | 移到 `facts.archive.jsonl` | 行内打 `archived_at` 标记（仍在库里，可查可救） |
 
-- 对话窗口（`history.jsonl`）不变：工作记忆，只做窗口回放。
+- 对话窗口现在由聊天库按 `conversationId` 回放；`history.jsonl` 已停用。
 - 旧 `facts.jsonl` 首次打开时自动迁入 sqlite，成功后原地改名
   `facts.jsonl.migrated` —— 数据不删，只是不再是活的数据源。
 - 印象层（`impressions.jsonl`）暂未迁移：它是「见闻」不是「事实」，

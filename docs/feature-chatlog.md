@@ -93,8 +93,10 @@ pnpm chatlog stats
 | 依赖 | 不知道 chatlog 存在 | 不 import memory |
 | 删除 | 不影响记录 | 导出不需要人格 |
 
-**目前两边还没接线** —— 按需求，这一层先做成独立部件。
-接线时应当是 `Session` 同时调两个独立接口，不是把两者揉在一起。
+**现在的接线方式**：`Session` 把每条真实到达/真正发出的消息写入 chatlog；
+启动时按 `conversationId` 从 chatlog 载入最近 24 个用户轮次的原文窗口。
+长期记忆仍在记忆侧，两者通过消息 id / scope 关联，不把聊天库揉进记忆库。
+旧的 `memory/history.jsonl` 窗口文件已停止读写；旧数据用一次性迁移脚本导入 chatlog。
 
 ---
 

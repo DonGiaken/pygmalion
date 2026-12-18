@@ -59,7 +59,7 @@ docker compose logs -f pygmalion
 ## 4. 备份与维护
 
 停应用后直接备份宿主机 `data/`（含 `data/memory-surreal` 与聊天/注册表/状态文件）。
-SurrealKV 文件不能热拷贝。旧 `memories.sqlite3` 已不读取、不迁移，仅聊天记录为重建来源。
+SurrealKV 文件不能热拷贝。旧 `memories.sqlite3` 已不读取、不迁移，仅聊天记录为重建来源；确认备份后可直接删除 `data/personas/*/memory/memories.sqlite3`（及 `-wal`/`-shm`）等旧文件，运行时只使用 SurrealDB。
 
 ## 5. 验证
 

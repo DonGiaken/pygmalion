@@ -182,15 +182,14 @@ prompts/                       提示词（数据，不是代码）
 public/
   index.html                   网页界面（单页，无构建步骤，内联 CSS/JS）
 
-virgo/                         默认人格
-  config.json                  四维分数、分档、作息、情绪基线
-  persona.md                   人格底色描述（由生成器产出，勿手改）
-  memory/                      ★ 她的记忆（已 gitignore，私人数据）
-    facts.jsonl                关于用户的事实
-    facts.archive.jsonl        被遗忘（归档）的事实
-    affect.json                情绪与关系状态
-    history.jsonl              对话历史
-    self_narrative.md          她的自我描述
+data/                          ★ 真实数据（已 gitignore，私人数据）
+  personas/virgo/
+    config.json  persona.md  behavior.json
+    memory/                    状态与短期缓存文件
+  memory-surreal/              长期记忆主库（SurrealKV，按 scope 隔离）
+  chatlogs/chat.sqlite3        聊天原文与搜索索引
+  registry.sqlite3             人格 / 像注册表
+seed/personas/virgo/           人格 seed 模板（进 git）
 
 scripts/
   mock-llm.mjs                 开发用 mock 接口（无需 API key）
@@ -200,7 +199,7 @@ scripts/
 src/
   session.ts                   ★ 会话层：CLI 与网页共用，避免两份实现漂移
   index.ts                     CLI 入口
-  server.ts                    网页版入口（HTTP + SSE，零依赖）
+  server.ts                    网页版入口（HTTP + 轮询，零依赖）
   prompt.ts                    prompt 组装
   llm.ts                       OpenAI 兼容客户端
   state.ts                     精力曲线

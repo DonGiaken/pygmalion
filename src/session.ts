@@ -94,19 +94,13 @@ import { rngFromEnv } from "./rng.ts";
 import { describeEnergy, energyAt } from "./state.ts";
 import type { Affect } from "./types.ts";
 
-/** 启动时回灌多少轮历史对话；也是上下文窗口的固定大小（见 CONTEXT_WINDOW_ROUNDS） */
-const HISTORY_REPLAY = 24;
-
 /**
  * 上下文窗口：她真正看得到的最近轮数（以 user 消息为界）。
  *
  * ★ 必须和 prompt.ts 里写的「你只看得到最近 N 轮」一致（N 来自 recentTurns）。
- *   原来是只在启动时回灌、之后只 push 不裁剪 —— 服务跑得越久，
- *   实际喂给模型的窗口越长，而她被明确告知自己只有固定轮数：
- *   在"被告知看不到"的内容里做判断会抑制 recall，token 成本也无上限增长。
- *   现在每轮裁剪，窗口恒定。2026-12 起扩到 24 轮。
+ *   窗口从聊天库按 conversationId 读取，每轮裁剪，恒定不变。2026-12 起扩到 24 轮。
  */
-const CONTEXT_WINDOW_ROUNDS = HISTORY_REPLAY;
+const CONTEXT_WINDOW_ROUNDS = 24;
 
 /**
  * 把对话窗口裁剪到最近 maxRounds 轮（以 user 消息为界）。
@@ -270,7 +264,7 @@ export class Session {
 
   private extractor: Extractor;
   private rng: () => number;
-  /** 送给模型的对话上下文（内存态，与 memory.history 分开） */
+  /** 送给模型的对话上下文（内存态窗口，启动时从聊天库回灌） */
   private messages: ChatMessage[];
   private proactiveSent = false;
   private userEngaged = false;
@@ -405,15 +399,73 @@ export class Session {
     const init = (async () => {
       await this.memory.load();
       this.archived = await this.memory.applyForgetting(this.clock());
-      this.messages = this.memory.recentTurns(HISTORY_REPLAY).map((turn) => ({
-        role: turn.role === "user" ? ("user" as const) : ("assistant" as const),
-        content: turn.content,
-      }));
+      this.messages = this.recentWindowFromChatlog();
     })();
     this.initialization = init;
     // 初始化失败不要永久缓存 rejected promise，允许后续请求在数据库恢复后重试。
     init.catch(() => { if (this.initialization === init) this.initialization = null; });
     return init;
+  }
+
+  /**
+   * 从聊天库载入当前会话的最近窗口。
+   *
+   * 聊天库是原始对话的唯一持久源；长期记忆只负责语义回忆。
+   * 按 conversationId 取，所以不同联系人/房间的窗口不会互相串。
+   * 历史文件（history.jsonl）不再读取。
+   */
+  private recentWindowFromChatlog(): ChatMessage[] {
+    if (!this.chatlog || !this.chatlogConversationId) return [];
+    const collected: Message[] = [];
+    let before: number | undefined;
+    let beforeSeq: number | undefined;
+    // 每页 200 条；只为了凑够最近 24 个用户轮次，正常会话一页就够。
+    for (let pageNo = 0; pageNo < 50; pageNo++) {
+      const page = this.chatlog.listMessages({
+        conversationId: this.chatlogConversationId,
+        limit: 200,
+        ...(before === undefined ? {} : { before, beforeSeq }),
+      });
+      if (page.length === 0) break;
+      collected.unshift(...page);
+      const rounds = collected
+        .filter((message) => this.isWindowMessage(message))
+        .filter((message) => message.senderId !== this.selfParticipantId).length;
+      if (rounds > CONTEXT_WINDOW_ROUNDS) break;
+      if (page.length < 200) break;
+      const first = page[0]!;
+      before = first.createdAt;
+      beforeSeq = first.seq;
+    }
+    const window = collected
+      .filter((message) => this.isWindowMessage(message))
+      .map((message) => ({
+        role: message.senderId === this.selfParticipantId ? ("assistant" as const) : ("user" as const),
+        content: this.windowContent(message),
+      }));
+    return trimWindow(window, CONTEXT_WINDOW_ROUNDS);
+  }
+
+  private isWindowMessage(message: Message): boolean {
+    return message.type === "text" || message.type === "image";
+  }
+
+  /**
+   * 聊天库里的图片消息只存附件路径；给模型的窗口必须还是她当时看到的文字。
+   * 图像存储保持原样（文件 + 记忆表征），这里只按 messageId 找回 caption。
+   */
+  private windowContent(message: Message): string {
+    if (message.type !== "image") return message.content;
+    const isSelf = message.senderId === this.selfParticipantId;
+    const options = { scopeId: this.memoryScopeId, includeLegacy: this.includeLegacyMemory };
+    const imageId = this.memory.findImageByMessageId(message.id, options);
+    const caption = imageId
+      ? this.memory.recallImage(imageId, options).main?.text?.replace(/^他给我看过一张照片[，,]\s*/, "") ?? null
+      : null;
+    if (isSelf) return caption ? `（你发了一张图片：${caption}）` : "（你发了一张图片）";
+    return caption
+      ? `（他发来一张图片，你看到的是：${caption}）`
+      : "（他发来一张图片，但你没能看清里面是什么）";
   }
 
   // ------------------------------------------------------------ 查询
@@ -465,7 +517,7 @@ export class Session {
 
   /** 最近若干轮对话（供照见逻辑取"你最近说的话"） */
   recentTurns(n: number) {
-    return this.memory.recentTurns(n);
+    return this.messages.slice(-n);
   }
 
   stateSummary(): SessionState {
@@ -952,8 +1004,8 @@ export class Session {
   /**
    * 往聊天记录库写一条。
    *
-   * ★ 这是**双写**：内存里的窗口（memory.history）和持久记录（chatlog）
-   *   各写各的，互不影响。删人格不会影响记录，导出记录也不需要人格。
+   * ★ 聊天库是原始记录的持久源；内存里的窗口只是当前会话的临时回放。
+   *   删人格不会影响记录，导出记录也不需要人格。
    *   没注入 chatlog 时这是空操作。
    */
   private logToChatLog(
@@ -1002,8 +1054,6 @@ export class Session {
     // The sender calls this only after delivery, including proactive/time shortcut paths.
     this.messages.push({ role: "assistant", content: text });
     this.messages = trimWindow(this.messages, CONTEXT_WINDOW_ROUNDS);
-    this.memory.appendTurn({ role: "agent", content: text, at: new Date(at).toISOString() });
-    this.memory.saveHistory();
     this.affect = applyAgentTurn(this.affect, new Date(at));
     this.save();
     if (message) this.rememberLoggedMessage(message);
@@ -1066,7 +1116,7 @@ export class Session {
    * 生成回复 —— 允许她先"去翻一下以前的记录"。
    *
    * ★ 关键设计：
-   *   对话原文只有窗口内的 HISTORY_REPLAY 轮；更早的内容可能由自动记忆带出。
+   *   对话原文只有窗口内的 CONTEXT_WINDOW_ROUNDS 轮；更早的内容可能由自动记忆带出。
    *   自动记忆不是逐字档案，要核对原话/顺序时自己查（调 recall 工具）。
    *   查不到就如实说记不清 —— 不许凭印象编。
    *
@@ -1184,10 +1234,8 @@ export class Session {
     const timeAnswer = pureTimeAnswer(userText, now);
     if (timeAnswer) {
       const answer = timeAnswer;
-      this.memory.appendTurn({ role: "user", content: userText, at: now.toISOString() });
       this.messages.push({ role: "user", content: userText });
       this.messages = trimWindow(this.messages, CONTEXT_WINDOW_ROUNDS);
-      this.memory.saveHistory();
       return [answer];
     }
     // 时间流逝造成的回落，每轮都算一次
@@ -1284,7 +1332,7 @@ export class Session {
       turnDirective: renderDirective(sample, this.behavior),
       impressions: describeImpressions(loadImpressions(this.memoryDir), now),
       canRecall: this.chatlog !== null,
-      recentTurns: HISTORY_REPLAY,
+      recentTurns: CONTEXT_WINDOW_ROUNDS,
       thoughts: offeredThoughts,
       topicSeeds: offeredTopicSeeds,
       chatState: this.chatState,
@@ -1302,7 +1350,6 @@ export class Session {
     // ★ 窗口恒定：只保留最近 CONTEXT_WINDOW_ROUNDS 轮。否则服务跑得越久上下文越长，
     //   和提示词里写的窗口轮数自相矛盾（见 CONTEXT_WINDOW_ROUNDS）。
     this.messages = trimWindow(this.messages, CONTEXT_WINDOW_ROUNDS);
-    this.memory.appendTurn({ role: "user", content: userText, at: now.toISOString() });
     // 原始用户消息已经在抽取前保存/复用，不能在这里再次追加。
 
     // ★ 强制沉默钩子（只用于测试"沉默时也不能丢抽取"）。
@@ -1312,7 +1359,6 @@ export class Session {
       traceEvent("silent", { by: "force" });
       this.affect = applyUserTurn(this.affect, 0, now, intimacyCeiling(this.persona.config.createdAt, now));
       this.save();
-      this.memory.saveHistory();
       return [];
     }
 
@@ -1344,7 +1390,6 @@ export class Session {
         now,
       }));
       this.save();
-      this.memory.saveHistory();
       return [];
     }
 
@@ -1433,8 +1478,7 @@ export class Session {
     await this.activateMemory(memorySelection, turnId, now, scopeId);
 
     // Replies may still be cancelled/partially delivered. Only logAgentMessage adds
-    // actual assistant utterances to history, context and generated episodic memory.
-    this.memory.saveHistory();
+    // actual assistant utterances to the chatlog, context and generated episodic memory.
 
     // 余念生成放到后台（只产出"资料"，绝不强制发送）
     this.scheduleAfterthought(userText, agentText);
@@ -1494,10 +1538,9 @@ export class Session {
     this.markIgnoredOutreach();
     // 关键：退出时绝不再触碰嵌入式 SurrealKV 的 flush/close —— 它会触发主线程上的
     // 不可中断磁盘 fsync，卡死成 D 状态连 SIGKILL 都无效。事实/文本在每次写入时
-    // 已 fsync 落盘，这里只保存本地的轻量 JSONL 状态（affect/history/mind），不做
+    // 已 fsync 落盘，这里只保存本地的轻量状态（affect/mind），不做
     // 任何 embedding 补算或引擎往返。
     this.save();
-    this.memory.saveHistory();
     saveMind(this.memoryDir, this.mind);
   }
 }

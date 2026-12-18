@@ -97,7 +97,7 @@ async function main(): Promise<void> {
   });
   const chatlog = backupSqlite(chatlogPath(), "chat.sqlite3");
   const registry = backupSqlite(registryPath(), "registry.sqlite3");
-  for (const name of ["affect.json", "mind.json", "history.jsonl", "impressions.jsonl", "self_narrative.md", "config.json", "persona.md", "behavior.json"]) {
+  for (const name of ["affect.json", "mind.json", "impressions.jsonl", "self_narrative.md", "config.json", "persona.md", "behavior.json"]) {
     const src = ["config.json", "persona.md", "behavior.json"].includes(name)
       ? join(personaDir(persona), name) : join(memoryDir, name);
     copyText(src, `persona/${name}`);

@@ -132,8 +132,8 @@ const COMMANDS: Record<string, Command> = {
   },
   import: {
     script: "import-history.ts",
-    summary: "把已有的 history.jsonl 导进聊天库（界面才能显示旧记录）",
-    note: "幂等：按时间戳+内容去重，可重复跑",
+    summary: "一次性迁移旧 memory/history.jsonl 到聊天库",
+    note: "默认 dry-run；加 --yes 写入；按同内容+时间窗匹配，稳定 id 幂等",
   },
   memorycheck: {
     script: "check-memory.ts",
