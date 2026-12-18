@@ -44,6 +44,17 @@ export interface AvatarContact {
   updatedAt: string;
 }
 
+export interface WebAccount {
+  id: string;
+  username: string;
+  passwordHash: string;
+  contactId: string;
+  role: ContactRole;
+  disabled: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
 const DDL = `
 CREATE TABLE IF NOT EXISTS contacts (
   id           TEXT PRIMARY KEY,
@@ -72,6 +83,18 @@ CREATE TABLE IF NOT EXISTS avatar_contacts (
   PRIMARY KEY (avatar_id, contact_id),
   UNIQUE (avatar_id, conversation_id)
 );
+
+CREATE TABLE IF NOT EXISTS web_accounts (
+  id            TEXT PRIMARY KEY,
+  username      TEXT NOT NULL COLLATE NOCASE UNIQUE,
+  password_hash TEXT NOT NULL,
+  contact_id    TEXT NOT NULL UNIQUE REFERENCES contacts(id) ON DELETE CASCADE,
+  role          TEXT NOT NULL CHECK (role IN ('host', 'guest')),
+  disabled      INTEGER NOT NULL DEFAULT 0,
+  created_at    TEXT NOT NULL,
+  updated_at    TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS web_accounts_one_host ON web_accounts(role) WHERE role = 'host';
 
 CREATE TABLE IF NOT EXISTS contact_relations (
   avatar_id  TEXT NOT NULL,
@@ -259,6 +282,84 @@ export function listAvatarContacts(avatarId: string): Array<AvatarContact & { co
   }));
 }
 
+function rowToWebAccount(row: Record<string, unknown>): WebAccount {
+  return {
+    id: String(row["id"]),
+    username: String(row["username"]),
+    passwordHash: String(row["password_hash"]),
+    contactId: String(row["contact_id"]),
+    role: String(row["role"]) === "host" ? "host" : "guest",
+    disabled: Number(row["disabled"]) !== 0,
+    createdAt: String(row["created_at"]),
+    updatedAt: String(row["updated_at"]),
+  };
+}
+
+export function countWebAccounts(): number {
+  return Number((open().prepare("SELECT COUNT(*) AS n FROM web_accounts").get() as { n: number }).n);
+}
+
+export function getWebAccountByUsername(username: string): WebAccount | null {
+  const row = open().prepare("SELECT * FROM web_accounts WHERE username = ? COLLATE NOCASE").get(username) as
+    | Record<string, unknown>
+    | undefined;
+  return row ? rowToWebAccount(row) : null;
+}
+
+export function getWebAccountById(id: string): WebAccount | null {
+  const row = open().prepare("SELECT * FROM web_accounts WHERE id = ?").get(id) as
+    | Record<string, unknown>
+    | undefined;
+  return row ? rowToWebAccount(row) : null;
+}
+
+export function getWebAccountByContact(contactId: string): WebAccount | null {
+  const row = open().prepare("SELECT * FROM web_accounts WHERE contact_id = ?").get(contactId) as
+    | Record<string, unknown>
+    | undefined;
+  return row ? rowToWebAccount(row) : null;
+}
+
+export function listWebAccounts(): WebAccount[] {
+  return (open().prepare("SELECT * FROM web_accounts ORDER BY created_at").all() as Array<Record<string, unknown>>)
+    .map(rowToWebAccount);
+}
+
+export function createWebAccount(input: {
+  username: string;
+  passwordHash: string;
+  contactId: string;
+  role?: ContactRole;
+}): WebAccount {
+  const username = input.username.trim();
+  if (!username) throw new Error("用户名不能为空");
+  const contact = getContact(input.contactId);
+  if (!contact) throw new Error(`没有这个联系人：${input.contactId}`);
+  const role = input.role ?? contact.role;
+  if (role !== contact.role) throw new Error("网页账号角色必须和联系人的 host/guest 一致");
+  const id = `web-${randomUUID()}`;
+  const at = nowIso();
+  open().prepare(
+    `INSERT INTO web_accounts (id, username, password_hash, contact_id, role, disabled, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, 0, ?, ?)`,
+  ).run(id, username, input.passwordHash, input.contactId, role, at, at);
+  return getWebAccountById(id)!;
+}
+
+export function setWebAccountPassword(id: string, passwordHash: string): boolean {
+  const info = open().prepare(
+    "UPDATE web_accounts SET password_hash = ?, updated_at = ? WHERE id = ?",
+  ).run(passwordHash, nowIso(), id);
+  return Number(info.changes ?? 0) > 0;
+}
+
+export function setWebAccountDisabled(id: string, disabled: boolean): boolean {
+  const info = open().prepare(
+    "UPDATE web_accounts SET disabled = ?, updated_at = ? WHERE id = ?",
+  ).run(disabled ? 1 : 0, nowIso(), id);
+  return Number(info.changes ?? 0) > 0;
+}
+
 export function loadRelationState(avatarId: string, contactId: string): RelationState | null {
   const row = open().prepare(
     "SELECT state_json FROM contact_relations WHERE avatar_id = ? AND contact_id = ?",
@@ -284,6 +385,7 @@ export function saveRelationState(avatarId: string, contactId: string, state: Re
 /** 测试用：清空联系人/账号/关系表并关闭句柄。 */
 export function resetContactsForTest(): void {
   if (db) {
+    db.exec("DELETE FROM web_accounts");
     db.exec("DELETE FROM contact_relations");
     db.exec("DELETE FROM avatar_contacts");
     db.exec("DELETE FROM accounts");

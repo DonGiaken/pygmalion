@@ -11,6 +11,7 @@
  *   - 她的多条消息按真人节奏逐条推送（复用 src/session.ts 的延迟函数）
  */
 
+import { AsyncLocalStorage } from "node:async_hooks";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { join } from "node:path";
@@ -22,12 +23,22 @@ import {
   accountForContact,
   avatarContact,
   contactForParticipant,
+  countWebAccounts,
   ensureAvatarContact,
   ensureGuestContact,
   ensureHostContact,
   getContact,
+  getHostContact,
+  getWebAccountByContact,
+  getWebAccountById,
+  getWebAccountByUsername,
+  listWebAccounts,
+  setWebAccountDisabled,
+  setWebAccountPassword,
+  type WebAccount,
 } from "./contacts.ts";
-import { Auth } from "./auth.ts";
+import { Auth, hashPassword, type AuthSession } from "./auth.ts";
+import { provisionGuestWebAccount, provisionHostWebAccount } from "./web-accounts.ts";
 import { mirrorLine, shouldMirror } from "./mirror.ts";
 import { TYPING_GRACE_MS, TYPING_IDLE_MS } from "./timing.ts";
 import { buildMiraProfile, generateAsMira, sampleNoPunct, sampleTargetChars } from "./mira.ts";
@@ -68,6 +79,17 @@ import {
 // 进程级兜底要用到问题记录；它的变量必须先于处理器初始化，否则 TDZ 会把
 // 原本的错误遮成 "Cannot access 'lastProblem' before initialization"。
 let lastProblem: { message: string; at: number } | null = null;
+
+/** 每个请求的登录身份；所有会话/路由必须按它过滤。 */
+interface RequestIdentity {
+  accountId: string | null;
+  username: string;
+  role: "host" | "guest";
+  contactId: string;
+  displayName: string;
+}
+
+const requestScope = new AsyncLocalStorage<{ identity: RequestIdentity | null }>();
 
 // ★ 进程级兜底：SurrealDB/LLM 等后台异步失败不能让整个进程崩溃退出。
 //   否则容器会陷入“崩溃→重启→重新加载整库→再崩溃”的循环，低内存机器很容易被拖死。
@@ -148,8 +170,8 @@ function parseImage(
 //
 //   代价是"发到一半"的状态不再由推送告知，改由 /api/since 的 typing 字段轮询获得。
 
-/** 她正在把回复发出去（含多条之间的间隔） */
-let sending = false;
+/** 当前正在把回复发出去的联系人（含多条之间的间隔）；按联系人隔离。 */
+const sendingContacts = new Set<string>();
 
 // ---------------------------------------------------------------- 回合队列
 //
@@ -159,22 +181,24 @@ let sending = false;
 //   她一条接一条回应 —— Session.respond 会改写上下文窗口，
 //   并发跑会互相踩踏，所以必须串行。
 
-/** 还在队列里等着的回合数（含正在跑的那一轮）。轮询用它报告"她正在忙"。 */
-let queuedTurns = 0;
+/** 每个联系人还在队列里等着的回合数（含正在跑的那一轮）。 */
+const queuedTurnsByContact = new Map<string, number>();
 let turnChain: Promise<void> = Promise.resolve();
 let shuttingDown = false;
 
-function enqueueTurn(run: () => Promise<void>): void {
+function enqueueTurn(run: () => Promise<void>, contactId: string = HOST_CONTACT_ID): void {
   if (shuttingDown) return;
-  queuedTurns++;
+  queuedTurnsByContact.set(contactId, (queuedTurnsByContact.get(contactId) ?? 0) + 1);
   turnChain = turnChain
     .then(run)
     .catch((error) => {
-      sending = false;
+      sendingContacts.delete(contactId);
       reportProblem((error as Error).message);
     })
     .finally(() => {
-      queuedTurns--;
+      const left = (queuedTurnsByContact.get(contactId) ?? 1) - 1;
+      if (left <= 0) queuedTurnsByContact.delete(contactId);
+      else queuedTurnsByContact.set(contactId, left);
     });
 }
 
@@ -261,16 +285,16 @@ function conversationIdFor(avatarId: string, contactId: string): string {
   return conversationId;
 }
 
-/** host 的会话 id（原 convIdFor 的所有调用方保持语义不变）。 */
+/** 当前请求联系人的会话 id；无请求上下文（后台定时任务）时退回 host。 */
 function convIdFor(avatarId: string): string {
-  return conversationIdFor(avatarId, HOST_CONTACT_ID);
+  return conversationIdFor(avatarId, currentContactId());
 }
 
 function sessionFor(
   personaId: string,
   avatarId: string,
   fresh = false,
-  contactId: string = HOST_CONTACT_ID,
+  contactId: string = currentContactId(),
 ): Session {
   const key = `${avatarId}:${personaId}:${contactId}`;
   const existing = sessions.get(key);
@@ -373,7 +397,7 @@ function swapSessionTo(avatarId: string, personaId: string, avatarName: string):
     currentAvatar.personas.length = 0;
     currentAvatar.personas.push(...(getAvatar(avatarId)?.personas ?? [personaId]));
     session = next;
-  });
+  }, HOST_CONTACT_ID);
 }
 
 const INDEX_PATH = join(PROJECT_ROOT, "public", "index.html");
@@ -435,13 +459,15 @@ async function maybeReachOut(): Promise<void> {
 /** 按真人节奏逐条推送 */
 async function pushMessages(messages: string[], sender: Session): Promise<void> {
   const energy = sender.energyNow();
-  sending = true;
+  sendingContacts.add(sender.contactId);
 
   // ★ 先等他打完 —— 他还在敲的时候插话是最不像人的地方
-  if (SIMULATE_DELAY) await waitForUserToStopTyping();
+  if (SIMULATE_DELAY) await waitForUserToStopTyping(sender.contactId);
 
   const replyChars = messages.join("").length;
-  if (SIMULATE_DELAY) await sleep(thinkDelayMs(energy, replyChars, lastUserText));
+  if (SIMULATE_DELAY) await sleep(
+    thinkDelayMs(energy, replyChars, lastUserTextByContact.get(sender.contactId) ?? ""),
+  );
 
   for (const [index, message] of messages.entries()) {
     if (index > 0 && SIMULATE_DELAY) {
@@ -452,7 +478,7 @@ async function pushMessages(messages: string[], sender: Session): Promise<void> 
     sender.logAgentMessage(message);
   }
 
-  sending = false;
+  sendingContacts.delete(sender.contactId);
 
   // 记忆抽取在后台跑；等它结束再让状态可查，
   // 否则界面上"她记得的事"要刷新页面才更新。
@@ -509,8 +535,22 @@ async function handleSend(req: IncomingMessage, res: ServerResponse): Promise<vo
     return;
   }
 
+  const identity = currentIdentity();
+  const contact = getContact(identity.contactId);
+  const actorParticipant = userParticipantForContact(identity.contactId);
+  if (!contact || !actorParticipant) {
+    json(res, 500, { error: "当前登录账号没有可用的聊天身份" });
+    return;
+  }
+  // guest 不能通过请求参数切换人格；host 仍可按原逻辑在已挂人格内切换。
+  if (identity.role !== "host") persona = currentAvatar.currentPersona;
+
   // ── 镜子模式：用你自己的说话方式回应你 ──
   if (mode === "mira") {
+    if (identity.role !== "host") {
+      json(res, 403, { error: "镜子房间只对 host 开放" });
+      return;
+    }
     if (image) {
       json(res, 400, { error: "镜子还看不了图片" });
       return;
@@ -547,9 +587,10 @@ async function handleSend(req: IncomingMessage, res: ServerResponse): Promise<vo
           });
         }
       } catch (error) {
+        sendingContacts.delete(HOST_CONTACT_ID);
         reportProblem((error as Error).message);
       }
-    });
+    }, HOST_CONTACT_ID);
     return;
   }
 
@@ -559,14 +600,14 @@ async function handleSend(req: IncomingMessage, res: ServerResponse): Promise<vo
     json(res, 400, { error: `没有这个人格：${persona}（可先 pnpm new-persona ${persona}）` });
     return;
   }
-  // ★ 像内切换人格：人格已存在就自动挂到当前像下（记忆/记录保持连贯）
-  if (!currentAvatar.personas.includes(persona)) {
+  // ★ 像内切换人格：host 可以把已存在的人格挂到当前像下；guest 只能跟随当前人格。
+  if (identity.role === "host" && !currentAvatar.personas.includes(persona)) {
     addPersonaToAvatar(currentAvatar.id, persona);
   }
-  const s = sessionFor(persona, currentAvatar.id);
+  const s = sessionFor(persona, currentAvatar.id, false, identity.contactId);
   // Capture request identity before a queued turn can outlive a UI avatar switch.
   const turnAvatarId = currentAvatar.id;
-  const turnConversationId = convIdFor(turnAvatarId);
+  const turnConversationId = conversationIdFor(turnAvatarId, identity.contactId);
   const turnScopeId = `${persona}:${turnConversationId}`;
   await s.ready();
   if (shuttingDown) {
@@ -586,14 +627,14 @@ async function handleSend(req: IncomingMessage, res: ServerResponse): Promise<vo
     const logged = chatlog.appendMessage({
       ...(clientId ? { id: clientId } : {}),
       conversationId: turnConversationId,
-      senderId: chUser.id,
+      senderId: actorParticipant,
       content: `uploads/${fileName}`,
       type: "image",
     });
     // Persist the received attachment reference even if vision processing later fails.
     s.rememberLoggedMessage(logged);
 
-    lastUserTypingAt = 0;
+    lastUserTypingAtByContact.delete(identity.contactId);
     json(res, 202, { ok: true });
 
     enqueueTurn(async () => {
@@ -636,7 +677,7 @@ async function handleSend(req: IncomingMessage, res: ServerResponse): Promise<vo
           (text) => ({ text }),
         );
         const imageMemoryId = await s.memory.addImageMemory({
-          caption: concepts.caption || "他给我看过一张照片",
+          caption: concepts.caption || `${s.contactLabel}给我看过一张照片`,
           concepts: conceptRows,
           vImage,
           meta: {
@@ -652,7 +693,7 @@ async function handleSend(req: IncomingMessage, res: ServerResponse): Promise<vo
           evidence: {
             id: `${turnScopeId}:message:${logged?.id ?? fileName}:image`,
             scopeId: turnScopeId, observerId: persona,
-            participantIds: [chUser.id, botIdFor(turnAvatarId)],
+            participantIds: [actorParticipant, botIdFor(turnAvatarId)],
             modality: "image", source: "user",
             sourceRef: logged ? `chatlog:${logged.id}` : `uploads/${fileName}`,
             occurredAt: logged ? logged.createdAt / 1000 : Date.now() / 1000,
@@ -687,9 +728,9 @@ async function handleSend(req: IncomingMessage, res: ServerResponse): Promise<vo
         ? concepts.caption.replace(/^他给我看过一张照片[，,]\s*/, "")
         : null;
       const herView = viewCaption
-        ? `${text ? text + "\n" : ""}（他发来一张图片，你看到的是：${viewCaption}）`
-        : `${text ? text + "\n" : ""}（他发来一张图片，但你没能看清里面是什么）`;
-      lastUserText = herView;
+        ? `${text ? text + "\n" : ""}（${s.contactLabel}发来一张图片，你看到的是：${viewCaption}）`
+        : `${text ? text + "\n" : ""}（${s.contactLabel}发来一张图片，但你没能看清里面是什么）`;
+      lastUserTextByContact.set(identity.contactId, herView);
       try {
         const messages = await s.respond(herView, {
           messageId: logged?.id ?? clientId,
@@ -699,7 +740,7 @@ async function handleSend(req: IncomingMessage, res: ServerResponse): Promise<vo
           extractInput: text,
         });
         if (messages.length === 0) {
-          sending = false;
+          sendingContacts.delete(identity.contactId);
           if (s.lastTurnSilent) return;
           reportProblem("她这次没有输出");
           return;
@@ -707,10 +748,10 @@ async function handleSend(req: IncomingMessage, res: ServerResponse): Promise<vo
         await pushMessages(messages, s);
         traceEvent("sent", { messages });
       } catch (error) {
-        sending = false;
+        sendingContacts.delete(identity.contactId);
         reportProblem((error as Error).message);
       }
-    });
+    }, identity.contactId);
     return;
   }
 
@@ -720,14 +761,14 @@ async function handleSend(req: IncomingMessage, res: ServerResponse): Promise<vo
   //   否则排队期间新发进来的话会被她"提前看到"（答非所问）。
   const logged = s.logUserMessage(text, clientId);
 
-  lastUserTypingAt = 0; // 发出去了就不再算"正在输入"
+  lastUserTypingAtByContact.delete(identity.contactId); // 发出去了就不再算"正在输入"
 
   // 立刻返回，内容通过轮询拿到 —— 手机端不用干等 HTTP 响应
   json(res, 202, { ok: true });
 
   enqueueTurn(async () => {
     // ★ 轮到这一条时才把它设为"最近的话"：思考延迟要看的是**被回应**的那句
-    lastUserText = text;
+    lastUserTextByContact.set(identity.contactId, text);
     try {
       const messages = await s.respond(text, {
         messageId: logged?.id ?? clientId,
@@ -735,7 +776,7 @@ async function handleSend(req: IncomingMessage, res: ServerResponse): Promise<vo
         recallBeforeAt: logged?.createdAt,
       });
       if (messages.length === 0) {
-        sending = false;
+        sendingContacts.delete(identity.contactId);
         // 她选择不回复，不是出错
         if (s.lastTurnSilent) return;
         reportProblem("她这次没有输出");
@@ -744,10 +785,10 @@ async function handleSend(req: IncomingMessage, res: ServerResponse): Promise<vo
       await pushMessages(messages, s);
       traceEvent("sent", { messages });
     } catch (error) {
-      sending = false;
+      sendingContacts.delete(identity.contactId);
       reportProblem((error as Error).message);
     }
-  });
+  }, identity.contactId);
 }
 
 
@@ -827,7 +868,7 @@ function loadMira(): MiraState {
  *   她"在不在打字"要影响**回复时机**。前端只知道自己的状态，
  *   而决定何时发送的是服务端。所以前端只发心跳，等待由这边做。
  */
-let lastUserTypingAt = 0;
+const lastUserTypingAtByContact = new Map<string, number>();
 
 /**
  * 最近一次失败。
@@ -842,15 +883,16 @@ function reportProblem(message: string): void {
   console.error(`[pygmalion] 出错：${message}`);
 }
 
-/** 用户最近那句话（用于判断"是不是还没说完"） */
-let lastUserText = "";
+/** 每个联系人最近那句话（用于判断"是不是还没说完"）。 */
+const lastUserTextByContact = new Map<string, string>();
 
-async function waitForUserToStopTyping(): Promise<void> {
+async function waitForUserToStopTyping(contactId: string = HOST_CONTACT_ID): Promise<void> {
   const startedAt = Date.now();
   for (;;) {
-    const idleFor = Date.now() - lastUserTypingAt;
+    const lastAt = lastUserTypingAtByContact.get(contactId) ?? 0;
+    const idleFor = Date.now() - lastAt;
     // 从没打过字，或已经停手，或等太久了
-    if (lastUserTypingAt === 0 || idleFor >= TYPING_IDLE_MS) return;
+    if (lastAt === 0 || idleFor >= TYPING_IDLE_MS) return;
     if (Date.now() - startedAt >= TYPING_GRACE_MS) return;
     await new Promise((r) => setTimeout(r, 250));
   }
@@ -922,9 +964,28 @@ function liveCredentials(): { user: string; password: string } {
   };
 }
 
+/** 首次启动时把 .env 的一次性 host 凭据写进 web_accounts；之后登录只认数据库。 */
+function bootstrapHostWebAccount(): void {
+  if (getWebAccountByContact(HOST_CONTACT_ID)) return;
+  const creds = liveCredentials();
+  if (!creds.user || !creds.password) return;
+  try {
+    provisionHostWebAccount({ username: creds.user, password: creds.password });
+    console.log(`[pygmalion] 已把 host 网页账号写入数据库：${creds.user}（之后 .env 凭据不再用于登录）`);
+  } catch (error) {
+    console.error(`[pygmalion] host 网页账号初始化失败：${(error as Error).message}`);
+  }
+}
+
+bootstrapHostWebAccount();
+
 const AUTH = new Auth({
-  credentials: liveCredentials,
   token: process.env["PYGMALION_TOKEN"],
+  accounts: {
+    findByUsername: (username) => getWebAccountByUsername(username),
+    findById: (id) => getWebAccountById(id),
+    count: countWebAccounts,
+  },
 });
 AUTH.prune();
 
@@ -958,15 +1019,80 @@ function readCookie(req: IncomingMessage, name: string): string | null {
   return null;
 }
 
-/** 返回 true 表示已放行；false 表示已经回了 401 */
-function guard(req: IncomingMessage, res: ServerResponse, url: URL): boolean {
-  // 只绑本机时不做认证：外部本来就够不着
-  if (LOOPBACK_ONLY) return true;
-  if (!AUTH.required) return true;
+/** 把请求身份写进 AsyncLocalStorage；所有路由都从这里取当前联系人。 */
+function setRequestIdentity(identity: RequestIdentity): RequestIdentity {
+  const store = requestScope.getStore();
+  if (store) store.identity = identity;
+  return identity;
+}
+
+function hostIdentity(): RequestIdentity {
+  const account = getWebAccountByContact(HOST_CONTACT_ID);
+  const contact = getContact(HOST_CONTACT_ID);
+  return {
+    accountId: account?.id ?? null,
+    username: account?.username ?? "host",
+    role: "host",
+    contactId: HOST_CONTACT_ID,
+    displayName: contact?.displayName ?? "你",
+  };
+}
+
+function identityFromAuthSession(session: AuthSession): RequestIdentity | null {
+  // 静态令牌 / 旧单账号会话没有 accountId：只映射成 host。
+  if (!session.accountId && !session.contactId) return hostIdentity();
+  const account = session.accountId ? getWebAccountById(session.accountId) : null;
+  if (session.accountId && !account) return null;
+  const contact = getContact(account?.contactId ?? session.contactId ?? HOST_CONTACT_ID);
+  if (!contact) return null;
+  return {
+    accountId: account?.id ?? session.accountId ?? null,
+    username: account?.username ?? session.user,
+    role: contact.role,
+    contactId: contact.id,
+    displayName: contact.displayName,
+  };
+}
+
+function currentIdentity(): RequestIdentity {
+  return requestScope.getStore()?.identity ?? hostIdentity();
+}
+
+function currentContactId(): string {
+  return currentIdentity().contactId;
+}
+
+function requireHost(res: ServerResponse): boolean {
+  if (currentIdentity().role === "host") return true;
+  json(res, 403, { error: "只有 host 可以修改人格、像或账号设置" });
+  return false;
+}
+
+function publicWebAccount(account: WebAccount): Record<string, unknown> {
+  const contact = getContact(account.contactId);
+  return {
+    id: account.id,
+    username: account.username,
+    contactId: account.contactId,
+    role: account.role,
+    displayName: contact?.displayName ?? account.username,
+    disabled: account.disabled,
+    createdAt: account.createdAt,
+  };
+}
+
+/** 当前请求对应的联系人聊天账号（host=chen；guest=该联系人第一个渠道账号）。 */
+function userParticipantForContact(contactId: string): string | null {
+  return accountForContact(contactId)?.participantId ?? null;
+}
+
+/** 返回身份表示已放行；返回 null 表示已经回了 401/登录页。 */
+function guard(req: IncomingMessage, res: ServerResponse, url: URL): RequestIdentity | null {
+  if (!AUTH.required) return setRequestIdentity(hostIdentity());
 
   // 1) 静态令牌链接（给命令行 / 临时分享用）：种 cookie 后跳到干净地址
   const fromQuery = url.searchParams.get("t");
-  if (fromQuery && AUTH.verify(fromQuery) && AUTH.mode === "token") {
+  if (fromQuery && AUTH.verify(fromQuery) && AUTH.resolve(fromQuery)?.user === "token") {
     res.setHeader(
       "Set-Cookie",
       `${COOKIE_NAME}=${fromQuery}; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000`,
@@ -976,15 +1102,23 @@ function guard(req: IncomingMessage, res: ServerResponse, url: URL): boolean {
     const qs = url.searchParams.toString();
     res.writeHead(302, { Location: (url.pathname || "/") + (qs ? `?${qs}` : "") });
     res.end();
-    return false;
+    return null;
   }
 
   // 2) 会话 cookie
-  if (AUTH.verify(readCookie(req, COOKIE_NAME))) return true;
+  const cookieSession = AUTH.resolve(readCookie(req, COOKIE_NAME));
+  if (cookieSession) {
+    const identity = identityFromAuthSession(cookieSession);
+    if (identity) return setRequestIdentity(identity);
+  }
 
   // 3) 命令行 / 客户端用 Bearer
   const bearer = (req.headers.authorization ?? "").replace(/^Bearer\s+/i, "");
-  if (bearer && AUTH.verify(bearer)) return true;
+  const bearerSession = AUTH.resolve(bearer);
+  if (bearerSession) {
+    const identity = identityFromAuthSession(bearerSession);
+    if (identity) return setRequestIdentity(identity);
+  }
 
   // 给一个能输令牌的页面。直接甩 JSON 只会让人一脸问号。
   const wantsHtml = (req.headers.accept ?? "").includes("text/html");
@@ -1043,22 +1177,24 @@ document.getElementById("f").addEventListener("submit", async (e) => {
 </body></html>`;
     res.writeHead(401, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" });
     res.end(html);
-    return false;
+    return null;
   }
 
   json(res, 401, { error: "未认证" });
-  return false;
+  return null;
 }
 
 const activeRequests = new Set<Promise<void>>();
 const server = createServer((req, res) => {
-  const request = handleRequest(req, res).catch((error: unknown) => {
-    reportProblem(error instanceof Error ? error.message : "请求失败");
-    if (!res.headersSent) json(res, 503, { error: "请求未完成，请检查服务状态；记忆写入不能视为成功" });
-    else if (!res.writableEnded) res.end();
+  requestScope.run({ identity: null }, () => {
+    const request = handleRequest(req, res).catch((error: unknown) => {
+      reportProblem(error instanceof Error ? error.message : "请求失败");
+      if (!res.headersSent) json(res, 503, { error: "请求未完成，请检查服务状态；记忆写入不能视为成功" });
+      else if (!res.writableEnded) res.end();
+    });
+    activeRequests.add(request);
+    void request.then(() => activeRequests.delete(request), () => activeRequests.delete(request));
   });
-  activeRequests.add(request);
-  void request.then(() => activeRequests.delete(request), () => activeRequests.delete(request));
 });
 
 async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
@@ -1112,7 +1248,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     return;
   }
 
-  // ★ 认证必须在任何路由之前
+  // ★ 认证必须在任何路由之前；guard 同时把请求身份写进 requestScope。
   if (!guard(req, res, url)) return;
 
   if (req.method === "GET" && (url.pathname === "/" || url.pathname === "/index.html")) {
@@ -1129,6 +1265,10 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
 
   // 主动搭话的检查曾经挂在 SSE 连接上；现在由定时器按需触发（见文件末尾）。
   if (req.method === "GET" && url.pathname === "/api/mirror") {
+    if (currentIdentity().role !== "host") {
+      json(res, 403, { error: "镜子房间只对 host 开放" });
+      return;
+    }
     const latest = recentUserMessages(1)[0] ?? "";
     const line = shouldMirror(latest)
       ? mirrorLine(recentUserMessages(8), loadCorpus())
@@ -1139,7 +1279,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
 
   if (req.method === "POST" && url.pathname === "/api/typing") {
     // 心跳：前端每次输入都打一下，服务端据此判断"他还在打"
-    lastUserTypingAt = Date.now();
+    lastUserTypingAtByContact.set(currentContactId(), Date.now());
     json(res, 200, { ok: true });
     return;
   }
@@ -1203,9 +1343,12 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
   //   按聊天消息 id 找到图像记忆 → 聚合存活概念 → 文生图重绘 → 语义相似度（不代表细节保真）。
   //   没配 GEN_* 时只有文字回想；生成失败同理。
   if (req.method === "POST" && url.pathname === "/api/recall-image") {
-    const recallSession = session;
+    const recallSession = sessionFor(currentAvatar.currentPersona, currentAvatar.id);
     const recallMemory = recallSession.memory;
-    const recallOptions = { scopeId: `${currentAvatar.currentPersona}:${convIdFor(currentAvatar.id)}`, includeLegacy: true };
+    const recallOptions = {
+      scopeId: `${currentAvatar.currentPersona}:${convIdFor(currentAvatar.id)}`,
+      includeLegacy: currentIdentity().role === "host",
+    };
     await recallSession.ready();
     await recallMemory.refresh();
     await (async () => {
@@ -1285,10 +1428,14 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
   //   给一张图（image dataUrl，或已有图片消息的 messageId）→ 检测要素 →
   //   与库里全部要素行比余弦 → 返回"哪张照片、哪个要素、相似度"。
   if (req.method === "POST" && url.pathname === "/api/find-similar") {
-    const searchSession = session;
+    const searchSession = sessionFor(currentAvatar.currentPersona, currentAvatar.id);
     const searchMemory = searchSession.memory;
     const searchConversationId = convIdFor(currentAvatar.id);
-    const searchOptions = { scopeId: `${currentAvatar.currentPersona}:${searchConversationId}`, includeLegacy: true };
+    const searchOptions = {
+      scopeId: `${currentAvatar.currentPersona}:${searchConversationId}`,
+      includeLegacy: currentIdentity().role === "host",
+    };
+    const searchParticipant = userParticipantForContact(currentContactId());
     await searchSession.ready();
     await searchMemory.refresh();
     await (async () => {
@@ -1301,7 +1448,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
         };
         if (typeof body.messageId === "string" && body.messageId.trim()) {
           const msg = chatlog.getMessage(body.messageId.trim());
-          if (!msg || msg.type !== "image" || msg.conversationId !== searchConversationId || msg.senderId !== chUser.id) {
+          if (!msg || msg.type !== "image" || msg.conversationId !== searchConversationId || msg.senderId !== searchParticipant) {
             json(res, 404, { error: "没有这条图片消息" });
             return;
           }
@@ -1367,10 +1514,14 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     //   这是两件事，不要混。
     //   conv=mirror 时取镜子的会话；否则取**当前像**的会话 ——
     //   像内换人格记录连贯，换像则记录也换。
-    const conv =
-      url.searchParams.get("conv") === "mirror"
-        ? CHATLOG_MIRROR_CONV
-        : convIdFor(currentAvatar.id);
+    const mirror = url.searchParams.get("conv") === "mirror";
+    if (mirror && currentIdentity().role !== "host") {
+      json(res, 403, { error: "镜子房间只对 host 开放" });
+      return;
+    }
+    const conv = mirror
+      ? CHATLOG_MIRROR_CONV
+      : convIdFor(currentAvatar.id);
     const limitRaw = Number(url.searchParams.get("limit") ?? 50);
     const beforeRaw = url.searchParams.get("before");
     // ★ 翻页游标用 (before, beforeSeq) 复合：同毫秒写进的多条消息，
@@ -1402,10 +1553,14 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     //   本地正常、公网一个字节都不流（实测）。轮询任何代理都能过。
     //   ★ 游标优先用 afterSeq（写入序，严格单调，同毫秒也不漏不重）；
     //   after 是旧客户端的回退。conv=mirror 取镜子的会话，否则取当前像。
-    const conv =
-      url.searchParams.get("conv") === "mirror"
-        ? CHATLOG_MIRROR_CONV
-        : convIdFor(currentAvatar.id);
+    const mirror = url.searchParams.get("conv") === "mirror";
+    if (mirror && currentIdentity().role !== "host") {
+      json(res, 403, { error: "镜子房间只对 host 开放" });
+      return;
+    }
+    const conv = mirror
+      ? CHATLOG_MIRROR_CONV
+      : convIdFor(currentAvatar.id);
     const after = Number(url.searchParams.get("after") ?? 0);
     const afterSeqRaw = url.searchParams.get("afterSeq");
     const afterSeq = afterSeqRaw === null ? 0 : Number(afterSeqRaw);
@@ -1423,7 +1578,10 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
         text: m.content,
         type: m.type,
       })),
-      typing: sending || session.isBusy || queuedTurns > 0,
+      typing:
+        sendingContacts.has(currentContactId()) ||
+        sessionFor(currentAvatar.currentPersona, currentAvatar.id).isBusy ||
+        (queuedTurnsByContact.get(currentContactId()) ?? 0) > 0,
       // 失败要让界面看见，否则"发了没回"变成无声的黑洞
       problem: lastProblem && lastProblem.at > after ? lastProblem : null,
     });
@@ -1446,6 +1604,98 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     return;
   }
 
+  if (req.method === "GET" && url.pathname === "/api/me") {
+    const identity = currentIdentity();
+    json(res, 200, {
+      username: identity.username,
+      role: identity.role,
+      contactId: identity.contactId,
+      displayName: identity.displayName,
+      accountId: identity.accountId,
+    });
+    return;
+  }
+
+  // ── 账号管理：只有 host 能看/建/改；不提供公开注册 ──
+  if (req.method === "GET" && url.pathname === "/api/accounts") {
+    if (!requireHost(res)) return;
+    json(res, 200, { accounts: listWebAccounts().map(publicWebAccount) });
+    return;
+  }
+
+  if (req.method === "POST" && url.pathname === "/api/accounts") {
+    if (!requireHost(res)) return;
+    let body: Record<string, unknown> = {};
+    try {
+      body = JSON.parse(await readBody(req)) as Record<string, unknown>;
+    } catch {
+      json(res, 400, { error: "请求体不是合法 JSON" });
+      return;
+    }
+    const username = typeof body["username"] === "string" ? body["username"] : "";
+    const password = typeof body["password"] === "string" ? body["password"] : "";
+    const displayName = typeof body["displayName"] === "string" ? body["displayName"] : undefined;
+    try {
+      const account = provisionGuestWebAccount(chatlog, { username, password, displayName });
+      json(res, 200, { ok: true, account: publicWebAccount(account) });
+    } catch (error) {
+      json(res, 400, { error: (error as Error).message });
+    }
+    return;
+  }
+
+  if (req.method === "POST" && url.pathname === "/api/accounts/password") {
+    if (!requireHost(res)) return;
+    let body: Record<string, unknown> = {};
+    try {
+      body = JSON.parse(await readBody(req)) as Record<string, unknown>;
+    } catch {
+      json(res, 400, { error: "请求体不是合法 JSON" });
+      return;
+    }
+    const id = typeof body["id"] === "string" ? body["id"] : "";
+    const password = typeof body["password"] === "string" ? body["password"] : "";
+    if (password.length < 6) {
+      json(res, 400, { error: "密码至少 6 位" });
+      return;
+    }
+    const account = getWebAccountById(id);
+    if (!account) {
+      json(res, 404, { error: "没有这个账号" });
+      return;
+    }
+    setWebAccountPassword(account.id, hashPassword(password));
+    AUTH.revokeAccount(account.id);
+    json(res, 200, { ok: true, relogin: true });
+    return;
+  }
+
+  if (req.method === "POST" && url.pathname === "/api/accounts/disable") {
+    if (!requireHost(res)) return;
+    let body: Record<string, unknown> = {};
+    try {
+      body = JSON.parse(await readBody(req)) as Record<string, unknown>;
+    } catch {
+      json(res, 400, { error: "请求体不是合法 JSON" });
+      return;
+    }
+    const id = typeof body["id"] === "string" ? body["id"] : "";
+    const disabled = body["disabled"] === true;
+    const account = getWebAccountById(id);
+    if (!account) {
+      json(res, 404, { error: "没有这个账号" });
+      return;
+    }
+    if (account.role === "host") {
+      json(res, 400, { error: "host 账号不能在网页里禁用" });
+      return;
+    }
+    setWebAccountDisabled(account.id, disabled);
+    if (disabled) AUTH.revokeAccount(account.id);
+    json(res, 200, { ok: true, account: publicWebAccount(getWebAccountById(account.id) ?? account) });
+    return;
+  }
+
   if (req.method === "GET" && url.pathname === "/api/personas") {
     // ★ 人格是数据：前端从这里拿人格列表（含"设定摘要"），不写死任何 id
     syncAllFromDisk();
@@ -1458,6 +1708,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
   }
 
   if (req.method === "POST" && url.pathname === "/api/personas/create") {
+    if (!requireHost(res)) return;
     // ★ 在本像内新增人格：随机生成，加入当前像并切换过去 ——
     //   记忆/状态/聊天记录保持连贯，只有"她是谁"换成新人设。
     await (async () => {
@@ -1499,6 +1750,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
   }
 
   if (req.method === "POST" && url.pathname === "/api/personas/custom") {
+    if (!requireHost(res)) return;
     // ★ 自定义人设：用户自己选名字/标签/作息/性格分/情绪基线/描述。
     await (async () => {
       const raw = await readBody(req);
@@ -1600,6 +1852,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
   }
 
   if (req.method === "POST" && url.pathname === "/api/personas/update") {
+    if (!requireHost(res)) return;
     // ★ 改现有人格的设定：名字/标签/作息/性格分/情绪基线/描述。
     //   人格改了，像与记忆不变（当前人格被改时重新加载会话）。
     await (async () => {
@@ -1687,6 +1940,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
   }
 
   if (req.method === "POST" && url.pathname === "/api/personas/active") {
+    if (!requireHost(res)) return;
     await (async () => {
       const raw = await readBody(req);
       let id = "";
@@ -1723,6 +1977,10 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
         return;
       }
       const s = sessionFor(url.searchParams.get("persona") ?? currentAvatar.currentPersona, currentAvatar.id);
+      if (currentIdentity().role !== "host" && !s.memorySummary().some((fact) => fact.id === id)) {
+        json(res, 404, { ok: false });
+        return;
+      }
       const removed = await s.forget(id);
       json(res, removed ? 200 : 404, { ok: removed });
       // 删掉的事实会在下一次 /api/state 轮询里反映出来
@@ -1761,6 +2019,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
   }
 
   if (req.method === "POST" && url.pathname === "/api/avatars/switch") {
+    if (!requireHost(res)) return;
     await (async () => {
       const raw = await readBody(req);
       let avatarId = "";
@@ -1798,6 +2057,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
   }
 
   if (req.method === "POST" && url.pathname === "/api/avatars/create") {
+    if (!requireHost(res)) return;
     await (async () => {
       const raw = await readBody(req);
       let name = "";
@@ -1846,6 +2106,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
   }
 
   if (req.method === "POST" && url.pathname === "/api/avatars/add-persona") {
+    if (!requireHost(res)) return;
     await (async () => {
       const raw = await readBody(req);
       let personaId = "";
@@ -1913,7 +2174,7 @@ server.listen(PORT, HOST, () => {
  *   等她说完了就轮到回复你 —— 不会两条线同时开口。
  */
 setInterval(() => {
-  enqueueTurn(maybeReachOut);
+  enqueueTurn(maybeReachOut, HOST_CONTACT_ID);
 }, 5 * 60_000);
 
 // ---------------------------------------------------------------- 生活时刻
@@ -1969,12 +2230,12 @@ async function browseIfTime(): Promise<void> {
 }
 
 setInterval(() => {
-  enqueueTurn(browseIfTime);
+  enqueueTurn(browseIfTime, HOST_CONTACT_ID);
 }, 10 * 60_000);
 
 // 测试钩子：启动即浏览一次，冒烟测试不用等真实调度间隔
 if (process.env["PYGMALION_BROWSE_ON_BOOT"] === "1") {
-  enqueueTurn(browseIfTime);
+  enqueueTurn(browseIfTime, HOST_CONTACT_ID);
 }
 
 for (const signal of ["SIGINT", "SIGTERM"] as const) {

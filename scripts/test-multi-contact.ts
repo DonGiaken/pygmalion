@@ -28,16 +28,23 @@ try {
     contactForParticipant,
     ensureGuestContact,
     ensureHostContact,
+    countWebAccounts,
+    createWebAccount,
     getContact,
     getHostContact,
+    getWebAccountById,
+    getWebAccountByUsername,
     loadRelationState,
     resetContactsForTest,
+    setWebAccountDisabled,
   } = await import("../src/contacts.ts");
   resetContacts = resetContactsForTest;
   const { Session } = await import("../src/session.ts");
   const { defaultAffect } = await import("../src/affect.ts");
   const { coerceFactExtraction } = await import("../src/extract.ts");
   const { buildStateBlock } = await import("../src/prompt.ts");
+  const { Auth, hashPassword, verifyPassword } = await import("../src/auth.ts");
+  const { provisionGuestWebAccount, provisionHostWebAccount } = await import("../src/web-accounts.ts");
 
   const personaId = "mc-persona";
   const avatarId = "mc-avatar";
@@ -143,6 +150,41 @@ try {
   const pronounFact = coerceFactExtraction({ facts: [{ text: "他喜欢茶", confidence: 0.8, importance: 0.3 }] }, undefined, "小林");
   assert.equal(pronounFact.facts[0]?.text, "小林喜欢茶", "guest 模型写「他」时兜底改姓名");
   assert.ok(buildStateBlock(hostSession.persona.config, guestSession.affect, new Date(), "小林").includes("小林"), "guest 的状态块使用联系人称呼");
+
+  // 网页账号：host 唯一、guest 各自绑定 contact、密码只存 scrypt 摘要、可禁用。
+  const hostWeb = provisionHostWebAccount({ username: "hosttest", password: "host-secret-123" });
+  assert.equal(hostWeb.role, "host");
+  assert.equal(provisionHostWebAccount({ username: "hosttest2", password: "x123456" }).id, hostWeb.id, "host 网页账号引导是幂等的");
+  assert.throws(
+    () => createWebAccount({ username: "hosttest2", passwordHash: "x", contactId: host.id, role: "host" }),
+    "数据库约束保证 host 只能有一个网页账号",
+  );
+  const guestWeb = provisionGuestWebAccount(log, { username: "alice", password: "alice-secret-123", displayName: "Alice" });
+  assert.equal(guestWeb.role, "guest");
+  assert.equal(getContact(guestWeb.contactId)?.role, "guest");
+  assert.equal(getWebAccountByUsername("alice")?.id, guestWeb.id);
+  assert.ok(!guestWeb.passwordHash.includes("alice-secret-123"), "密码不以明文存储");
+  assert.equal(verifyPassword("alice-secret-123", guestWeb.passwordHash), true);
+  assert.equal(verifyPassword("wrong-password", guestWeb.passwordHash), false);
+  assert.equal(verifyPassword("alice-secret-123", hashPassword("alice-secret-123")), true);
+  assert.equal(countWebAccounts(), 2, "host + 一个 guest 网页账号");
+
+  const auth = new Auth({
+    accounts: {
+      findByUsername: getWebAccountByUsername,
+      findById: getWebAccountById,
+      count: countWebAccounts,
+    },
+  });
+  const login = auth.login("127.0.0.1", "alice", "alice-secret-123");
+  assert.ok(login?.accountId === guestWeb.id && login?.contactId === guestWeb.contactId && login?.role === "guest");
+  assert.equal(auth.verify(login?.token), true);
+  assert.equal(auth.resolve(login?.token)?.contactId, guestWeb.contactId);
+  auth.logout(login?.token);
+  assert.equal(auth.verify(login?.token), false);
+
+  setWebAccountDisabled(guestWeb.id, true);
+  assert.equal(auth.login("127.0.0.1", "alice", "alice-secret-123"), null, "被禁用的账号不能登录");
 
   log.close();
   console.log("PASS: multi-contact host/guest isolation");

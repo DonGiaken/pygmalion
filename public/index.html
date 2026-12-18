@@ -823,6 +823,22 @@ setInterval(poll, 1000);
    *   现在状态和消息都走轮询，任何代理都能过。
    */
   async function connect() {
+    // 登录账号角色：guest 只能聊天和看自己的状态，不能改人格/像设置。
+    let me = null;
+    try {
+      const r = await fetch("api/me");
+      if (r.ok) me = await r.json();
+    } catch {
+      /* 由后续请求的错误提示兜底 */
+    }
+    document.body.dataset.role = me?.role || "host";
+    if (me && me.role !== "host") {
+      if (mode === "mira") { location.replace("./"); return; }
+      document.getElementById("avatarSel").style.display = "none";
+      document.getElementById("personaBtn").style.display = "none";
+      document.getElementById("personaPanel").style.display = "none";
+    }
+
     async function pullState() {
       try {
         const r = await fetch("api/state");
