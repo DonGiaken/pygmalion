@@ -1828,6 +1828,37 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     return;
   }
 
+  // 只读诊断：host 查看当前加载的完整记忆（含归档、原文和提炼事实），不停止服务。
+  if (req.method === "GET" && url.pathname === "/api/memory/inspect") {
+    if (currentIdentity().role !== "host") {
+      json(res, 403, { error: "只有 host 可以查看完整记忆" });
+      return;
+    }
+    const pid = url.searchParams.get("persona") ?? currentAvatar.currentPersona;
+    if (!currentAvatar.personas.includes(pid)) {
+      json(res, 404, { error: "当前像没有这个人格" });
+      return;
+    }
+    const s = sessionFor(pid, currentAvatar.id);
+    await s.ready();
+    const keyword = (url.searchParams.get("filter") ?? "").trim().toLowerCase();
+    const rawLimit = url.searchParams.get("limit") ?? "";
+    const limit = /^\d+$/.test(rawLimit) ? Math.min(2000, Math.max(1, Number(rawLimit))) : 200;
+    const rows = s.memory.inspectRows();
+    const matched = keyword
+      ? rows.filter((row) => [row.text, row.rawText ?? "", row.meta ?? ""].some((value) => value.toLowerCase().includes(keyword)))
+      : rows;
+    json(res, 200, {
+      persona: pid,
+      memoryDir: s.memoryDir,
+      total: rows.length,
+      matched: matched.length,
+      shown: Math.min(matched.length, limit),
+      rows: matched.slice(0, limit),
+    });
+    return;
+  }
+
   if (req.method === "GET" && url.pathname === "/api/me") {
     const identity = currentIdentity();
     json(res, 200, {
