@@ -2,7 +2,7 @@
  * 网页账号运维脚本（不开放公开注册）。
  *
  *   pnpm account list
- *   pnpm account create-host --username=chen --password=...
+ *   pnpm account create-host --username=chen --password=...   # host 已存在时等于重置密码
  *   pnpm account create-guest --username=alice --password=... --display-name=Alice
  *   pnpm account create-guest --username=alice --password=... --contact-id=guest-...
  *   pnpm account contacts
@@ -23,6 +23,7 @@ import {
   channelAccountContact,
   ensureHostContact,
   getContact,
+  getHostContact,
   getWebAccountByContact,
   getWebAccountByUsername,
   listChannelAccounts,
@@ -56,12 +57,33 @@ if (command === "list") {
   ensureHost();
   const username = arg("username") ?? "";
   const password = arg("password") ?? "";
-  try {
-    const account = provisionHostWebAccount({ username, password });
-    console.log(`host 账号已创建：${account.username}`);
-  } catch (error) {
-    console.error((error as Error).message);
-    process.exitCode = 1;
+  const existingHost = getHostContact();
+  const existingWeb = existingHost ? getWebAccountByContact(existingHost.id) : null;
+  if (existingWeb) {
+    // 这个命令以前是幂等的：已有 host 时静默返回旧账号，用户会以为新密码生效了。
+    // 现在明确把它当“重置 host 密码”处理；用户名不能通过这个命令改。
+    if (username && username !== existingWeb.username) {
+      console.error(`host 网页账号已存在：${existingWeb.username}；不能用 --username 改用户名`);
+      process.exitCode = 1;
+    } else if (!password) {
+      console.error(`host 网页账号已存在：${existingWeb.username}；请用 --password=... 更新密码`);
+      process.exitCode = 1;
+    } else if (password.length < 6) {
+      console.error("密码至少 6 位");
+      process.exitCode = 1;
+    } else {
+      setWebAccountPassword(existingWeb.id, hashPassword(password));
+      revokeSessionsForAccount(existingWeb.id);
+      console.log(`host 已存在，已更新密码：${existingWeb.username}（旧会话已失效）`);
+    }
+  } else {
+    try {
+      const account = provisionHostWebAccount({ username, password });
+      console.log(`host 账号已创建：${account.username}`);
+    } catch (error) {
+      console.error((error as Error).message);
+      process.exitCode = 1;
+    }
   }
 } else if (command === "create-guest") {
   const username = arg("username") ?? "";

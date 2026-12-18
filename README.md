@@ -8,7 +8,7 @@
 
 > **当前聊天状态是缓存**：话题线、未说完的线索、短期语气/长度保存在 `memory/chats/` 与 `memory/virgo-state.json`，不是长期记忆；24 小时不聊会回基准。上下文窗口已从 12 轮扩到 24 轮。见[当前聊天状态](<docs/feature-chat-state.md>)。
 
-> **多账号与 QQ**：`.env` 的 `PYGMALION_USER/PASSWORD` 只在首次启动、数据库还没有 host 网页账号时引导一次；之后登录以数据库为准，不开放公开注册。host 用 `pnpm account` 创建 guest（聊天界面不提供新增用户入口）。guest 只能聊天/看自己的状态，不能改人格、像、账号设置。QQ 官方机器人（WebSocket）通过 `QQ_BOT_APP_ID/QQ_BOT_APP_SECRET` 接入，QQ OpenID 映射到联系人；群聊默认只回 @，`QQ_BOT_GROUP_REPLY=all` 需先在平台开启接收所有群消息。
+> **多账号与 QQ**：`.env` 的 `PYGMALION_USER/PASSWORD` 只在首次启动、数据库还没有 host 网页账号时引导一次；之后登录以数据库为准，不开放公开注册。host 用 `pnpm account` 创建 guest（聊天界面不提供新增用户入口）；切换账号时点右上角「退出」再用另一个账号登录。guest 只能聊天/看自己的状态，不能改人格、像、账号设置。QQ 官方机器人（WebSocket）通过 `QQ_BOT_APP_ID/QQ_BOT_APP_SECRET` 接入，QQ OpenID 映射到联系人；群聊默认只回 @，`QQ_BOT_GROUP_REPLY=all` 需先在平台开启接收所有群消息。
 
 > 想先看现状？读 [docs/STATUS.md](docs/STATUS.md) —— 一页读完，数字、边界、已知缺陷。
 > 想知道卡在哪？读 [docs/DECISIONS.md](docs/DECISIONS.md) —— 需要你拍板的事。
@@ -146,6 +146,7 @@ node --no-warnings --experimental-strip-types --test scripts/test-memory-embedde
 ```bash
 pnpm new-persona <id> [--seed=N] [--force]   # 生成一个新的她
 pnpm account list                            # 查看网页账号
+pnpm account create-host --username=chen --password=...   # 首次创建 host；已存在时重置密码
 pnpm account create-guest --username=alice --password=... --display-name=Alice
 pnpm account contacts                        # 查看联系人与渠道账号
 pnpm account bind-qq --contact-id=guest-... --openid=...

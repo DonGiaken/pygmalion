@@ -45,7 +45,7 @@ import {
   type Contact,
   type WebAccount,
 } from "./contacts.ts";
-import { Auth, hashPassword, type AuthSession } from "./auth.ts";
+import { Auth, hashPassword, verifyPassword, type AuthSession } from "./auth.ts";
 import { provisionGuestWebAccount, provisionHostWebAccount } from "./web-accounts.ts";
 import { startQqBridge, type QqBridgeRuntime, type QqIncoming } from "./qq-bridge.ts";
 import { mirrorLine, shouldMirror } from "./mirror.ts";
@@ -1177,7 +1177,20 @@ function liveCredentials(): { user: string; password: string } {
 
 /** 首次启动时把 .env 的一次性 host 凭据写进 web_accounts；之后登录只认数据库。 */
 function bootstrapHostWebAccount(): void {
-  if (getWebAccountByContact(HOST_CONTACT_ID)) return;
+  const existing = getWebAccountByContact(HOST_CONTACT_ID);
+  if (existing) {
+    const creds = liveCredentials();
+    if (
+      creds.user && creds.password &&
+      (creds.user !== existing.username || !verifyPassword(creds.password, existing.passwordHash))
+    ) {
+      console.warn(
+        `[pygmalion] .env 的 host 凭据和数据库里的 ${existing.username} 不一致；` +
+        "登录以数据库为准。要改密码用 `pnpm account set-password`。",
+      );
+    }
+    return;
+  }
   const creds = liveCredentials();
   if (!creds.user || !creds.password) return;
   try {
@@ -1823,6 +1836,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       contactId: identity.contactId,
       displayName: identity.displayName,
       accountId: identity.accountId,
+      auth: AUTH.mode,
     });
     return;
   }

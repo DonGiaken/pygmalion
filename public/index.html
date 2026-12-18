@@ -338,6 +338,7 @@
   <button id="personaBtn" title="人设：看/换/建人格与像">人设</button>
   <span class="meta" id="meta"></span>
   <button id="toggle">状态</button>
+  <button id="logoutBtn" title="退出当前账号">退出</button>
 </header>
 
 <div id="personaPanel">
@@ -832,6 +833,12 @@ setInterval(poll, 1000);
       /* 由后续请求的错误提示兜底 */
     }
     document.body.dataset.role = me?.role || "host";
+    const logoutBtn = document.getElementById("logoutBtn");
+    if (!me || me.auth === "off") logoutBtn.style.display = "none";
+    logoutBtn.addEventListener("click", async () => {
+      await fetch("api/logout", { method: "POST" }).catch(() => null);
+      location.reload();
+    });
     if (me && me.role !== "host") {
       if (mode === "mira") { location.replace("./"); return; }
       document.getElementById("avatarSel").style.display = "none";

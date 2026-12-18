@@ -41,6 +41,7 @@ try {
     saveGroupConversation,
     resetContactsForTest,
     setWebAccountDisabled,
+    setWebAccountPassword,
   } = await import("../src/contacts.ts");
   resetContacts = resetContactsForTest;
   const { Session } = await import("../src/session.ts");
@@ -186,6 +187,10 @@ try {
   assert.equal(auth.resolve(login?.token)?.contactId, guestWeb.contactId);
   auth.logout(login?.token);
   assert.equal(auth.verify(login?.token), false);
+
+  setWebAccountPassword(guestWeb.id, hashPassword("alice-secret-456"));
+  assert.equal(auth.login("127.0.0.1", "alice", "alice-secret-456")?.contactId, guestWeb.contactId, "改密后可登录");
+  assert.equal(auth.login("127.0.0.1", "alice", "alice-secret-123"), null, "旧密码不能再登录");
 
   setWebAccountDisabled(guestWeb.id, true);
   assert.equal(auth.login("127.0.0.1", "alice", "alice-secret-123"), null, "被禁用的账号不能登录");
