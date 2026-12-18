@@ -1527,8 +1527,11 @@ export class MemoryStore {
 
   private reindexMissing(): void {
     this.assertLoaded();
-    this.queueEmbed(this.rows.filter((row) => ["fact", "image-detail"].includes(row.kind) &&
-      !row.archivedAt && !row.supersededBy && (!row.embedding || row.embeddingModel !== this.embedder.model)).map((row) => row.id));
+    // 每次只补一批（最多 EMBED_BATCH_LIMIT 条）：换模型后历史行会分批重算，
+    // 单次 flush/响应只多等一批，不会把整库重嵌入卡在一次聊天上。
+    const missing = this.rows.filter((row) => ["fact", "image-detail"].includes(row.kind) &&
+      !row.archivedAt && !row.supersededBy && (!row.embedding || row.embeddingModel !== this.embedder.model)).map((row) => row.id);
+    this.queueEmbed(missing.slice(0, EMBED_BATCH_LIMIT));
     this.warnMissingImageVectors();
   }
 

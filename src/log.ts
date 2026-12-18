@@ -9,10 +9,10 @@
  */
 import { appendFileSync, mkdirSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { dataRoot } from "./paths.ts";
+import { logsDir } from "./paths.ts";
 
 export function errorLogPath(): string {
-  return process.env["PYGMALION_ERROR_LOG"] || join(dataRoot(), "errors.log");
+  return process.env["PYGMALION_ERROR_LOG"] || join(logsDir(), "errors.log");
 }
 
 export function errorSummary(error: unknown): string {

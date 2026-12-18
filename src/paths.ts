@@ -75,6 +75,12 @@ export function personaMemoryDir(personaId: string): string {
 }
 
 /** 聊天记录库的位置（独立组件，和人格数据同级但分开） */
+/** 运行日志目录：与 data 分开，默认 <项目根>/logs。 */
+export function logsDir(): string {
+  if (isTestMode()) return join(tmpdir(), "pygmalion-test-logs");
+  return join(PROJECT_ROOT, "logs");
+}
+
 export function chatlogPath(): string {
   const override = process.env["CHATLOG_DB"];
   if (override) return resolve(override);
