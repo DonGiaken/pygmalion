@@ -10,6 +10,7 @@
  */
 import { Surreal, createRemoteEngines } from "surrealdb";
 import { isTestMode } from "../paths.ts";
+import { traceEvent } from "../llm.ts";
 import {
   MEMORY_TABLES, MemoryConflictError, isId, isObject,
   memoryStoreId, testMemoryRepository,
@@ -27,6 +28,19 @@ export class SurrealMemoryError extends Error {
   constructor(code: SurrealMemoryErrorCode, message: string) { super(message); this.name = "SurrealMemoryError"; this.code = code; }
 }
 function fail(code: SurrealMemoryErrorCode, message: string): never { throw new SurrealMemoryError(code, message); }
+
+function safeErrorSummary(error: unknown): string {
+  let message = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
+  // Never echo credentials embedded in a URL, even if the transport includes it.
+  message = message.replace(/(https?:\/\/)[^\s/@:]+:[^\s/@]+@/gi, "$1<redacted>@");
+  return message.length > 300 ? `${message.slice(0, 300)}…` : message;
+}
+
+function reportMemoryFailure(stage: string, error: unknown): void {
+  const message = safeErrorSummary(error);
+  console.error(`[memory] SurrealDB ${stage} failed: ${message}`);
+  traceEvent("surreal-memory-error", { stage, error: message });
+}
 
 export function memoryPhysicalTable(table: MemoryTable): string { return MEMORY_PREFIX + table.slice("memory_".length); }
 
@@ -86,6 +100,7 @@ async function commitChanges(db: Surreal, storeId: string, input: MemoryCommit):
     return input.expectedRevision + 1;
   } catch (error: unknown) {
     if (error instanceof MemoryConflictError) throw error;
+    reportMemoryFailure("commit", error);
     fail("unavailable", "SurrealDB memory commit failed; reload before further writes.");
   }
 }
@@ -111,13 +126,17 @@ export class SurrealMemoryRepository implements MemoryRepository {
       const options = this.#options;
       this.#connecting = (async () => {
         const db = new Surreal({ engines: createRemoteEngines() });
+        let stage = "connect";
         try {
           await db.connect(options.url);
+          stage = "select namespace/database";
           await db.use({ namespace: options.namespace, database: options.database });
+          stage = "signin";
           await db.signin({
             namespace: options.namespace, database: options.database,
             username: options.username, password: options.password,
           });
+          stage = "schema";
           // Ensure the schema exists on a fresh namespace. Idempotent, once per connection.
           for (const table of MEMORY_TABLES) {
             await db.query(`DEFINE TABLE IF NOT EXISTS ${memoryPhysicalTable(table)} SCHEMALESS;`).collect();
@@ -125,9 +144,10 @@ export class SurrealMemoryRepository implements MemoryRepository {
           await db.query(`DEFINE TABLE IF NOT EXISTS ${MEMORY_PREFIX}owner SCHEMALESS;`).collect();
           this.#db = db;
           return db;
-        } catch {
+        } catch (error: unknown) {
           try { await db.close(); } catch { /* best effort */ }
-          fail("unavailable", "SurrealDB server connection or authentication failed.");
+          reportMemoryFailure(`connect/${stage}`, error);
+          fail("unavailable", `SurrealDB connect/${stage} failed.`);
         }
       })().catch((error: unknown) => { this.#connecting = null; throw error; });
     }
@@ -136,12 +156,20 @@ export class SurrealMemoryRepository implements MemoryRepository {
 
   async load(): Promise<MemorySnapshot> {
     try { return await loadSnapshot(await this.#conn(), this.storeId); }
-    catch (error: unknown) { if (error instanceof SurrealMemoryError) throw error; fail("unavailable", "SurrealDB memory load failed."); }
+    catch (error: unknown) {
+      if (error instanceof SurrealMemoryError) throw error;
+      reportMemoryFailure("load", error);
+      fail("unavailable", "SurrealDB memory load failed.");
+    }
   }
 
   async getRevision(): Promise<number> {
     try { return await readRevision(await this.#conn(), this.storeId); }
-    catch (error: unknown) { if (error instanceof SurrealMemoryError) throw error; fail("unavailable", "SurrealDB memory load failed."); }
+    catch (error: unknown) {
+      if (error instanceof SurrealMemoryError) throw error;
+      reportMemoryFailure("revision", error);
+      fail("unavailable", "SurrealDB memory load failed.");
+    }
   }
 
   async commit(input: MemoryCommit): Promise<number> {

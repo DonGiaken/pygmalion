@@ -928,9 +928,12 @@ export class Session {
   }
 
   private trackTask(task: Promise<unknown>): void {
-    const tracked = task.then(() => {}, () => {
-      this.memoryWriteFailure ??= new Error("后台记忆未能确认持久化；请检查 SurrealDB 并重新加载会话，不能视为已经记住。");
-      traceEvent("memory-write-failed", {});
+    const tracked = task.then(() => {}, (error: unknown) => {
+      const message = error instanceof Error ? error.message : String(error);
+      this.memoryWriteFailure ??= new Error(
+        `后台记忆未能确认持久化；请检查 SurrealDB 并重新加载会话，不能视为已经记住。原因：${message}`,
+      );
+      traceEvent("memory-write-failed", { error: message });
     });
     this.pendingTasks.add(tracked);
     void tracked.then(() => this.pendingTasks.delete(tracked));
