@@ -108,7 +108,7 @@ const COMMANDS: Record<string, Command> = {
   test: {
     script: "../scripts/smoke-test.sh",
     summary: "类型检查 + 8 个隔离记忆回归套件，不用 API key",
-    note: "非完整 HTTP E2E；真实嵌入式引擎用 scripts/test-memory-embedded.ts 显式验证",
+    note: "非完整 HTTP E2E；真实数据库用 SurrealDB CLI / Surrealist 手动验证",
   },
   longrun: {
     script: "test-longrun.ts",

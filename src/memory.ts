@@ -167,34 +167,6 @@ interface Row extends Omit<MemoryTrace, "embedding"> {
   embedding: Float32Array | null;
 }
 
-/** Stable read-only view of one memory trace for diagnostics. */
-export interface MemoryInspectRow {
-  id: string;
-  kind: string;
-  text: string;
-  rawText: string | null;
-  source: string;
-  confidence: number;
-  importance: number;
-  strength: number;
-  stability: number;
-  createdAt: number;
-  updatedAt: number;
-  lastAccessedAt: number | null;
-  accessCount: number;
-  validFrom: number | null;
-  validTo: number | null;
-  archivedAt: number | null;
-  supersededBy: string | null;
-  revision: number;
-  keywords: string[];
-  meta: string | null;
-  groupId: string | null;
-  hasEmbedding: boolean;
-  embeddingModel: string | null;
-  scopeId: string | null;
-}
-
 export interface NewFactInput {
   text: string;
   confidence?: number;
@@ -1400,36 +1372,6 @@ export class MemoryStore {
     return this.rows
       .filter((row) => row.kind === "fact" && !row.supersededBy && !row.archivedAt)
       .map((row) => this.rowToFact(row));
-  }
-
-  /**
-   * 只读检查：返回当前内存中已加载的全部 trace（含归档、原文与提炼事实）。
-   * 不补 embedding、不评分、不修改任何状态；仅供 host 诊断使用。
-   */
-  inspectRows(): MemoryInspectRow[] {
-    this.assertLoaded();
-    return this.rows.map((row) => {
-      let rawText: string | null = null;
-      if (row.meta) {
-        try {
-          const meta = JSON.parse(row.meta) as Record<string, unknown>;
-          if (typeof meta["rawText"] === "string") rawText = meta["rawText"];
-        } catch {
-          /* 坏的 meta 不影响查看 */
-        }
-      }
-      return {
-        id: row.id, kind: row.kind, text: row.text, rawText, source: row.source,
-        confidence: row.confidence, importance: row.importance, strength: row.strength,
-        stability: row.stability, createdAt: row.createdAt, updatedAt: row.updatedAt,
-        lastAccessedAt: row.lastAccessedAt, accessCount: row.accessCount,
-        validFrom: row.validFrom ?? null, validTo: row.validTo ?? null,
-        archivedAt: row.archivedAt, supersededBy: row.supersededBy, revision: row.revision,
-        keywords: [...row.keywords], meta: row.meta, groupId: row.groupId,
-        hasEmbedding: row.embedding !== null, embeddingModel: row.embeddingModel,
-        scopeId: this.graph.binding(row.id)?.scopeId ?? null,
-      };
-    });
   }
 
   // ------------------------------------------------------------ 遗忘

@@ -1828,37 +1828,6 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     return;
   }
 
-  // 只读诊断：host 查看当前加载的完整记忆（含归档、原文和提炼事实），不停止服务。
-  if (req.method === "GET" && url.pathname === "/api/memory/inspect") {
-    if (currentIdentity().role !== "host") {
-      json(res, 403, { error: "只有 host 可以查看完整记忆" });
-      return;
-    }
-    const pid = url.searchParams.get("persona") ?? currentAvatar.currentPersona;
-    if (!currentAvatar.personas.includes(pid)) {
-      json(res, 404, { error: "当前像没有这个人格" });
-      return;
-    }
-    const s = sessionFor(pid, currentAvatar.id);
-    await s.ready();
-    const keyword = (url.searchParams.get("filter") ?? "").trim().toLowerCase();
-    const rawLimit = url.searchParams.get("limit") ?? "";
-    const limit = /^\d+$/.test(rawLimit) ? Math.min(2000, Math.max(1, Number(rawLimit))) : 200;
-    const rows = s.memory.inspectRows();
-    const matched = keyword
-      ? rows.filter((row) => [row.text, row.rawText ?? "", row.meta ?? ""].some((value) => value.toLowerCase().includes(keyword)))
-      : rows;
-    json(res, 200, {
-      persona: pid,
-      memoryDir: s.memoryDir,
-      total: rows.length,
-      matched: matched.length,
-      shown: Math.min(matched.length, limit),
-      rows: matched.slice(0, limit),
-    });
-    return;
-  }
-
   if (req.method === "GET" && url.pathname === "/api/me") {
     const identity = currentIdentity();
     json(res, 200, {
@@ -2590,25 +2559,28 @@ for (const signal of ["SIGINT", "SIGTERM"] as const) {
     void qqRuntime?.stop();
     server.close();
     console.log("\n[pygmalion] 保存中…");
-    // 关键：退出时绝不调用嵌入式 SurrealKV 的 close/flush —— 它会触发主线程上的
-    // 不可中断磁盘 fsync，卡成 D 状态连 SIGKILL 都无效。事实已在每次写入时落盘，
-    // SurrealKV 自带 WAL 崩溃恢复。这里只做本地 JSONL 保存并立即退出。
-    // 硬截止兜底：万一本地保存都卡住，5 秒后强制退出。
+    // 等正在处理的 HTTP 请求、回合队列和后台写回完成；数据库是独立服务，
+    // 不需要在本进程里关闭它。硬截止只在远端故障时兜底，避免容器无法退出。
     const deadline = setTimeout(() => {
-      console.error("[pygmalion] 关闭超时，强制退出。");
-      process.exit(0);
-    }, 5_000);
+      console.error("[pygmalion] 关闭超时，强制退出（未确认全部落盘）。");
+      process.exit(1);
+    }, 15_000);
     deadline.unref?.();
     void (async () => {
       try {
-        // 只保存本地状态，不等待后台任务/引擎/LLM；事实与文本早已落盘。
-        await Promise.allSettled([...allSessions].map((s) => s.shutdown()));
+        await Promise.all([...activeRequests]);
+        await turnChain;
+        const results = await Promise.allSettled([...allSessions].map((s) => s.shutdown()));
+        if (results.some((result) => result.status === "rejected")) {
+          console.error("[pygmalion] 记忆持久化失败或未确认，不能确认全部已保存。请检查 SurrealDB 后重新加载核对。");
+          process.exit(1);
+        }
         clearTimeout(deadline);
         console.log(`[pygmalion] 已保存。共 ${sessions.size} 个会话。`);
-      } catch {
-        /* 保存失败也不阻塞退出 */
-      } finally {
         process.exit(0);
+      } catch {
+        console.error("[pygmalion] 退出时未能确认持久化，不能确认全部已保存。");
+        process.exit(1);
       }
     })();
   });

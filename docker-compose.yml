@@ -1,9 +1,81 @@
-# 本机部署：单个 pygmalion 容器。记忆用进程内嵌入式 SurrealDB (SurrealKV)，
-# 不再有外部 surrealdb 容器、不再有 RPC 网络往返或凭据 bootstrap。
-# 记忆文件落在 ./data/memory-surreal（宿主机可见），随项目目录一并备份。
-# nginx 通过 NGINX_NETWORK 访问 pygmalion。
+# 本机部署：pygmalion + 独立 SurrealDB 服务器。
+# 数据库持久化到宿主机 ./data/memory-surreal（显式绑定，不是命名卷）。
+# SurrealDB 端口只发布到宿主机 127.0.0.1:8000，供服务器本机或 SSH 隧道手动查询；
+# 不加入 nginx 共享网络，不直接暴露公网。
+#
+# 首次部署先运行 `sh deploy/init-memory.sh` 生成 .local-memory/ 凭据并准备数据目录。
+# 已有嵌入式记忆数据可直接复用这个目录，不需要迁移/重建。
 
 services:
+  memory-volume-init:
+    image: node:24-alpine
+    restart: "no"
+    mem_limit: 64m
+    # 官方数据库镜像使用 nonroot (65532)。把已有嵌入式数据目录整体交给它。
+    user: "0:0"
+    command: ["sh", "-ec", "mkdir -p /data; chown -R 65532:65532 /data; chmod 0750 /data"]
+    volumes:
+      - type: bind
+        source: ./data/memory-surreal
+        target: /data
+        bind:
+          create_host_path: false
+    network_mode: none
+
+  surrealdb:
+    image: surrealdb/surrealdb:v4.1.0
+    restart: unless-stopped
+    # 低配置机器：给数据库容器硬上限。SurrealKV 的缓存按宿主机内存自动放大，
+    # 这里显式压到 64MiB，避免 2GB VPS 被数据库吃穿。
+    mem_limit: 512m
+    env_file: .local-memory/root.env
+    environment:
+      SURREAL_SURREALKV_BLOCK_CACHE_CAPACITY: "67108864"
+      SURREAL_SURREALKV_MAX_MEMTABLE_SIZE: "33554432"
+      SURREAL_RECLAIM_INTERVAL: "1h"
+    depends_on:
+      memory-volume-init:
+        condition: service_completed_successfully
+    command: ["start", "--bind", "0.0.0.0:8000", "surrealkv:/data"]
+    volumes:
+      - type: bind
+        source: ./data/memory-surreal
+        target: /data
+        bind:
+          create_host_path: false
+    # 只发布到宿主机 loopback：服务器上用 surreal CLI / HTTP；从笔记本访问请走 SSH 隧道。
+    ports:
+      - "127.0.0.1:8000:8000"
+    networks:
+      - memory
+    healthcheck:
+      test: ["CMD", "/surreal", "is-ready", "--endpoint", "http://127.0.0.1:8000"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 10s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  memory-init:
+    image: node:24-alpine
+    restart: "no"
+    mem_limit: 128m
+    env_file:
+      - .local-memory/root.env
+      - .local-memory/app.env
+    volumes:
+      - ./deploy/bootstrap-memory.ts:/bootstrap-memory.ts:ro
+    command: ["node", "--no-warnings", "--experimental-strip-types", "/bootstrap-memory.ts"]
+    depends_on:
+      surrealdb:
+        condition: service_healthy
+    networks:
+      - memory
+
   pygmalion:
     build: .
     container_name: pygmalion
@@ -12,14 +84,20 @@ services:
     mem_limit: 640m
     env_file:
       - .env
+      - .local-memory/app.env
     environment:
       NODE_OPTIONS: "--max-old-space-size=448 --unhandled-rejections=warn"
       PYGMALION_AUTH_FILE: /app/.env
       PYGMALION_DATA_DIR: /app/data
-      # 嵌入式引擎的持久化目录（默认 <数据根>/memory-surreal）。
-      PYGMALION_MEMORY_DIR: /app/data/memory-surreal
       PYGMALION_HOST: 0.0.0.0
       PYGMALION_PORT: "8787"
+      # 应用通过 SurrealDB 自己的网络服务访问，不再在 Node 进程内嵌数据库。
+      PYGMALION_MEMORY_SURREAL_URL: http://surrealdb:8000
+      PYGMALION_MEMORY_SURREAL_NS: pygmalion
+      PYGMALION_MEMORY_SURREAL_DB: memory
+    depends_on:
+      memory-init:
+        condition: service_completed_successfully
     ports:
       - "127.0.0.1:8791:8787"
     volumes:
@@ -27,10 +105,16 @@ services:
       - ./:/app
       # sharp 使用镜像中的 Linux 依赖，不能用宿主机 node_modules。
       - /app/node_modules
+    # 整目录挂载不能暴露数据库 root 凭据或底层存储；应用只经数据库服务访问记忆。
+    tmpfs:
+      - /app/.local-memory:rw,noexec,nosuid,nodev,size=64k,mode=0700
+      - /app/data/memory-surreal:rw,noexec,nosuid,nodev,size=64k,mode=0700
+      - /app/data/surrealdb:rw,noexec,nosuid,nodev,size=64k,mode=0700
     working_dir: /app
     command: ["sh", "./deploy/entrypoint.sh"]
     networks:
       - shared
+      - memory
     logging:
       driver: json-file
       options:
@@ -38,6 +122,7 @@ services:
         max-file: "3"
 
 networks:
+  memory: {}
   shared:
     external: true
     name: ${NGINX_NETWORK:?请先在 .env 里设置 NGINX_NETWORK（用 docker inspect nginx 查它所在的网络名）}

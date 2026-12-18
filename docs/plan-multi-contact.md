@@ -136,7 +136,7 @@
 | `pnpm data:audit` | 只读审计：聊天记录统计、测试噪音、无主语事实、embedding 覆盖、她自己的记忆占比 |
 | `pnpm data:rebuild --persona=virgo` | 默认离线只读 dry-run；停写并自行备份后使用 `--yes --source-stopped`，逐消息保存、初始强度评分、稳定 ID 去重，保留历史时间 |
 
-服务器使用 `docker compose run --rm --no-deps pygmalion ...`，不能在仍写入的应用中 `exec` 重建。无需旧记忆 SQLite、staging 或手工切 owner；完整命令见[部署与重建指南](<memory-surreal-migration.md#0-本机-docker服务器上直接用这一套>)。当前验证使用 `pnpm test:memory`，旧 HTTP smoke 第 15 节已不适用。
+服务器使用 `docker compose run --rm --no-deps pygmalion ...`，不能在仍写入的应用中 `exec` 重建。无需旧记忆 SQLite、staging 或手工切 owner；完整命令见[部署与重建指南](<memory-surreal-migration.md#4-历史重建>)。当前验证使用 `pnpm test:memory`，旧 HTTP smoke 第 15 节已不适用。
 
 ### 3.6 记忆密度：保存要贪婪，回想才困难
 

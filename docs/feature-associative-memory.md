@@ -60,19 +60,19 @@ archive threshold = 0.02
 
 模态契约有 text/image/audio/sensor，但**音频、触觉、IMU 编码与融合尚未实现**。图文同空间也不意味着未来所有传感器天然同空间；跨模态 episode/显式关系可先承担关联。当前未检查或切换部署的 embedding 配置，也没有执行真实数据重嵌入。
 
-## 5. 嵌入式 SurrealDB 唯一记忆主库
+## 5. SurrealDB 唯一记忆主库
 
-进程内嵌入式 SurrealKV（官方 `surrealdb` SDK + `@surrealdb/node`）保存表征、evidence、episode、binding、typed relation、激活 ledger 和联想 link；SQLite 记忆读写、outbox 和可选投影已移除。聊天记录/人格注册表仍是 SQLite。没有独立数据库容器、网络往返、账号或 token。
+独立 SurrealDB 4.1.0 服务（应用通过官方 `surrealdb` SDK 连接）保存表征、evidence、episode、binding、typed relation、激活 ledger 和联想 link；SQLite 记忆读写、outbox 和可选投影已移除。聊天记录/人格注册表仍是 SQLite。数据库可手动用 SurrealQL/Surrealist 访问，端口只发布到服务器 loopback。
 
 领域操作在隔离草稿上计算；单进程串行提交（MemoryStore 的 mutation 链）保证单写者，ACK 成功后才发布缓存。写入、加载、遗忘、激活和异步向量持久化都必须 await；纯检索只读已提交快照。并发冲突刷新后拒绝原操作，不静默覆盖；未知提交不自动重试，不能把失败解释为“本地已经记住”。
 
 实际表使用 `pyg_memory_v1_*` 前缀。关系使用原生图语义，向量保留原模型/维数；检索仍是进程内全量快照，不宣称已实现 ANN、分页、远端推理或生产负载验证。
 
-生产模式下读配置的 `PYGMALION_MEMORY_DIR`（默认 `<数据根>/memory-surreal`），无需连接变量或 token。普通测试模式只用隔离仓储替身。新部署、从聊天记录重建、备份和测试边界详见[SurrealDB 主库与迁移指南](<memory-surreal-migration.md>)。所有记忆数据本就只落在本进程内，不会外发。
+生产模式连接 Compose 的 `surrealdb` 服务，数据绑定在宿主机 `data/memory-surreal/`。普通测试模式只用隔离仓储替身。新部署、手动访问、从聊天记录重建、备份和测试边界详见[SurrealDB 主库与迁移指南](<memory-surreal-migration.md>)。记忆内容会发送到这台本机数据库服务。
 
 ## 6. 数据与删除边界
 
-本轮开发/测试没有打开真实记忆库、读取部署环境或执行真实数据重建。下次正常使用前会自动启动进程内嵌入式 SurrealKV；旧记忆 SQLite 不会被自动读取或导入，现有记忆从聊天记录重建。
+本轮开发/测试没有打开真实记忆库、读取部署环境或执行真实数据重建。正常使用前需要启动 Compose 的 SurrealDB 服务；旧记忆 SQLite 不会被自动读取或导入，现有记忆从聊天记录重建。
 
 `forget` 是表征及相关边/子表征删除；自然淡忘是归档标记。二者都**不等于完整隐私擦除**：聊天记录、上传文件、来源 evidence、备份和已经发送的副本需要独立保留/删除策略。原始资料保留期限、主动反思/情绪巩固、可接受重构失真仍待后续讨论。
 
@@ -85,7 +85,7 @@ pnpm test:memory
 
 记忆套件由独立子进程依次运行，清空继承的 API 凭证环境，固定测试模式与空环境文件；测试自行创建并校验临时目录后清理。不读取真实数据，也不调用真实 embedding/Surreal 服务。
 
-覆盖纯读快照、精确去重、主体/scope/认识边界、证据不可变与原子性、真实半衰期、激活去重/冷却、修订历史、图像级联、embedding 在途遗忘及故障回滚、草稿不可见、双 Store 并发 CAS、失 ACK/晚请求、会话成功/失败/沉默/重放、档案与独立印象层。协议单测使用替身；普通测试的“重开”只在同进程内。另有 `scripts/test-memory-embedded.ts` 用一次性 SurrealKV 目录验证真实嵌入式引擎的持久化、owner 隔离与关闭重开。
+覆盖纯读快照、精确去重、主体/scope/认识边界、证据不可变与原子性、真实半衰期、激活去重/冷却、修订历史、图像级联、embedding 在途遗忘及故障回滚、草稿不可见、双 Store 并发 CAS、失 ACK/晚请求、会话成功/失败/沉默/重放、档案与独立印象层。协议单测使用替身；普通测试的“重开”只在同进程内。真实数据库的持久化与查询用 SurrealDB CLI 手动验证，见迁移指南。
 
 主要实现：[领域契约](<../src/memory/model.ts>)、[领域图](<../src/memory/graph.ts>)、[MemoryStore](<../src/memory.ts>)、[Surreal adapter](<../src/memory/surreal.ts>)、[会话接入](<../src/session.ts>)、[prompt 边界](<../src/prompt.ts>)。测试入口：[隔离套件](<../scripts/test-memory-suite.ts>)、[一次性真实服务集成](<../scripts/test-memory-integration.ts>)。
 

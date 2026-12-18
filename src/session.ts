@@ -1710,11 +1710,11 @@ export class Session {
 
   async shutdown(): Promise<void> {
     this.markIgnoredOutreach();
-    // 关键：退出时绝不再触碰嵌入式 SurrealKV 的 flush/close —— 它会触发主线程上的
-    // 不可中断磁盘 fsync，卡死成 D 状态连 SIGKILL 都无效。事实/文本在每次写入时
-    // 已 fsync 落盘，这里只保存本地的轻量状态（affect/mind），不做
-    // 任何 embedding 补算或引擎往返。
+    // 远端 SurrealDB 现在独立运行；退出时等待在途写回，避免进程先退出而丢记忆。
+    // 不再在退出时重新生成 self narrative（那是一次没有超时的 LLM 调用）。
+    await this.flush();
     this.save();
     this.saveMindCache();
+    await this.flush();
   }
 }

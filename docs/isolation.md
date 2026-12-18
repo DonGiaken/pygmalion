@@ -18,7 +18,7 @@ pygmalion/
           chats/                          每个会话的短期话题缓存
           minds/                          每个会话的余念
           impressions.jsonl  self_narrative.md
-    memory-surreal/                    长期记忆主库（SurrealKV；scope 隔离）
+    memory-surreal/                    长期记忆主库（SurrealDB 服务；scope 隔离）
     chatlogs/
       chat.sqlite3                     聊天记录 + 搜索索引
     registry.sqlite3                   人格 / 像注册表

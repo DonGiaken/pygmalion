@@ -1,22 +1,20 @@
 /**
- * 只读查看当前嵌入式 SurrealDB 记忆库里实际存了什么。
+ * 查看 SurrealDB 记忆库里实际存了什么。
  *
- * ★ 嵌入式引擎是进程内独占的：运行本脚本前必须停止 pygmalion（否则两个进程
- *   同时打开 SurrealKV 数据目录会抢文件锁）。命令示例：
+ * 生产使用独立 SurrealDB 服务，本脚本通过配置的 URL/USER/PASSWORD 连接
+ * （通常在 `docker compose exec pygmalion` 里运行，环境变量已注入），可和
+ * 应用同时运行，不需要停止容器。
  *
- *   docker compose stop pygmalion
- *   docker compose run --rm --no-deps pygmalion \
+ *   docker compose exec -T pygmalion \
  *     node --no-warnings --experimental-strip-types scripts/memory-inspect.ts \
  *     --persona=virgo
- *   docker compose up -d pygmalion
  *
  * 只读取 repository 快照，不调用模型、不补 embedding、不写记忆。
  * 默认显示 100 条 trace；--filter=名字 只显示文本包含该子串的记录；
  * --limit=N 调整条数；--full 不截断文本。
  */
 import { personaMemoryDir } from "../src/paths.ts";
-import { memoryStoreId } from "../src/memory/repository.ts";
-import { SurrealMemoryRepository } from "../src/memory/surreal.ts";
+import { createMemoryRepository } from "../src/memory/surreal.ts";
 
 interface Options {
   persona: string;
@@ -78,7 +76,7 @@ function label(data: Record<string, unknown>): string {
 async function main(): Promise<void> {
   const options = parseOptions(process.argv.slice(2));
   const dir = personaMemoryDir(options.persona);
-  const repository = new SurrealMemoryRepository(memoryStoreId(dir));
+  const repository = createMemoryRepository(dir);
   const snapshot = await repository.load();
   const counts: Record<string, number> = {};
   for (const record of snapshot.records) {
