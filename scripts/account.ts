@@ -4,18 +4,22 @@
  *   pnpm account list
  *   pnpm account create-host --username=chen --password=...   # host 已存在时等于重置密码
  *   pnpm account create-guest --username=alice --password=... --display-name=Alice
+ *   printf '%s' '密码' | pnpm account set-password --username=alice --password-stdin
  *   pnpm account create-guest --username=alice --password=... --contact-id=guest-...
  *   pnpm account contacts
  *   pnpm account bind-qq --contact-id=guest-... --openid=...
  *   pnpm account set-password --username=alice --password=...
+ *   pnpm account check-password --username=alice --password=...  # 只查账号库，不经过网页
  *   pnpm account disable --username=alice
  *   pnpm account enable --username=alice
  *
  * 日常的 guest 开通也可以在 host 登录后的账号接口里做；这里用于首次引导/救急。
  */
 
+import { readFileSync } from "node:fs";
+
 import { ChatLog } from "../src/chatlog/index.ts";
-import { chatlogPath } from "../src/paths.ts";
+import { chatlogPath, contactsPath } from "../src/paths.ts";
 import {
   accountForContact,
   bindAccount,
@@ -32,13 +36,22 @@ import {
   setWebAccountDisabled,
   setWebAccountPassword,
 } from "../src/contacts.ts";
-import { hashPassword, revokeSessionsForAccount } from "../src/auth.ts";
+import { hashPassword, revokeSessionsForAccount, verifyPassword } from "../src/auth.ts";
 import { provisionGuestWebAccount, provisionHostWebAccount } from "../src/web-accounts.ts";
 
 const args = process.argv.slice(2);
 const command = args[0] ?? "list";
 const arg = (name: string): string | undefined =>
   args.find((a) => a.startsWith(`--${name}=`))?.slice(name.length + 3);
+
+/**
+ * 密码可以从 --password= 给，也可以用 --password-stdin 从标准输入读。
+ * 后者避免 shell 把 `$`、`!` 等字符先展开，导致“我以为设的是这个密码”。
+ */
+function passwordArg(): string {
+  if (args.includes("--password-stdin")) return readFileSync(0, "utf8").replace(/\r?\n$/, "");
+  return arg("password") ?? "";
+}
 
 const chatlog = ChatLog.open(chatlogPath());
 
@@ -56,7 +69,7 @@ if (command === "list") {
 } else if (command === "create-host") {
   ensureHost();
   const username = arg("username") ?? "";
-  const password = arg("password") ?? "";
+  const password = passwordArg();
   const existingHost = getHostContact();
   const existingWeb = existingHost ? getWebAccountByContact(existingHost.id) : null;
   if (existingWeb) {
@@ -87,7 +100,7 @@ if (command === "list") {
   }
 } else if (command === "create-guest") {
   const username = arg("username") ?? "";
-  const password = arg("password") ?? "";
+  const password = passwordArg();
   const displayName = arg("display-name");
   const contactId = arg("contact-id");
   try {
@@ -125,9 +138,25 @@ if (command === "list") {
     bindChannelAccount({ channel: "qq", externalId: openid, contactId: contact.id, displayName: contact.displayName });
     console.log(`QQ ${openid} → ${contact.id}`);
   }
+} else if (command === "check-password") {
+  const username = arg("username") ?? "";
+  const password = passwordArg();
+  const account = getWebAccountByUsername(username);
+  if (!account) {
+    console.error(`没有这个账号：${username}（数据库：${contactsPath()}）`);
+    process.exitCode = 1;
+  } else if (account.disabled) {
+    console.error(`账号存在但已禁用：${account.username}（数据库：${contactsPath()}）`);
+    process.exitCode = 1;
+  } else if (!verifyPassword(password, account.passwordHash)) {
+    console.error(`账号存在，但密码不匹配：${account.username}（数据库：${contactsPath()}）`);
+    process.exitCode = 1;
+  } else {
+    console.log(`账号存在，密码正确：${account.username}（数据库：${contactsPath()}）`);
+  }
 } else if (command === "set-password") {
   const username = arg("username") ?? "";
-  const password = arg("password") ?? "";
+  const password = passwordArg();
   const account = getWebAccountByUsername(username);
   if (!account) {
     console.error(`没有这个账号：${username}`);

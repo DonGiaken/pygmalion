@@ -1430,7 +1430,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
 
   // 健康检查放在认证之前，方便容器和反代探活
   if (url.pathname === "/healthz") {
-    json(res, 200, { ok: true, persona: PERSONA_ID, auth: AUTH.mode });
+    json(res, 200, { ok: true, persona: PERSONA_ID, auth: AUTH.mode, accounts: countWebAccounts() });
     return;
   }
 
@@ -2462,6 +2462,7 @@ server.listen(PORT, HOST, () => {
     `\n[pygmalion] ${state.personaId} · ${state.typeLabel} · ${state.chronotype} · ${state.model}`,
   );
   console.log(`[pygmalion] 记得 ${state.factCount} 件事`);
+  console.log(`[pygmalion] 网页账号 ${countWebAccounts()} 个 · 认证模式 ${AUTH.mode}`);
   console.log(`[pygmalion] http://${HOST}:${PORT}`);
 
   // 手机访问时 127.0.0.1 是手机自己，给出局域网地址

@@ -148,6 +148,8 @@ pnpm new-persona <id> [--seed=N] [--force]   # 生成一个新的她
 pnpm account list                            # 查看网页账号
 pnpm account create-host --username=chen --password=...   # 首次创建 host；已存在时重置密码
 pnpm account create-guest --username=alice --password=... --display-name=Alice
+pnpm account check-password --username=alice --password=...   # 只查账号库，不改服务
+printf '%s' '密码' | pnpm account set-password --username=alice --password-stdin
 pnpm account contacts                        # 查看联系人与渠道账号
 pnpm account bind-qq --contact-id=guest-... --openid=...
 bash scripts/smoke-test.sh                 # 类型检查 + 隔离记忆回归（非完整 HTTP E2E）
