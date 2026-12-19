@@ -123,13 +123,19 @@ export class SurrealMemoryRepository implements MemoryRepository {
         const db = new Surreal({ engines: createRemoteEngines() });
         let stage = "connect";
         try {
-          await db.connect(options.url);
-          stage = "select namespace/database";
-          await db.use({ namespace: options.namespace, database: options.database });
-          stage = "signin";
-          await db.signin({
-            namespace: options.namespace, database: options.database,
-            username: options.username, password: options.password,
+          // Authenticate through ConnectOptions rather than a one-off signin():
+          // the SDK then renews the session automatically when the JWT expires.
+          // A manual signin() session is not renewed and becomes anonymous later.
+          await db.connect(options.url, {
+            namespace: options.namespace,
+            database: options.database,
+            requestTimeout: QUERY_TIMEOUT_MS,
+            authentication: {
+              namespace: options.namespace,
+              database: options.database,
+              username: options.username,
+              password: options.password,
+            },
           });
           stage = "schema";
           // Ensure the schema exists on a fresh namespace. Idempotent, once per connection.
