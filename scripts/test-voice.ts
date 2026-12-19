@@ -166,6 +166,17 @@ console.log("\n── 音色库与人格绑定 ──");
   if (updated?.styleJson === '{"emotion":"calm"}') ok("更新音色微调");
   else bad("更新音色微调", JSON.stringify(updated));
 
+  const renamed = registry.updateVoiceDefinition("v_test", {
+    name: "改名音色",
+    gender: "female",
+    description: "新描述",
+    previewText: "新试听",
+  });
+  if (renamed?.name === "改名音色" && renamed.providerVoiceId === "pyg_test") ok("编辑音色定义不改变 provider voice");
+  else bad("编辑音色定义", JSON.stringify(renamed));
+  if (registry.listVoices().length === 1) ok("编辑音色不新增第二条记录");
+  else bad("编辑音色不新增记录", JSON.stringify(registry.listVoices()));
+
   registry.setPersonaVoiceId("virgo", "v_test");
   if (registry.getPersonaVoiceId("virgo") === "v_test") ok("人格绑定音色");
   else bad("人格绑定音色", String(registry.getPersonaVoiceId("virgo")));
@@ -173,7 +184,35 @@ console.log("\n── 音色库与人格绑定 ──");
   if (registry.getPersonaVoiceId("virgo") === null) ok("取消人格绑定");
   else bad("取消人格绑定", String(registry.getPersonaVoiceId("virgo")));
 
+  const deleted = registry.deleteVoice("v_test");
+  if (deleted?.id === "v_test" && registry.getVoice("v_test") === null) ok("删除音色记录");
+  else bad("删除音色记录", JSON.stringify(deleted));
+
   registry.resetRegistry();
+}
+
+// ── 余额不足提示 ────────────────────────────────────────────
+console.log("\n── 余额不足错误要可读 ──");
+{
+  process.env["MINIMAX_API_KEY"] = "test-key";
+  process.env["MINIMAX_BASE_URL"] = "https://voice.test";
+  globalThis.fetch = (async () => new Response(JSON.stringify({
+    base_resp: { status_code: 1008, status_msg: "insufficient balance" },
+  }), { status: 200 })) as typeof fetch;
+  let message = "";
+  try {
+    await voice.synthesizeMiniMaxSpeech({
+      text: "你好",
+      providerVoiceId: "pyg_test",
+      model: "speech-2.8-hd",
+      style: {},
+    });
+  } catch (error) {
+    message = error instanceof Error ? error.message : String(error);
+  }
+  if (message.includes("余额不足") && message.includes("insufficient balance")) {
+    ok("1008 余额不足给出明确提示");
+  } else bad("1008 提示", message);
 }
 
 console.log(`\n════════════════════════════`);

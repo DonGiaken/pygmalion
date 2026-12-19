@@ -418,6 +418,48 @@ export function updateVoiceStyle(id: string, styleJson: string): VoiceRecord | n
   return getVoice(id);
 }
 
+export interface UpdateVoiceDefinitionInput {
+  name: string;
+  gender: string;
+  description: string;
+  previewText: string;
+  providerVoiceId?: string;
+  model?: string;
+}
+
+export function deleteVoice(id: string): VoiceRecord | null {
+  const existing = getVoice(id);
+  if (!existing) return null;
+  const d = open();
+  d.prepare("DELETE FROM persona_voices WHERE voice_id = ?").run(id);
+  d.prepare("DELETE FROM voice_profiles WHERE id = ?").run(id);
+  return existing;
+}
+
+/** 编辑当前音色定义：本地 id 不变，必要时代替 MiniMax 的 voice_id。 */
+export function updateVoiceDefinition(id: string, input: UpdateVoiceDefinitionInput): VoiceRecord | null {
+  const existing = getVoice(id);
+  if (!existing) return null;
+  open()
+    .prepare(
+      `UPDATE voice_profiles
+       SET name = ?, gender = ?, description = ?, preview_text = ?,
+           provider_voice_id = ?, model = ?, updated_at = ?
+       WHERE id = ?`,
+    )
+    .run(
+      input.name,
+      input.gender,
+      input.description,
+      input.previewText,
+      input.providerVoiceId ?? existing.providerVoiceId,
+      input.model ?? existing.model,
+      new Date().toISOString(),
+      id,
+    );
+  return getVoice(id);
+}
+
 export function getPersonaVoiceId(personaId: string): string | null {
   const row = open()
     .prepare("SELECT voice_id FROM persona_voices WHERE persona_id = ?")

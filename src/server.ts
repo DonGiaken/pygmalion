@@ -71,6 +71,7 @@ import {
   syncPersonaFromDisk,
   addPersonaToAvatar,
   createAvatarRow,
+  deleteVoice,
   getAvatar,
   listAvatars,
   resolveCurrentAvatar,
@@ -81,6 +82,7 @@ import {
   getVoice,
   listVoices,
   setPersonaVoiceId,
+  updateVoiceDefinition,
   updateVoiceStyle,
   type VoiceRecord,
 } from "./registry.ts";
@@ -90,6 +92,7 @@ import {
   cleanForSpeech,
   cloneMiniMaxVoice,
   defaultVoiceModel,
+  deleteMiniMaxVoice,
   designMiniMaxVoice,
   emotionOptionsForModel,
   isMiniMaxConfigured,
@@ -2024,11 +2027,23 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     if (!requireHost(res)) return;
     const body = await readJsonBody(req, res);
     if (!body) return;
-    const name = String(body["name"] ?? "").trim().slice(0, 40);
-    const gender = String(body["gender"] ?? "female").trim();
-    const description = String(body["description"] ?? "").trim().slice(0, 1000);
+    const id = typeof body["id"] === "string" ? body["id"].trim() : "";
+    const existing = id ? getVoice(id) : null;
+    if (id && !existing) {
+      json(res, 404, { error: "没有这个音色" });
+      return;
+    }
+    if (existing && existing.source !== "design") {
+      json(res, 400, { error: "只有文字设计的音色可以用提示词重新生成" });
+      return;
+    }
+    const name = String(body["name"] ?? existing?.name ?? "").trim().slice(0, 40);
+    const gender = String(body["gender"] ?? existing?.gender ?? "female").trim();
+    const description = String(body["description"] ?? existing?.description ?? "").trim().slice(0, 1000);
     const previewText =
-      String(body["previewText"] ?? "").trim().slice(0, 500) || DEFAULT_PREVIEW_TEXT;
+      String(body["previewText"] ?? "").trim().slice(0, 500) ||
+      existing?.previewText ||
+      DEFAULT_PREVIEW_TEXT;
     if (!name) {
       json(res, 400, { error: "音色要有个名字" });
       return;
@@ -2042,7 +2057,43 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       return;
     }
     try {
-      const model = defaultVoiceModel();
+      const model = existing?.model ?? defaultVoiceModel();
+      if (existing) {
+        const needsRegenerate = existing.gender !== gender || existing.description !== description;
+        if (!needsRegenerate) {
+          const updated = updateVoiceDefinition(existing.id, {
+            name,
+            gender,
+            description,
+            previewText,
+            model,
+          });
+          json(res, 200, { ok: true, updated: true, regenerated: false, voice: publicVoice(updated ?? existing) });
+          return;
+        }
+        const providerVoiceId = makeProviderVoiceId();
+        const designed = await designMiniMaxVoice({
+          prompt: buildVoiceDesignPrompt(gender, description),
+          previewText,
+          providerVoiceId,
+        });
+        const updated = updateVoiceDefinition(existing.id, {
+          name,
+          gender,
+          description,
+          previewText,
+          providerVoiceId: designed.voiceId,
+          model,
+        });
+        if (!updated) throw new Error("更新音色记录失败");
+        try {
+          await deleteMiniMaxVoice(existing.providerVoiceId, "voice_generation");
+        } catch (error) {
+          logWarn("server/voice-design/delete-old", error);
+        }
+        json(res, 200, { ok: true, updated: true, regenerated: true, voice: publicVoice(updated) });
+        return;
+      }
       const providerVoiceId = makeProviderVoiceId();
       const designed = await designMiniMaxVoice({
         prompt: buildVoiceDesignPrompt(gender, description),
@@ -2061,10 +2112,34 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
         previewText,
         styleJson: "{}",
       });
-      json(res, 200, { ok: true, voice: publicVoice(record) });
+      json(res, 200, { ok: true, updated: false, regenerated: false, voice: publicVoice(record) });
     } catch (error) {
       sendVoiceError(res, error, "server/voice-design");
     }
+    return;
+  }
+
+  if (req.method === "POST" && url.pathname === "/api/voices/delete") {
+    if (!requireHost(res)) return;
+    const body = await readJsonBody(req, res);
+    if (!body) return;
+    const id = String(body["id"] ?? "").trim();
+    const record = getVoice(id);
+    if (!record) {
+      json(res, 404, { error: "没有这个音色" });
+      return;
+    }
+    try {
+      await deleteMiniMaxVoice(
+        record.providerVoiceId,
+        record.source === "clone" ? "voice_cloning" : "voice_generation",
+      );
+    } catch (error) {
+      // 本地记录仍然删掉；MiniMax 侧失败只留痕，避免用户被一个删不掉的音色卡住。
+      logWarn("server/voice-delete/provider", error);
+    }
+    deleteVoice(record.id);
+    json(res, 200, { ok: true, deletedId: record.id });
     return;
   }
 

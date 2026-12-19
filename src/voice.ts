@@ -210,9 +210,26 @@ interface MiniMaxResponse {
 function assertBaseResp(json: MiniMaxResponse, context: string): void {
   const base = json.base_resp;
   if (base && Number(base.status_code ?? 0) !== 0) {
-    const message = `MiniMax ${context} 失败（${base.status_code}）：${base.status_msg ?? "未知错误"}`;
+    const code = String(base.status_code ?? "");
+    const hints: Record<string, string> = {
+      "1002": "请求太频繁，请稍后再试",
+      "1004": "MiniMax API Key 无效",
+      "1008": "MiniMax 账户余额不足。请先充值；音色设计/复刻的音色首次用于语音合成时会收费",
+      "2037": "样音时长不符合要求（10 秒–5 分钟）",
+      "2038": "当前账号没有语音克隆权限，请先完成个人或企业实名认证",
+      "2039": "voice_id 重复了，请重试",
+      "2042": "当前账号无权访问这个 voice_id",
+      "2043": "当前模型不支持这个 voice_id",
+      "2052": "MiniMax 音色槽位不足，请删除不用的克隆音色或升级套餐",
+      "2053": "MiniMax 积分不足",
+      "2067": "MiniMax 套餐额度已用完，请升级套餐或购买积分",
+    };
+    const detail = base.status_msg ? `；原始信息：${base.status_msg}` : "";
+    const message = hints[code]
+      ? `MiniMax ${context} 失败（${code}）：${hints[code]}${detail}`
+      : `MiniMax ${context} 失败（${code}）：${base.status_msg ?? "未知错误"}`;
     logWarn(`voice/minimax/${context}`, new Error(message));
-    throw new VoiceProviderError(message, { code: String(base.status_code ?? "") });
+    throw new VoiceProviderError(message, { code });
   }
 }
 
@@ -384,6 +401,18 @@ export async function cloneMiniMaxVoice(input: {
   );
   const demo = typeof json["demo_audio"] === "string" && json["demo_audio"] ? json["demo_audio"] : null;
   return { demoAudio: demo };
+}
+
+/** 删除由设计/克隆生成的音色（系统音色不能删）。 */
+export async function deleteMiniMaxVoice(
+  providerVoiceId: string,
+  voiceType: "voice_cloning" | "voice_generation",
+): Promise<void> {
+  await requestJson(
+    "/v1/delete_voice",
+    { voice_type: voiceType, voice_id: providerVoiceId },
+    "delete_voice",
+  );
 }
 
 /** 调 MiniMax T2A，返回 mp3 音频。 */

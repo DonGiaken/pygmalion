@@ -157,7 +157,7 @@ const COMMANDS: Record<string, Command> = {
   },
   voicetest: {
     script: "test-voice.ts",
-    summary: "语音层：MiniMax 参数裁剪 / 音色设计 / 克隆大整数 file_id / TTS / 音色库",
+    summary: "语音层（21 项）：参数 / 设计 / 克隆 file_id / 编辑覆盖 / 删除 / 余额提示",
     note: "mock fetch，不联网、不花额度；不读取真实音色样本",
   },
   recalltest: {

@@ -12,6 +12,8 @@
 - host（主账号）可以创建音色（文字描述、指定男女）、上传样音并克隆、试听音色；
 - 音色可以绑定到人格；切换人格/像时音色跟着人格走；
 - host 可以对音色调速、音量、音高、默认情绪和音色效果器（MiniMax `voice_modify`）做参数微调；
+- 文字设计音色默认编辑当前音色：改名字/试听文本只更新本地，改描述/性别会重新生成并**覆盖当前这条**（本地不新增）；只有点「＋ 新加音色」才新建第二条；
+- 音色库支持删除（MiniMax 侧删除失败只记录，本地记录仍删除，避免卡住）；
 - 聊天页有全局语音开关；关闭时也可以对单条她的消息点菜单「语音」；
 - 人格设置与语音设置搬到独立页面 `/settings`，不再占用聊天窗口。
 
@@ -73,8 +75,9 @@ persona_voices (
 |---|---|---|
 | GET | `/api/voices` | 音色库、当前人格绑定、MiniMax 是否配置、可用情绪 |
 | GET | `/api/voice/current` | 当前人格是否有可用音色（聊天页开关用） |
-| POST | `/api/voices/design` | 文字描述生成音色（含性别） |
+| POST | `/api/voices/design` | 文字描述生成音色；带 `id` 时覆盖该音色（按需重新生成） |
 | POST | `/api/voices/clone` | 上传样音 → MiniMax file_id → 快速复刻 |
+| POST | `/api/voices/delete` | 删除本地音色，并尽力删除 MiniMax 侧音色 |
 | POST | `/api/voices/preview` | 试听指定音色（会生成 mp3，也会激活临时克隆音色） |
 | POST | `/api/voices/style` | 保存音色参数微调 |
 | POST | `/api/voices/assign` | 绑定/解绑当前人格音色 |
@@ -99,6 +102,8 @@ persona_voices (
 - 错误处理：HTTP 失败、`base_resp.status_code != 0`、非 JSON 响应都会抛 `VoiceProviderError` 并写日志；未配置 key 抛 `VoiceConfigError`，接口返回 503。
 
 **没有训练型微调**：MiniMax 当前提供音色设计、快速复刻，不提供把样音继续训练成模型的接口。设置页的“音色微调”是 TTS 参数微调，不是模型训练。
+
+**余额不足**：MiniMax 返回 `1008 insufficient balance` 是账号余额不足。音色设计/复刻出的临时音色在首次用于 TTS 合成时会收费；改提示词重新生成会生成新的临时音色。界面会把 `1008` 转成可读提示，充值后再试即可。代码不会绕过供应商计费。
 
 ---
 
