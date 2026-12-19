@@ -36,6 +36,23 @@ export interface PersonaRecord {
   updatedAt: string;
 }
 
+/** 音色库：provider_voice_id 是 MiniMax 的 voice_id；本地 id 不依赖供应商。 */
+export interface VoiceRecord {
+  id: string;
+  name: string;
+  gender: string;
+  source: string;
+  provider: string;
+  providerVoiceId: string;
+  model: string;
+  description: string;
+  previewText: string;
+  samplePath: string | null;
+  styleJson: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
 let db: DatabaseSync | null = null;
 
 function open(): DatabaseSync {
@@ -69,6 +86,26 @@ function open(): DatabaseSync {
     CREATE TABLE IF NOT EXISTS avatar_meta (
       key   TEXT PRIMARY KEY,
       value TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS voice_profiles (
+      id               TEXT PRIMARY KEY,
+      name             TEXT NOT NULL,
+      gender           TEXT NOT NULL,
+      source           TEXT NOT NULL,
+      provider         TEXT NOT NULL,
+      provider_voice_id TEXT NOT NULL,
+      model            TEXT NOT NULL,
+      description      TEXT NOT NULL DEFAULT '',
+      preview_text     TEXT NOT NULL DEFAULT '',
+      sample_path      TEXT,
+      style_json       TEXT NOT NULL DEFAULT '{}',
+      created_at       TEXT NOT NULL,
+      updated_at       TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS persona_voices (
+      persona_id TEXT PRIMARY KEY,
+      voice_id   TEXT NOT NULL,
+      updated_at TEXT NOT NULL
     );
   `);
   return db;
@@ -282,6 +319,8 @@ export function resetRegistry(): void {
     db.exec("DELETE FROM personas");
     db.exec("DELETE FROM avatars");
     db.exec("DELETE FROM avatar_personas");
+    db.exec("DELETE FROM voice_profiles");
+    db.exec("DELETE FROM persona_voices");
     db.close();
     db = null;
     return;
@@ -292,6 +331,113 @@ export function resetRegistry(): void {
     logWarn("registry/reset", error);
     /* 文件不存在就算了 */
   }
+}
+
+// ---------------------------------------------------------------- 音色
+//
+// 音色是「像/人格」之外的共享资产：host 创建一次，可以被多个人格绑定。
+// 供应商的 voice_id 和本地 id 分开保存，将来换供应商不会破坏引用。
+
+function rowToVoice(row: Record<string, unknown>): VoiceRecord {
+  return {
+    id: String(row["id"]),
+    name: String(row["name"]),
+    gender: String(row["gender"]),
+    source: String(row["source"]),
+    provider: String(row["provider"]),
+    providerVoiceId: String(row["provider_voice_id"]),
+    model: String(row["model"]),
+    description: String(row["description"] ?? ""),
+    previewText: String(row["preview_text"] ?? ""),
+    samplePath: row["sample_path"] == null ? null : String(row["sample_path"]),
+    styleJson: String(row["style_json"] ?? "{}"),
+    createdAt: String(row["created_at"]),
+    updatedAt: String(row["updated_at"]),
+  };
+}
+
+export function listVoices(): VoiceRecord[] {
+  return (
+    open().prepare("SELECT * FROM voice_profiles ORDER BY created_at, id").all() as Array<
+      Record<string, unknown>
+    >
+  ).map(rowToVoice);
+}
+
+export function getVoice(id: string): VoiceRecord | null {
+  const row = open().prepare("SELECT * FROM voice_profiles WHERE id = ?").get(id) as
+    | Record<string, unknown>
+    | undefined;
+  return row ? rowToVoice(row) : null;
+}
+
+export interface CreateVoiceInput {
+  id: string;
+  name: string;
+  gender: string;
+  source: string;
+  provider: string;
+  providerVoiceId: string;
+  model: string;
+  description: string;
+  previewText: string;
+  samplePath?: string | null;
+  styleJson?: string;
+}
+
+export function createVoice(input: CreateVoiceInput): VoiceRecord {
+  const now = new Date().toISOString();
+  open()
+    .prepare(
+      `INSERT INTO voice_profiles
+       (id, name, gender, source, provider, provider_voice_id, model, description, preview_text, sample_path, style_json, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    )
+    .run(
+      input.id,
+      input.name,
+      input.gender,
+      input.source,
+      input.provider,
+      input.providerVoiceId,
+      input.model,
+      input.description,
+      input.previewText,
+      input.samplePath ?? null,
+      input.styleJson ?? "{}",
+      now,
+      now,
+    );
+  return getVoice(input.id)!;
+}
+
+export function updateVoiceStyle(id: string, styleJson: string): VoiceRecord | null {
+  open()
+    .prepare("UPDATE voice_profiles SET style_json = ?, updated_at = ? WHERE id = ?")
+    .run(styleJson, new Date().toISOString(), id);
+  return getVoice(id);
+}
+
+export function getPersonaVoiceId(personaId: string): string | null {
+  const row = open()
+    .prepare("SELECT voice_id FROM persona_voices WHERE persona_id = ?")
+    .get(personaId) as { voice_id: string } | undefined;
+  return row?.voice_id ?? null;
+}
+
+export function setPersonaVoiceId(personaId: string, voiceId: string | null): void {
+  const d = open();
+  if (voiceId === null) {
+    d.prepare("DELETE FROM persona_voices WHERE persona_id = ?").run(personaId);
+    return;
+  }
+  d.prepare(
+    `INSERT INTO persona_voices (persona_id, voice_id, updated_at)
+     VALUES (?, ?, ?)
+     ON CONFLICT(persona_id) DO UPDATE SET
+       voice_id = excluded.voice_id,
+       updated_at = excluded.updated_at`,
+  ).run(personaId, voiceId, new Date().toISOString());
 }
 
 // ---------------------------------------------------------------- 像（Avatar）

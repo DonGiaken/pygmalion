@@ -168,6 +168,9 @@ function boot(search = "") {
     if (u.startsWith("api/state")) {
       return { ok: true, json: async () => ({ state: {} }) };
     }
+    if (u.startsWith("api/me")) {
+      return { ok: true, json: async () => ({ role: "host", username: "host", displayName: "你" }) };
+    }
     if (u.startsWith("api/since")) {
       return { ok: true, json: async () => state.since };
     }
@@ -179,7 +182,7 @@ function boot(search = "") {
 
   globalThis.document = doc;
   globalThis.window = globalThis;
-  globalThis.location = { href: "http://x/", search, reload() {} };
+  globalThis.location = { href: "http://x/", search, reload() {}, replace() {} };
   globalThis.localStorage = { getItem: () => null, setItem() {} };
   globalThis.prompt = () => "测试人格";
   globalThis.EventSource = class { addEventListener() {} close() {} };

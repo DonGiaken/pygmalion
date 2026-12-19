@@ -136,6 +136,30 @@
   }
   .sys.error { color: var(--danger); }
 
+  /* 人格与语音设置已搬到 /settings；旧控件保留在 DOM 里兼容现有脚本，但聊天页不再展示。 */
+  #avatarSel, #personaBtn, #personaPanel { display: none !important; }
+  #voiceToggle.voice-on { color: var(--accent); border-color: #bfd4ff; background: var(--accent-soft); }
+
+  /* ── 单条消息的小菜单 ── */
+  .bubble-menu-wrap { position: relative; flex: 0 0 auto; margin-top: 2px; }
+  .bubble-more {
+    width: 26px; height: 26px; border-radius: 50%;
+    background: var(--bg-soft); border: 1px solid var(--line); color: var(--text-dim);
+    font-size: 14px; line-height: 1; cursor: pointer; box-shadow: var(--shadow);
+  }
+  .bubble-more:active { background: var(--accent-soft); }
+  .bubble-menu {
+    display: none; position: absolute; left: 0; top: 30px; z-index: 10;
+    padding: 4px; background: var(--bg-soft); border: 1px solid var(--line);
+    border-radius: 10px; box-shadow: var(--shadow); white-space: nowrap;
+  }
+  .bubble-menu.on { display: block; }
+  .bubble-menu button {
+    display: block; width: 100%; border: none; background: none; color: var(--text);
+    text-align: left; padding: 6px 10px; font-size: 12px; cursor: pointer; border-radius: 6px;
+  }
+  .bubble-menu button:active { background: var(--accent-soft); }
+
   /* ── 正在输入 ── */
   #typing {
     display: none;
@@ -337,6 +361,8 @@
   <select id="avatarSel" title="像：记忆容器；像内可切换人格（记忆连贯）"></select>
   <button id="personaBtn" title="人设：看/换/建人格与像">人设</button>
   <span class="meta" id="meta"></span>
+  <button id="voiceToggle" title="是否把她的回复自动转成语音" aria-pressed="false">语音：关</button>
+  <button id="settingsBtn" title="人格与语音设置">设置</button>
   <button id="toggle">状态</button>
   <button id="logoutBtn" title="退出当前账号">退出</button>
 </header>
@@ -436,6 +462,8 @@
   const stateEl = document.getElementById("state");
   const nameEl = document.getElementById("name");
   const memoryEl = document.getElementById("memory");
+  let voiceEnabled = false;
+  let voiceReady = false;
 
   const atBottom = () =>
     log.scrollHeight - log.scrollTop - log.clientHeight < 80;
@@ -446,7 +474,7 @@
     }
   }
 
-  function addBubble(text, role, proactive, mira) {
+  function addBubble(text, role, proactive, mira, messageId) {
     const row = document.createElement("div");
     row.className = "row " + role;
     const bubble = document.createElement("div");
@@ -459,6 +487,7 @@
     }
     bubble.textContent = text;
     row.appendChild(bubble);
+    if (role === "agent" && messageId) attachBubbleMenu(row, messageId);
     log.appendChild(row);
     scroll();
     return row;
@@ -470,6 +499,107 @@
     el.textContent = text;
     log.appendChild(el);
     scroll();
+  }
+
+  // ── 单条朗读 / 自动朗读 ─────────────────────────────────────
+  // 音频不落库：每次由服务端按消息 id 合成，前端按 id 缓存，避免点两次重复计费。
+  const speechCache = new Map();
+  const speechQueue = [];
+  let speechPlayingId = null;
+  let speechAudio = null;
+
+  function closeBubbleMenus() {
+    for (const menu of document.querySelectorAll(".bubble-menu.on")) {
+      menu.classList.remove("on");
+    }
+  }
+  document.addEventListener("click", closeBubbleMenus);
+
+  function attachBubbleMenu(row, messageId) {
+    const wrap = document.createElement("div");
+    wrap.className = "bubble-menu-wrap";
+    const more = document.createElement("button");
+    more.className = "bubble-more";
+    more.title = "更多";
+    more.textContent = "⋯";
+    const menu = document.createElement("div");
+    menu.className = "bubble-menu";
+    const speak = document.createElement("button");
+    speak.textContent = "朗读这条";
+    speak.addEventListener("click", (event) => {
+      event.stopPropagation();
+      menu.classList.remove("on");
+      void enqueueSpeech(messageId);
+    });
+    more.addEventListener("click", (event) => {
+      event.stopPropagation();
+      const wasOpen = menu.classList.contains("on");
+      closeBubbleMenus();
+      if (!wasOpen) menu.classList.add("on");
+    });
+    menu.appendChild(speak);
+    wrap.appendChild(more);
+    wrap.appendChild(menu);
+    row.appendChild(wrap);
+  }
+
+  async function fetchSpeechAudio(messageId) {
+    if (speechCache.has(messageId)) return speechCache.get(messageId);
+    const res = await fetch("api/voice/message", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ messageId }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || ("语音生成失败 " + res.status));
+    if (!data.audio) throw new Error("语音服务没有返回音频");
+    speechCache.set(messageId, data.audio);
+    return data.audio;
+  }
+
+  function getSpeechAudio() {
+    if (!speechAudio && typeof Audio !== "undefined") speechAudio = new Audio();
+    return speechAudio;
+  }
+
+  function playSpeechAudio(url) {
+    const audio = getSpeechAudio();
+    if (!audio) return Promise.resolve();
+    return new Promise((resolve, reject) => {
+      audio.onended = () => resolve();
+      audio.onerror = () => reject(new Error("音频播放失败"));
+      audio.src = url;
+      const played = audio.play();
+      if (played && typeof played.catch === "function") {
+        played.catch((error) => reject(error));
+      }
+    });
+  }
+
+  async function drainSpeechQueue() {
+    if (speechPlayingId || speechQueue.length === 0) return;
+    const id = speechQueue.shift();
+    speechPlayingId = id;
+    try {
+      const audio = await fetchSpeechAudio(id);
+      await playSpeechAudio(audio);
+    } catch (error) {
+      addSys("语音播放失败：" + (error instanceof Error ? error.message : String(error)), true);
+    } finally {
+      speechPlayingId = null;
+      if (speechQueue.length > 0) void drainSpeechQueue();
+    }
+  }
+
+  function enqueueSpeech(messageId) {
+    if (!messageId) return;
+    if (!voiceReady) {
+      addSys("当前人格还没有可用音色（或语音服务未配置），请到设置里看看。", true);
+      return;
+    }
+    if (speechQueue.includes(messageId) || speechPlayingId === messageId) return;
+    speechQueue.push(messageId);
+    void drainSpeechQueue();
   }
 
   /**
@@ -794,11 +924,12 @@ async function poll() {
       seen.add(m.id);
 
       if (m.type === "image") addImageBubble(m.text, m.self ? "agent" : "user", m.id);
-      else addBubble(m.text, m.self ? "agent" : "user");
+      else addBubble(m.text, m.self ? "agent" : "user", false, false, m.id);
       // 照见（镜子式提醒）只在她的房间出现
       if (m.self && mode === "virgo") {
         turnCount++;
         void maybeMirror();
+        if (voiceEnabled && voiceReady && m.id) void enqueueSpeech(m.id);
       }
     }
     // ★ 服务端的 typing 是唯一真相，但它只驱动"正在输入"的小点点。
@@ -839,11 +970,50 @@ setInterval(poll, 1000);
       await fetch("api/logout", { method: "POST" }).catch(() => null);
       location.reload();
     });
+    const settingsBtn = document.getElementById("settingsBtn");
+    const voiceToggle = document.getElementById("voiceToggle");
+    settingsBtn.addEventListener("click", () => { location.href = "settings"; });
+    voiceToggle.addEventListener("click", () => {
+      if (!voiceReady) {
+        addSys("当前人格还没有可用音色（或语音服务未配置），请到设置里创建并绑定。", true);
+        return;
+      }
+      voiceEnabled = !voiceEnabled;
+      localStorage.setItem("pyg-voice-enabled", voiceEnabled ? "1" : "0");
+      renderVoiceToggle();
+    });
     if (me && me.role !== "host") {
       if (mode === "mira") { location.replace("./"); return; }
       document.getElementById("avatarSel").style.display = "none";
       document.getElementById("personaBtn").style.display = "none";
       document.getElementById("personaPanel").style.display = "none";
+      settingsBtn.style.display = "none";
+    }
+
+    function renderVoiceToggle() {
+      voiceToggle.textContent = voiceEnabled ? "语音：开" : "语音：关";
+      voiceToggle.setAttribute("aria-pressed", voiceEnabled ? "true" : "false");
+      voiceToggle.classList.toggle("voice-on", voiceEnabled);
+    }
+
+    async function initVoice() {
+      try {
+        const r = await fetch("api/voice/current");
+        if (r.ok) {
+          const d = await r.json();
+          voiceReady = Boolean(d.available && d.providerConfigured);
+        }
+      } catch (error) {
+        console.warn("语音状态读取失败：", error);
+      }
+      let saved = false;
+      try {
+        saved = localStorage.getItem("pyg-voice-enabled") === "1";
+      } catch (error) {
+        console.warn("语音开关读取失败：", error);
+      }
+      voiceEnabled = voiceReady && saved;
+      renderVoiceToggle();
     }
 
     async function pullState() {
@@ -857,6 +1027,7 @@ setInterval(poll, 1000);
     }
 
     await pullState();
+    await initVoice();
     await loadHistory();
 
     // 状态（精力、情绪）不用每秒拉，10 秒够了
@@ -870,6 +1041,8 @@ setInterval(poll, 1000);
       meta.innerHTML = "";
       document.getElementById("toggle").style.display = "none";
       picBtn.style.display = "none";   // 镜子还看不了图片
+      voiceToggle.style.display = "none";
+      settingsBtn.style.display = "none";
       addSys("这里是镜子：她用你的方式说话。");
     }
 
@@ -1212,6 +1385,7 @@ setInterval(poll, 1000);
         b.className = "bubble";
         b.textContent = m.text;
         row.appendChild(b);
+        if (m.self && m.id) attachBubbleMenu(row, m.id);
         frag.appendChild(row);
       }
       log.insertBefore(frag, log.firstChild);

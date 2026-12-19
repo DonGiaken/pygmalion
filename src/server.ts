@@ -60,7 +60,7 @@ import { buildRecallPrompt, generateImage, readGenConfig } from "./gen.ts";
 import { cosine } from "./embed.ts";
 import { browseOnce, shouldBrowse } from "./life.ts";
 import { loadPersona } from "./prompt.ts";
-import { PROJECT_ROOT, dataRoot, personaDir, personaMemoryDir } from "./paths.ts";
+import { PROJECT_ROOT, dataRoot, personaDir, personaMemoryDir, voiceSamplesRoot } from "./paths.ts";
 import { logError, logWarn } from "./log.ts";
 import {
   getPersonaRecord,
@@ -76,7 +76,33 @@ import {
   resolveCurrentAvatar,
   setAvatarCurrent,
   setCurrentAvatarId,
+  createVoice,
+  getPersonaVoiceId,
+  getVoice,
+  listVoices,
+  setPersonaVoiceId,
+  updateVoiceStyle,
+  type VoiceRecord,
 } from "./registry.ts";
+import {
+  VoiceConfigError,
+  VoiceProviderError,
+  cleanForSpeech,
+  cloneMiniMaxVoice,
+  defaultVoiceModel,
+  designMiniMaxVoice,
+  emotionOptionsForModel,
+  isMiniMaxConfigured,
+  makeProviderVoiceId,
+  normalizeVoiceStyle,
+  parseVoiceStyle,
+  serializeVoiceStyle,
+  synthesizeMiniMaxSpeech,
+  uploadMiniMaxSample,
+  buildVoiceDesignPrompt,
+  DEFAULT_PREVIEW_TEXT,
+  type VoiceStyle,
+} from "./voice.ts";
 import { generatePersona, mbtiToTraits, renderPersonaMarkdown, typeLabelOf } from "./persona/index.ts";
 import type { PersonaConfig } from "./persona/types.ts";
 import {
@@ -590,6 +616,74 @@ function personaDetails(rec: {
   };
 }
 
+/** 设置页/接口用：不把本地样本路径和内部字段直接丢给浏览器。 */
+function publicVoice(record: VoiceRecord) {
+  return {
+    id: record.id,
+    name: record.name,
+    gender: record.gender,
+    source: record.source,
+    provider: record.provider,
+    providerVoiceId: record.providerVoiceId,
+    model: record.model,
+    description: record.description,
+    previewText: record.previewText,
+    hasSample: Boolean(record.samplePath),
+    style: parseVoiceStyle(record.styleJson, record.model),
+    createdAt: record.createdAt,
+    updatedAt: record.updatedAt,
+  };
+}
+
+function audioDataUrl(buffer: Buffer): string {
+  return `data:audio/mpeg;base64,${buffer.toString("base64")}`;
+}
+
+const AUDIO_MIME_EXT: Record<string, string> = {
+  "audio/mpeg": "mp3",
+  "audio/mp3": "mp3",
+  "audio/wav": "wav",
+  "audio/x-wav": "wav",
+  "audio/wave": "wav",
+  "audio/mp4": "m4a",
+  "audio/m4a": "m4a",
+  "audio/x-m4a": "m4a",
+};
+
+function parseAudioUpload(raw: unknown): { buffer: Buffer; mime: string; filename: string; ext: string } | null {
+  if (!raw || typeof raw !== "object") return null;
+  const value = raw as { dataUrl?: unknown; name?: unknown };
+  const dataUrl = typeof value.dataUrl === "string" ? value.dataUrl : "";
+  const match = /^data:(audio\/[a-z0-9.+-]+);base64,/.exec(dataUrl);
+  if (!match) return null;
+  const mime = match[1]!.toLowerCase();
+  const ext = AUDIO_MIME_EXT[mime];
+  if (!ext) return null;
+  const base64 = dataUrl.slice(match[0].length);
+  if (base64.length > 32 * 1024 * 1024) return null;
+  const buffer = Buffer.from(base64, "base64");
+  if (buffer.length === 0 || buffer.length > 20 * 1024 * 1024) return null;
+  const name = typeof value.name === "string" ? value.name : "sample";
+  const stem = name.replace(/\.[^.]+$/g, "").replace(/[^a-zA-Z0-9._-]+/g, "-").slice(0, 40) || "sample";
+  const uploadMime = mime === "audio/mp3" ? "audio/mpeg" : mime;
+  return { buffer, mime: uploadMime, filename: `${stem}.${ext}`, ext };
+}
+
+function sendVoiceError(res: ServerResponse, error: unknown, context: string): void {
+  if (error instanceof VoiceConfigError) {
+    logWarn(context, error);
+    json(res, 503, { error: error.message });
+    return;
+  }
+  if (error instanceof VoiceProviderError) {
+    logWarn(context, error);
+    json(res, 502, { error: error.message });
+    return;
+  }
+  logError(context, error);
+  json(res, 500, { error: "语音服务内部错误，已写入日志" });
+}
+
 /**
  * 运行进程内的换人格/换像：排在回合队列里，等当前这轮说完再悄悄换，
  * 不打断她正在说的话。注册表写入由调用方负责。
@@ -613,6 +707,7 @@ function swapSessionTo(avatarId: string, personaId: string, avatarName: string):
 }
 
 const INDEX_PATH = join(PROJECT_ROOT, "public", "index.html");
+const SETTINGS_PATH = join(PROJECT_ROOT, "public", "settings.html");
 
 /**
  * 每次请求都重新读 —— 16K 的文件，代价可以忽略。
@@ -622,6 +717,11 @@ const INDEX_PATH = join(PROJECT_ROOT, "public", "index.html");
  */
 function indexHtml(): string {
   return readFileSync(INDEX_PATH, "utf8");
+}
+
+/** 人格与语音设置的独立页面；同样每次重读，改前端不用重启。 */
+function settingsHtml(): string {
+  return readFileSync(SETTINGS_PATH, "utf8");
 }
 
 function json(res: ServerResponse, status: number, body: unknown): void {
@@ -637,6 +737,21 @@ async function readBody(req: IncomingMessage): Promise<string> {
   const chunks: Buffer[] = [];
   for await (const chunk of req) chunks.push(chunk as Buffer);
   return Buffer.concat(chunks).toString("utf8");
+}
+
+/** 新接口共用：JSON 解析失败会留日志并回 400。 */
+async function readJsonBody(req: IncomingMessage, res: ServerResponse): Promise<Record<string, unknown> | null> {
+  try {
+    const parsed = JSON.parse(await readBody(req)) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new Error("请求体必须是 JSON 对象");
+    }
+    return parsed as Record<string, unknown>;
+  } catch (error) {
+    logWarn("server/request-body", error);
+    json(res, 400, { error: "请求体不是合法 JSON" });
+    return null;
+  }
 }
 
 /**
@@ -1490,6 +1605,15 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     return;
   }
 
+  if (req.method === "GET" && (url.pathname === "/settings" || url.pathname === "/settings.html")) {
+    res.writeHead(200, {
+      "Content-Type": "text/html; charset=utf-8",
+      "Cache-Control": "no-store",
+    });
+    res.end(settingsHtml());
+    return;
+  }
+
   // /api/stream（SSE）已删除：Cloudflare 隧道会缓冲 event-stream，
   // 公网一个字节都不流。前端改轮询后它就是死代码。
 
@@ -1847,6 +1971,259 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       accountId: identity.accountId,
       auth: AUTH.mode,
     });
+    return;
+  }
+
+  // ── 语音：音色库、音色设计/克隆、试听、音色绑定 ──
+  if (req.method === "GET" && url.pathname === "/api/voices") {
+    if (!requireHost(res)) return;
+    const personaId = currentAvatar.currentPersona;
+    const model = defaultVoiceModel();
+    json(res, 200, {
+      voices: listVoices().map(publicVoice),
+      personaId,
+      assignedVoiceId: getPersonaVoiceId(personaId),
+      providerConfigured: isMiniMaxConfigured(),
+      defaultModel: model,
+      emotionOptions: emotionOptionsForModel(model),
+    });
+    return;
+  }
+
+  if (req.method === "GET" && url.pathname === "/api/voice/current") {
+    const personaId = currentAvatar.currentPersona;
+    const voiceId = getPersonaVoiceId(personaId);
+    const voice = voiceId ? getVoice(voiceId) : null;
+    json(res, 200, {
+      personaId,
+      voiceId: voice?.id ?? null,
+      voiceName: voice?.name ?? null,
+      available: Boolean(voice),
+      providerConfigured: isMiniMaxConfigured(),
+    });
+    return;
+  }
+
+  if (req.method === "POST" && url.pathname === "/api/voices/design") {
+    if (!requireHost(res)) return;
+    const body = await readJsonBody(req, res);
+    if (!body) return;
+    const name = String(body["name"] ?? "").trim().slice(0, 40);
+    const gender = String(body["gender"] ?? "female").trim();
+    const description = String(body["description"] ?? "").trim().slice(0, 1000);
+    const previewText =
+      String(body["previewText"] ?? "").trim().slice(0, 500) || DEFAULT_PREVIEW_TEXT;
+    if (!name) {
+      json(res, 400, { error: "音色要有个名字" });
+      return;
+    }
+    if (!["female", "male", "neutral"].includes(gender)) {
+      json(res, 400, { error: "性别只能是 female / male / neutral" });
+      return;
+    }
+    if (!description) {
+      json(res, 400, { error: "要用文字描述声音，才能生成音色" });
+      return;
+    }
+    try {
+      const model = defaultVoiceModel();
+      const providerVoiceId = makeProviderVoiceId();
+      const designed = await designMiniMaxVoice({
+        prompt: buildVoiceDesignPrompt(gender, description),
+        previewText,
+        providerVoiceId,
+      });
+      const record = createVoice({
+        id: `v_${randomUUID().replace(/-/g, "")}`,
+        name,
+        gender,
+        source: "design",
+        provider: "minimax",
+        providerVoiceId: designed.voiceId,
+        model,
+        description,
+        previewText,
+        styleJson: "{}",
+      });
+      json(res, 200, { ok: true, voice: publicVoice(record) });
+    } catch (error) {
+      sendVoiceError(res, error, "server/voice-design");
+    }
+    return;
+  }
+
+  if (req.method === "POST" && url.pathname === "/api/voices/clone") {
+    if (!requireHost(res)) return;
+    const body = await readJsonBody(req, res);
+    if (!body) return;
+    const name = String(body["name"] ?? "").trim().slice(0, 40);
+    const gender = String(body["gender"] ?? "female").trim();
+    const previewText =
+      String(body["previewText"] ?? "").trim().slice(0, 500) || DEFAULT_PREVIEW_TEXT;
+    const audio = parseAudioUpload(body["sample"]);
+    if (!name) {
+      json(res, 400, { error: "音色要有个名字" });
+      return;
+    }
+    if (!["female", "male", "neutral"].includes(gender)) {
+      json(res, 400, { error: "性别只能是 female / male / neutral" });
+      return;
+    }
+    if (!audio) {
+      json(res, 400, {
+        error: "样音无效：请上传 10 秒到 5 分钟、20MB 以内的 mp3 / m4a / wav 文件",
+      });
+      return;
+    }
+    try {
+      const model = defaultVoiceModel();
+      const localId = `v_${randomUUID().replace(/-/g, "")}`;
+      const providerVoiceId = makeProviderVoiceId();
+      const fileId = await uploadMiniMaxSample(audio);
+      await cloneMiniMaxVoice({ fileId, providerVoiceId });
+      let samplePath: string | null = null;
+      try {
+        const dir = voiceSamplesRoot();
+        mkdirSync(dir, { recursive: true });
+        const target = join(dir, `${localId}.${audio.ext}`);
+        writeFileSync(target, audio.buffer, { mode: 0o600 });
+        samplePath = join("voices", "samples", `${localId}.${audio.ext}`);
+      } catch (error) {
+        logWarn("server/voice-sample", error);
+      }
+      const record = createVoice({
+        id: localId,
+        name,
+        gender,
+        source: "clone",
+        provider: "minimax",
+        providerVoiceId,
+        model,
+        description: "",
+        previewText,
+        samplePath,
+        styleJson: "{}",
+      });
+      json(res, 200, { ok: true, voice: publicVoice(record) });
+    } catch (error) {
+      sendVoiceError(res, error, "server/voice-clone");
+    }
+    return;
+  }
+
+  if (req.method === "POST" && url.pathname === "/api/voices/style") {
+    if (!requireHost(res)) return;
+    const body = await readJsonBody(req, res);
+    if (!body) return;
+    const id = String(body["id"] ?? "").trim();
+    const record = getVoice(id);
+    if (!record) {
+      json(res, 404, { error: "没有这个音色" });
+      return;
+    }
+    let style: VoiceStyle;
+    try {
+      style = normalizeVoiceStyle(body["style"], record.model);
+    } catch (error) {
+      logWarn("server/voice-style", error);
+      json(res, 400, { error: (error as Error).message });
+      return;
+    }
+    const updated = updateVoiceStyle(id, serializeVoiceStyle(style));
+    json(res, 200, { ok: true, voice: updated ? publicVoice(updated) : publicVoice(record) });
+    return;
+  }
+
+  if (req.method === "POST" && url.pathname === "/api/voices/preview") {
+    if (!requireHost(res)) return;
+    const body = await readJsonBody(req, res);
+    if (!body) return;
+    const id = String(body["id"] ?? "").trim();
+    const record = getVoice(id);
+    if (!record) {
+      json(res, 404, { error: "没有这个音色" });
+      return;
+    }
+    try {
+      const style = parseVoiceStyle(record.styleJson, record.model);
+      const audio = await synthesizeMiniMaxSpeech({
+        text: record.previewText.trim() || DEFAULT_PREVIEW_TEXT,
+        providerVoiceId: record.providerVoiceId,
+        model: record.model,
+        style,
+      });
+      json(res, 200, { ok: true, audio: audioDataUrl(audio), voiceId: record.id });
+    } catch (error) {
+      sendVoiceError(res, error, "server/voice-preview");
+    }
+    return;
+  }
+
+  if (req.method === "POST" && url.pathname === "/api/voices/assign") {
+    if (!requireHost(res)) return;
+    const body = await readJsonBody(req, res);
+    if (!body) return;
+    const personaId = String(body["personaId"] ?? currentAvatar.currentPersona).trim();
+    const rawVoiceId = body["voiceId"];
+    const voiceId = rawVoiceId == null ? "" : String(rawVoiceId).trim();
+    if (!getPersonaRecord(personaId)) {
+      json(res, 404, { error: `没有这个人格：${personaId}` });
+      return;
+    }
+    if (voiceId && !getVoice(voiceId)) {
+      json(res, 404, { error: "没有这个音色" });
+      return;
+    }
+    setPersonaVoiceId(personaId, voiceId || null);
+    json(res, 200, { ok: true, personaId, voiceId: voiceId || null });
+    return;
+  }
+
+  if (req.method === "POST" && url.pathname === "/api/voice/message") {
+    const body = await readJsonBody(req, res);
+    if (!body) return;
+    const messageId = String(body["messageId"] ?? "").trim();
+    if (!messageId) {
+      json(res, 400, { error: "缺少消息 id" });
+      return;
+    }
+    const message = chatlog.getMessage(messageId);
+    if (!message || message.conversationId !== convIdFor(currentAvatar.id)) {
+      json(res, 404, { error: "没有这条消息" });
+      return;
+    }
+    if (message.senderId !== botIdFor(currentAvatar.id) || message.type !== "text") {
+      json(res, 400, { error: "只能朗读她的文字消息" });
+      return;
+    }
+    const voiceId = getPersonaVoiceId(currentAvatar.currentPersona);
+    const record = voiceId ? getVoice(voiceId) : null;
+    if (!record) {
+      json(res, 409, { error: "当前人格还没有绑定音色，请先到设置里选择或创建音色" });
+      return;
+    }
+    try {
+      const text = cleanForSpeech(message.content);
+      if (!text) {
+        json(res, 400, { error: "这条消息没有可朗读的文本" });
+        return;
+      }
+      const style = parseVoiceStyle(record.styleJson, record.model);
+      const audio = await synthesizeMiniMaxSpeech({
+        text,
+        providerVoiceId: record.providerVoiceId,
+        model: record.model,
+        style,
+      });
+      json(res, 200, {
+        ok: true,
+        audio: audioDataUrl(audio),
+        voiceId: record.id,
+        voiceName: record.name,
+      });
+    } catch (error) {
+      sendVoiceError(res, error, "server/voice-message");
+    }
     return;
   }
 

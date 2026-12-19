@@ -65,6 +65,12 @@ docker compose up -d --build
 
 任何 **OpenAI 兼容**接口都可以：DeepSeek / OpenAI / Moonshot / 本地 vLLM 等。
 
+### 让她说话（MiniMax TTS，可选）
+
+在 `.env` 填 `MINIMAX_API_KEY`，重启服务。host 登录后打开 `/settings` →「语音」：可以文字描述创建音色、上传样音并克隆、试听、对音色做参数微调，并绑定到当前人格。
+
+聊天页顶栏有「语音」开关；关闭时也可以点她气泡旁的「⋯」→「朗读这条」。文字仍然是主数据，音频不写记忆。音色快速复刻需要 MiniMax 账号完成实名认证；设计/复刻出的音色 7 天内没用于合成会被平台删除。实现细节与边界见 [语音功能](docs/feature-voice.md)。
+
 ### 抓包：实时看她每次发给模型的请求
 
 `.env` 里加两行，然后重启（不用重建）：
@@ -154,6 +160,8 @@ printf '%s' '密码' | pnpm account set-password --username=alice --password-std
 pnpm account contacts                        # 查看联系人与渠道账号
 pnpm account bind-qq --contact-id=guest-... --openid=...
 bash scripts/smoke-test.sh                 # 类型检查 + 隔离记忆回归（非完整 HTTP E2E）
+pnpm mira voicetest                        # 语音层 mock 测试（不联网）
+pnpm mira pagetest                         # 网页脚本（聊天页）
 node --experimental-strip-types scripts/check-expression.ts   # 采样回归
 ```
 
@@ -195,6 +203,7 @@ docs/                          设计文档（讨论结论的封存）
   spec-expression-baseline.md  表达层基线（L1 通用 + L3 硬约束）
   feature-personality-init.md  人格初始化与大五问卷匹配
   feature-social-browsing.md   社交浏览与外部接触（未实现）
+  feature-voice.md             语音（MiniMax TTS / 音色管理）与边界
 
 prompts/                       提示词（数据，不是代码）
   expression.md                表达基准：频率规格 + 硬约束
@@ -203,6 +212,7 @@ prompts/                       提示词（数据，不是代码）
 
 public/
   index.html                   网页界面（单页，无构建步骤，内联 CSS/JS）
+  settings.html                人格与语音设置（独立页面）
 
 data/                          ★ 真实数据（已 gitignore，私人数据）
   personas/virgo/
@@ -210,7 +220,8 @@ data/                          ★ 真实数据（已 gitignore，私人数据�
     memory/                    状态与短期缓存文件
   memory-surreal/              长期记忆主库（SurrealDB，按 scope 隔离）
   chatlogs/chat.sqlite3        聊天原文与搜索索引
-  registry.sqlite3             人格 / 像注册表
+  registry.sqlite3             人格 / 像 / 音色注册表
+  voices/samples/              上传的复刻样音（仅服务端读取）
   contacts.sqlite3             host/guest 联系人、网页账号、渠道账号、关系状态与会话映射
 seed/personas/virgo/           人格 seed 模板（进 git）
 
@@ -218,11 +229,13 @@ scripts/
   mock-llm.mjs                 开发用 mock 接口（无需 API key）
   smoke-test.sh                类型检查 + 隔离记忆回归兼容入口
   check-expression.ts          采样分布回归（防止退化成常数）
+  test-voice.ts                语音层 mock 测试（不联网）
 
 src/
   session.ts                   ★ 会话层：CLI 与网页共用，避免两份实现漂移
   index.ts                     CLI 入口
   server.ts                    网页版入口（HTTP + 轮询，零依赖）
+  voice.ts                     MiniMax TTS / 音色设计 / 音色复刻
   web-accounts.ts              网页账号开通（host 引导 / guest）
   qq-bridge.ts                 QQ 官方机器人 WebSocket 协议层
   auth.ts                      scrypt 密码摘要 + 多账号会话
@@ -296,7 +309,8 @@ src/
 - [x] **人格生成器**（独立模块 `src/persona/`：16 型 × 分档随机 → 固定人格底色描述）
 - [x] **表达层模糊控制**：概率采样 + 情境调节 + 防连珠炮
 - [x] **长度漂移模型**：会话级话量潜变量 + 长尾（单句 p50=12，偶发 40–90 字）
-- [x] **网页界面**（HTTP + SSE，零依赖，手机可用）
+- [x] **网页界面**（HTTP + 轮询，零依赖，手机可用）
+- [x] **语音**（MiniMax TTS：host 管理音色、聊天语音开关、单条朗读；不做全双工）
 - [x] CLI 对话链路 + 端到端冒烟测试（26 项全通过）
 - [ ] 守卫层（一致性检查）
 - [ ] L2 生成器接入大五问卷（目前是纯随机）
@@ -314,6 +328,7 @@ src/
 - **host 不自动看到 guest 的聊天** —— 每个联系人只看自己的会话；host 目前也没有跨 guest 的浏览界面（数据在库里，需后续做管理视图）
 - **QQ 群聊的默认回复范围是 @机器人** —— 群全量消息需要平台/群主授权，且可能产生大量模型调用
 - **群聊/多渠道绑定仍在初始阶段** —— 网页账号、QQ OpenID、群成员都映射到联系人，但「把两个已存在的账号合并成一个」还没有确认流程
+- **语音只支持网页端** —— QQ 语音消息未接；语音开关是浏览器本地偏好；不是全双工语音对话
 
 ---
 
