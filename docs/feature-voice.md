@@ -12,7 +12,7 @@
 - host（主账号）可以创建音色（文字描述、指定男女）、上传样音并克隆、试听音色；
 - 音色可以绑定到人格；切换人格/像时音色跟着人格走；
 - host 可以对音色调速、音量、音高、默认情绪和音色效果器（MiniMax `voice_modify`）做参数微调；
-- 聊天页有全局语音开关；关闭时也可以对单条她的消息点菜单朗读；
+- 聊天页有全局语音开关；关闭时也可以对单条她的消息点菜单「语音」；
 - 人格设置与语音设置搬到独立页面 `/settings`，不再占用聊天窗口。
 
 **非目标**
@@ -39,7 +39,8 @@ DeepSeek（文字）
 - 音频不落库，也不进入 SurrealDB 记忆；重放时再次合成。
 - 服务端按 `messageId` 取原文，前端不能传任意文本让服务端朗读。
 - 只朗读她发出去的 `text` 消息；图片、用户消息、别人会话的消息都会被拒。
-- 语音开关保存在浏览器 `localStorage`（`pyg-voice-enabled`），是**本机偏好**，不跨设备同步。
+- 语音开关保存在浏览器 `localStorage`（`pyg-voice-enabled`），是**本机偏好**，不跨设备同步；
+- 当前没有绑定音色时，顶栏显示「语音：未配置」；点击开关或单条「语音」都会弹即时提示，不会静默失败（MiniMax 未配置时会明确提示检查 `MINIMAX_API_KEY`）。
 
 ---
 
@@ -59,7 +60,7 @@ persona_voices (
 
 - 本地 `id` 与 MiniMax `voice_id` 分开保存；`source` 是 `design` 或 `clone`；
 - `style_json` 保存 `emotion/speed/vol/pitch/voice_modify` 等参数；
-- `persona_voices` 只存绑定关系；没有绑定时聊天语音会提示先配置；
+- `persona_voices` 只存绑定关系；没有绑定时聊天页显示「语音：未配置」并提示先配置；创建第一个音色时设置页会自动绑定当前人格；
 - 上传的样音保存在 `data/voices/samples/<local-id>.<ext>`，跟 `data/` 一起备份，仅服务端读取。
 
 ---
@@ -108,6 +109,8 @@ persona_voices (
 MINIMAX_API_KEY=...
 ```
 
+> Docker 部署时，服务启动会再从挂载的 `.env` 读取 `MINIMAX_API_KEY / MINIMAX_BASE_URL / MINIMAX_TTS_MODEL`；改完 `.env` 重启服务即可，不必重建容器。国际站需要把 `MINIMAX_BASE_URL` 设为对应地址。
+
 ```bash
 pnpm web
 # 打开 http://127.0.0.1:8787
@@ -119,7 +122,7 @@ pnpm web
 1. 用「创建音色」文字描述生成，或「上传声音并克隆」；
 2. 点「试听」确认（也会激活临时音色）；
 3. 点「设为当前人格」绑定；
-4. 回到聊天页，打开「语音」开关；关闭时可在单条气泡的小菜单里点「朗读这条」。
+4. 回到聊天页，打开「语音」开关；关闭时可在单条气泡的小菜单里点「语音」。
 
 ---
 

@@ -676,8 +676,10 @@
       renderAssignSelect();
       renderVoiceList();
       setMsg("voiceMsg", "已绑定到当前人格。");
+      return true;
     } catch (error) {
       setMsg("voiceMsg", error.message, true);
+      return false;
     }
   }
 
@@ -820,8 +822,16 @@
       });
       await loadVoices();
       if (d.voice) {
+        const autoBind = !state.assignedVoiceId;
+        const bound = autoBind ? await assignVoice(d.voice.id) : false;
         openStyle(d.voice);
-        setMsg("voiceMsg", "音色已创建，可以点“试听”。");
+        if (autoBind && !bound) {
+          setMsg("voiceMsg", "音色已创建，但绑定失败，请手动点“设为当前人格”。", true);
+        } else {
+          setMsg("voiceMsg", autoBind
+            ? "音色已创建并绑定到当前人格，可以点“试听”。"
+            : "音色已创建，可以点“试听”。");
+        }
       }
     } catch (error) {
       setMsg("voiceMsg", error.message, true);

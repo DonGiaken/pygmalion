@@ -1332,6 +1332,22 @@ const AUTH = new Auth({
 });
 AUTH.prune();
 
+/**
+ * MiniMax 的配置跟着认证一样，从运行时挂载的 .env 兜底读取。
+ *
+ * Docker 的 env_file 只在容器创建时注入；改了 .env 只 restart 不会刷新
+ * process.env。认证密码已经走文件读取，语音 key 不应该反而要求重建容器。
+ */
+function loadVoiceEnvFromFile(): void {
+  if (!AUTH_FILE) return;
+  const fromFile = readEnvFile(AUTH_FILE);
+  for (const key of ["MINIMAX_API_KEY", "MINIMAX_BASE_URL", "MINIMAX_TTS_MODEL"]) {
+    const value = fromFile[key]?.trim();
+    if (value) process.env[key] = value;
+  }
+}
+loadVoiceEnvFromFile();
+
 
 /**
  * 服务是不是只绑在本机。

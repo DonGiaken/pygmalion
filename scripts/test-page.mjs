@@ -75,6 +75,9 @@ function boot(search = "") {
     typing: new El("div"),
     pic: new El("button"),
     picInput: new El("input"),
+    voiceToggle: new El("button"),
+    settingsBtn: new El("button"),
+    toast: new El("div"),
     avatarSel: new El("select"),
     personaBtn: new El("button"),
     personaPanel: new El("div"),
@@ -136,6 +139,7 @@ function boot(search = "") {
     created,
     qsa: [],
     avatars: { current: null, avatars: [] },
+    voiceCurrent: { available: false, providerConfigured: true },
   };
   const posts = [];
 
@@ -170,6 +174,9 @@ function boot(search = "") {
     }
     if (u.startsWith("api/me")) {
       return { ok: true, json: async () => ({ role: "host", username: "host", displayName: "你" }) };
+    }
+    if (u.startsWith("api/voice/current")) {
+      return { ok: true, json: async () => state.voiceCurrent };
     }
     if (u.startsWith("api/since")) {
       return { ok: true, json: async () => state.since };
@@ -382,6 +389,18 @@ console.log("\n── 镜子和她是两间房（URL 决定，无切换按钮）
   const historyUrl = b.state.urls.find((u) => u.startsWith("api/history"));
   if (historyUrl && historyUrl.includes("conv=mirror")) ok("历史也取镜子的会话");
   else bad("历史也取镜子的会话", JSON.stringify(historyUrl));
+}
+
+console.log("\n── 没绑定音色时要明确提示 ──");
+{
+  const b = boot();
+  new Function(b.js)();
+  await new Promise((r) => setTimeout(r, 50));
+  if (b.inputs.voiceToggle.textContent === "语音：未配置") ok("顶栏语音显示未配置");
+  else bad("顶栏语音显示未配置", b.inputs.voiceToggle.textContent);
+  for (const fn of b.inputs.voiceToggle.handlers["click"] || []) await fn();
+  if (b.inputs.toast.textContent.includes("还没有绑定音色")) ok("点击未配置语音有即时提示");
+  else bad("点击未配置语音的提示", JSON.stringify(b.inputs.toast.textContent));
 }
 
 console.log("\n── 她的房间默认取当前像的会话 ──");

@@ -136,6 +136,16 @@
   }
   .sys.error { color: var(--danger); }
 
+  /* 语音等即时提示：不依赖聊天区滚动位置 */
+  .toast {
+    display: none; position: fixed; left: 50%; bottom: calc(80px + env(safe-area-inset-bottom));
+    transform: translateX(-50%); z-index: 50; max-width: min(90vw, 420px);
+    padding: 10px 14px; border-radius: 12px; border: 1px solid #bfd4ff;
+    background: rgba(255,255,255,.96); color: var(--text); font-size: 13px;
+    box-shadow: 0 8px 24px rgba(15,23,42,.18); text-align: center;
+  }
+  .toast.on { display: block; }
+
   /* 人格与语音设置已搬到 /settings；旧控件保留在 DOM 里兼容现有脚本，但聊天页不再展示。 */
   #avatarSel, #personaBtn, #personaPanel { display: none !important; }
   #voiceToggle.voice-on { color: var(--accent); border-color: #bfd4ff; background: var(--accent-soft); }
@@ -450,6 +460,7 @@
   <textarea id="input" rows="1" placeholder="说点什么" enterkeyhint="send"></textarea>
   <button id="send" aria-label="发送">↑</button>
 </footer>
+<div id="toast" class="toast" role="status" aria-live="polite"></div>
 
 <script>
 (() => {
@@ -464,6 +475,7 @@
   const memoryEl = document.getElementById("memory");
   let voiceEnabled = false;
   let voiceReady = false;
+  let voiceProviderConfigured = false;
 
   const atBottom = () =>
     log.scrollHeight - log.scrollTop - log.clientHeight < 80;
@@ -501,6 +513,22 @@
     scroll();
   }
 
+  let toastTimer = null;
+  function showToast(text) {
+    const el = document.getElementById("toast");
+    if (!el) return;
+    el.textContent = text;
+    el.classList.add("on");
+    if (toastTimer) clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => el.classList.remove("on"), 4500);
+  }
+
+  function voiceUnavailableMessage() {
+    return voiceProviderConfigured
+      ? "当前人格还没有绑定音色，请到「设置 → 语音」创建或选择。"
+      : "MiniMax 语音服务未配置（MINIMAX_API_KEY）；请检查 .env 后重启服务。";
+  }
+
   // ── 单条朗读 / 自动朗读 ─────────────────────────────────────
   // 音频不落库：每次由服务端按消息 id 合成，前端按 id 缓存，避免点两次重复计费。
   const speechCache = new Map();
@@ -525,10 +553,15 @@
     const menu = document.createElement("div");
     menu.className = "bubble-menu";
     const speak = document.createElement("button");
-    speak.textContent = "朗读这条";
+    speak.textContent = "语音";
     speak.addEventListener("click", (event) => {
       event.stopPropagation();
       menu.classList.remove("on");
+      if (!voiceReady) {
+        showToast(voiceUnavailableMessage());
+        return;
+      }
+      showToast("正在生成语音…");
       void enqueueSpeech(messageId);
     });
     more.addEventListener("click", (event) => {
@@ -584,7 +617,9 @@
       const audio = await fetchSpeechAudio(id);
       await playSpeechAudio(audio);
     } catch (error) {
-      addSys("语音播放失败：" + (error instanceof Error ? error.message : String(error)), true);
+      const message = error instanceof Error ? error.message : String(error);
+      addSys("语音失败：" + message, true);
+      showToast("语音失败：" + message);
     } finally {
       speechPlayingId = null;
       if (speechQueue.length > 0) void drainSpeechQueue();
@@ -594,7 +629,7 @@
   function enqueueSpeech(messageId) {
     if (!messageId) return;
     if (!voiceReady) {
-      addSys("当前人格还没有可用音色（或语音服务未配置），请到设置里看看。", true);
+      showToast(voiceUnavailableMessage());
       return;
     }
     if (speechQueue.includes(messageId) || speechPlayingId === messageId) return;
@@ -975,12 +1010,13 @@ setInterval(poll, 1000);
     settingsBtn.addEventListener("click", () => { location.href = "settings"; });
     voiceToggle.addEventListener("click", () => {
       if (!voiceReady) {
-        addSys("当前人格还没有可用音色（或语音服务未配置），请到设置里创建并绑定。", true);
+        showToast(voiceUnavailableMessage());
         return;
       }
       voiceEnabled = !voiceEnabled;
       localStorage.setItem("pyg-voice-enabled", voiceEnabled ? "1" : "0");
       renderVoiceToggle();
+      if (voiceEnabled) showToast("语音已开启；她的新回复会自动朗读。");
     });
     if (me && me.role !== "host") {
       if (mode === "mira") { location.replace("./"); return; }
@@ -991,7 +1027,15 @@ setInterval(poll, 1000);
     }
 
     function renderVoiceToggle() {
-      voiceToggle.textContent = voiceEnabled ? "语音：开" : "语音：关";
+      if (!voiceReady) {
+        voiceToggle.textContent = "语音：未配置";
+        voiceToggle.title = voiceProviderConfigured
+          ? "当前人格还没有绑定音色，请到设置里配置"
+          : "MiniMax 语音服务未配置（MINIMAX_API_KEY）";
+      } else {
+        voiceToggle.textContent = voiceEnabled ? "语音：开" : "语音：关";
+        voiceToggle.title = "是否把她的回复自动转成语音";
+      }
       voiceToggle.setAttribute("aria-pressed", voiceEnabled ? "true" : "false");
       voiceToggle.classList.toggle("voice-on", voiceEnabled);
     }
@@ -1001,6 +1045,7 @@ setInterval(poll, 1000);
         const r = await fetch("api/voice/current");
         if (r.ok) {
           const d = await r.json();
+          voiceProviderConfigured = Boolean(d.providerConfigured);
           voiceReady = Boolean(d.available && d.providerConfigured);
         }
       } catch (error) {
