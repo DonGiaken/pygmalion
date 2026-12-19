@@ -476,6 +476,7 @@
   let voiceEnabled = false;
   let voiceReady = false;
   let voiceProviderConfigured = false;
+  let voiceGender = "female";
 
   const atBottom = () =>
     log.scrollHeight - log.scrollTop - log.clientHeight < 80;
@@ -1016,7 +1017,10 @@ setInterval(poll, 1000);
       voiceEnabled = !voiceEnabled;
       localStorage.setItem("pyg-voice-enabled", voiceEnabled ? "1" : "0");
       renderVoiceToggle();
-      if (voiceEnabled) showToast("语音已开启；她的新回复会自动朗读。");
+      if (voiceEnabled) {
+        const pronoun = voiceGender === "male" ? "他" : voiceGender === "neutral" ? "TA" : "她";
+        showToast(pronoun + "现在会给你发送语音信息");
+      }
     });
     if (me && me.role !== "host") {
       if (mode === "mira") { location.replace("./"); return; }
@@ -1046,6 +1050,7 @@ setInterval(poll, 1000);
         if (r.ok) {
           const d = await r.json();
           voiceProviderConfigured = Boolean(d.providerConfigured);
+          voiceGender = d.voiceGender === "male" || d.voiceGender === "neutral" ? d.voiceGender : "female";
           voiceReady = Boolean(d.available && d.providerConfigured);
         }
       } catch (error) {

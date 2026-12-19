@@ -403,6 +403,24 @@ console.log("\n── 没绑定音色时要明确提示 ──");
   else bad("点击未配置语音的提示", JSON.stringify(b.inputs.toast.textContent));
 }
 
+console.log("\n── 开启语音的提示按音色性别 ──");
+{
+  const b = boot();
+  b.state.voiceCurrent = {
+    available: true,
+    providerConfigured: true,
+    voiceGender: "male",
+  };
+  new Function(b.js)();
+  await new Promise((r) => setTimeout(r, 50));
+  for (const fn of b.inputs.voiceToggle.handlers["click"] || []) await fn();
+  if (b.inputs.toast.textContent === "他现在会给你发送语音信息") {
+    ok("男声音色提示用「他」");
+  } else {
+    bad("男声音色提示", JSON.stringify(b.inputs.toast.textContent));
+  }
+}
+
 console.log("\n── 她的房间默认取当前像的会话 ──");
 {
   const b = boot();

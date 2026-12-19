@@ -2017,6 +2017,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       personaId,
       voiceId: voice?.id ?? null,
       voiceName: voice?.name ?? null,
+      voiceGender: voice?.gender ?? null,
       available: Boolean(voice),
       providerConfigured: isMiniMaxConfigured(),
     });
