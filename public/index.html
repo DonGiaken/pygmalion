@@ -104,6 +104,17 @@
       radial-gradient(1200px 600px at 110% 100%, rgba(37,99,235,.06), transparent 60%),
       var(--bg);
   }
+  /* ★ 聊天背景头像（设置页上传）：整张铺进消息区、按比例缩放不拉伸
+     （cover 裁切不变形）；图之外/图后面用纯色 var(--bg) 填满 */
+  #log.has-avatar {
+    background-color: var(--bg);
+    background-image:
+      linear-gradient(rgba(247,250,255,.5), rgba(247,250,255,.5)),
+      var(--chat-avatar);
+    background-size: cover;
+    background-position: center;
+    background-repeat: no-repeat;
+  }
 
   .row { display: flex; }
   .row.agent { justify-content: flex-start; }
@@ -135,6 +146,40 @@
     text-align: center;
   }
   .sys.error { color: var(--danger); }
+
+  /* 语音等即时提示：不依赖聊天区滚动位置 */
+  .toast {
+    display: none; position: fixed; left: 50%; bottom: calc(80px + env(safe-area-inset-bottom));
+    transform: translateX(-50%); z-index: 50; max-width: min(90vw, 420px);
+    padding: 10px 14px; border-radius: 12px; border: 1px solid #bfd4ff;
+    background: rgba(255,255,255,.96); color: var(--text); font-size: 13px;
+    box-shadow: 0 8px 24px rgba(15,23,42,.18); text-align: center;
+  }
+  .toast.on { display: block; }
+
+  /* 人格与语音设置已搬到 /settings；旧控件保留在 DOM 里兼容现有脚本，但聊天页不再展示。 */
+  #avatarSel, #personaBtn, #personaPanel { display: none !important; }
+  #voiceToggle.voice-on { color: var(--accent); border-color: #bfd4ff; background: var(--accent-soft); }
+
+  /* ── 单条消息的小菜单 ── */
+  .bubble-menu-wrap { position: relative; flex: 0 0 auto; margin-top: 2px; }
+  .bubble-more {
+    width: 26px; height: 26px; border-radius: 50%;
+    background: var(--bg-soft); border: 1px solid var(--line); color: var(--text-dim);
+    font-size: 14px; line-height: 1; cursor: pointer; box-shadow: var(--shadow);
+  }
+  .bubble-more:active { background: var(--accent-soft); }
+  .bubble-menu {
+    display: none; position: absolute; left: 0; top: 30px; z-index: 10;
+    padding: 4px; background: var(--bg-soft); border: 1px solid var(--line);
+    border-radius: 10px; box-shadow: var(--shadow); white-space: nowrap;
+  }
+  .bubble-menu.on { display: block; }
+  .bubble-menu button {
+    display: block; width: 100%; border: none; background: none; color: var(--text);
+    text-align: left; padding: 6px 10px; font-size: 12px; cursor: pointer; border-radius: 6px;
+  }
+  .bubble-menu button:active { background: var(--accent-soft); }
 
   /* ── 正在输入 ── */
   #typing {
@@ -337,6 +382,8 @@
   <select id="avatarSel" title="像：记忆容器；像内可切换人格（记忆连贯）"></select>
   <button id="personaBtn" title="人设：看/换/建人格与像">人设</button>
   <span class="meta" id="meta"></span>
+  <button id="voiceToggle" title="是否把她的回复自动转成语音" aria-pressed="false">语音：关</button>
+  <button id="settingsBtn" title="人格与语音设置">设置</button>
   <button id="toggle">状态</button>
   <button id="logoutBtn" title="退出当前账号">退出</button>
 </header>
@@ -424,6 +471,7 @@
   <textarea id="input" rows="1" placeholder="说点什么" enterkeyhint="send"></textarea>
   <button id="send" aria-label="发送">↑</button>
 </footer>
+<div id="toast" class="toast" role="status" aria-live="polite"></div>
 
 <script>
 (() => {
@@ -436,6 +484,10 @@
   const stateEl = document.getElementById("state");
   const nameEl = document.getElementById("name");
   const memoryEl = document.getElementById("memory");
+  let voiceEnabled = false;
+  let voiceReady = false;
+  let voiceProviderConfigured = false;
+  let voiceGender = "female";
 
   const atBottom = () =>
     log.scrollHeight - log.scrollTop - log.clientHeight < 80;
@@ -446,7 +498,7 @@
     }
   }
 
-  function addBubble(text, role, proactive, mira) {
+  function addBubble(text, role, proactive, mira, messageId) {
     const row = document.createElement("div");
     row.className = "row " + role;
     const bubble = document.createElement("div");
@@ -459,6 +511,7 @@
     }
     bubble.textContent = text;
     row.appendChild(bubble);
+    if (role === "agent" && messageId) attachBubbleMenu(row, messageId);
     log.appendChild(row);
     scroll();
     return row;
@@ -470,6 +523,130 @@
     el.textContent = text;
     log.appendChild(el);
     scroll();
+  }
+
+  let toastTimer = null;
+  function showToast(text) {
+    const el = document.getElementById("toast");
+    if (!el) return;
+    el.textContent = text;
+    el.classList.add("on");
+    if (toastTimer) clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => el.classList.remove("on"), 4500);
+  }
+
+  function voiceUnavailableMessage() {
+    return voiceProviderConfigured
+      ? "当前人格还没有绑定音色，请到「设置 → 语音」创建或选择。"
+      : "MiniMax 语音服务未配置（MINIMAX_API_KEY）；请检查 .env 后重启服务。";
+  }
+
+  // ── 单条朗读 / 自动朗读 ─────────────────────────────────────
+  // 音频不落库：每次由服务端按消息 id 合成，前端按 id 缓存，避免点两次重复计费。
+  const speechCache = new Map();
+  const speechQueue = [];
+  let speechPlayingId = null;
+  let speechAudio = null;
+
+  function closeBubbleMenus() {
+    for (const menu of document.querySelectorAll(".bubble-menu.on")) {
+      menu.classList.remove("on");
+    }
+  }
+  document.addEventListener("click", closeBubbleMenus);
+
+  function attachBubbleMenu(row, messageId) {
+    const wrap = document.createElement("div");
+    wrap.className = "bubble-menu-wrap";
+    const more = document.createElement("button");
+    more.className = "bubble-more";
+    more.title = "更多";
+    more.textContent = "⋯";
+    const menu = document.createElement("div");
+    menu.className = "bubble-menu";
+    const speak = document.createElement("button");
+    speak.textContent = "语音";
+    speak.addEventListener("click", (event) => {
+      event.stopPropagation();
+      menu.classList.remove("on");
+      if (!voiceReady) {
+        showToast(voiceUnavailableMessage());
+        return;
+      }
+      showToast("正在生成语音…");
+      void enqueueSpeech(messageId);
+    });
+    more.addEventListener("click", (event) => {
+      event.stopPropagation();
+      const wasOpen = menu.classList.contains("on");
+      closeBubbleMenus();
+      if (!wasOpen) menu.classList.add("on");
+    });
+    menu.appendChild(speak);
+    wrap.appendChild(more);
+    wrap.appendChild(menu);
+    row.appendChild(wrap);
+  }
+
+  async function fetchSpeechAudio(messageId) {
+    if (speechCache.has(messageId)) return speechCache.get(messageId);
+    const res = await fetch("api/voice/message", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ messageId }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || ("语音生成失败 " + res.status));
+    if (!data.audio) throw new Error("语音服务没有返回音频");
+    speechCache.set(messageId, data.audio);
+    return data.audio;
+  }
+
+  function getSpeechAudio() {
+    if (!speechAudio && typeof Audio !== "undefined") speechAudio = new Audio();
+    return speechAudio;
+  }
+
+  function playSpeechAudio(url) {
+    const audio = getSpeechAudio();
+    if (!audio) return Promise.resolve();
+    return new Promise((resolve, reject) => {
+      audio.onended = () => resolve();
+      audio.onerror = () => reject(new Error("音频播放失败"));
+      audio.src = url;
+      const played = audio.play();
+      if (played && typeof played.catch === "function") {
+        played.catch((error) => reject(error));
+      }
+    });
+  }
+
+  async function drainSpeechQueue() {
+    if (speechPlayingId || speechQueue.length === 0) return;
+    const id = speechQueue.shift();
+    speechPlayingId = id;
+    try {
+      const audio = await fetchSpeechAudio(id);
+      await playSpeechAudio(audio);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      addSys("语音失败：" + message, true);
+      showToast("语音失败：" + message);
+    } finally {
+      speechPlayingId = null;
+      if (speechQueue.length > 0) void drainSpeechQueue();
+    }
+  }
+
+  function enqueueSpeech(messageId) {
+    if (!messageId) return;
+    if (!voiceReady) {
+      showToast(voiceUnavailableMessage());
+      return;
+    }
+    if (speechQueue.includes(messageId) || speechPlayingId === messageId) return;
+    speechQueue.push(messageId);
+    void drainSpeechQueue();
   }
 
   /**
@@ -720,8 +897,8 @@ async function maybeMirror() {
       log.appendChild(el);
       scroll();
     }
-  } catch {
-    /* 照见失败不影响对话 */
+  } catch (error) {
+    console.error("照见失败（不影响对话）", error);
   } finally {
     mirrorBusy = false;
   }
@@ -794,11 +971,12 @@ async function poll() {
       seen.add(m.id);
 
       if (m.type === "image") addImageBubble(m.text, m.self ? "agent" : "user", m.id);
-      else addBubble(m.text, m.self ? "agent" : "user");
+      else addBubble(m.text, m.self ? "agent" : "user", false, false, m.id);
       // 照见（镜子式提醒）只在她的房间出现
       if (m.self && mode === "virgo") {
         turnCount++;
         void maybeMirror();
+        if (voiceEnabled && voiceReady && m.id) void enqueueSpeech(m.id);
       }
     }
     // ★ 服务端的 typing 是唯一真相，但它只驱动"正在输入"的小点点。
@@ -806,8 +984,8 @@ async function poll() {
     if (typeof d.typing === "boolean") {
       typing.classList.toggle("on", d.typing);
     }
-  } catch {
-    /* 网络抖动就下一轮再说 */
+  } catch (error) {
+    console.error("轮询失败（下一轮再试）", error);
   } finally {
     polling = false;
   }
@@ -829,8 +1007,8 @@ setInterval(poll, 1000);
     try {
       const r = await fetch("api/me");
       if (r.ok) me = await r.json();
-    } catch {
-      /* 由后续请求的错误提示兜底 */
+    } catch (error) {
+      console.error("读取账号角色失败（由后续请求的错误提示兜底）", error);
     }
     document.body.dataset.role = me?.role || "host";
     const logoutBtn = document.getElementById("logoutBtn");
@@ -839,11 +1017,64 @@ setInterval(poll, 1000);
       await fetch("api/logout", { method: "POST" }).catch(() => null);
       location.reload();
     });
+    const settingsBtn = document.getElementById("settingsBtn");
+    const voiceToggle = document.getElementById("voiceToggle");
+    settingsBtn.addEventListener("click", () => { location.href = "settings"; });
+    voiceToggle.addEventListener("click", () => {
+      if (!voiceReady) {
+        showToast(voiceUnavailableMessage());
+        return;
+      }
+      voiceEnabled = !voiceEnabled;
+      localStorage.setItem("pyg-voice-enabled", voiceEnabled ? "1" : "0");
+      renderVoiceToggle();
+      if (voiceEnabled) {
+        const pronoun = voiceGender === "male" ? "他" : voiceGender === "neutral" ? "TA" : "她";
+        showToast(pronoun + "现在会给你发送语音信息");
+      }
+    });
     if (me && me.role !== "host") {
       if (mode === "mira") { location.replace("./"); return; }
       document.getElementById("avatarSel").style.display = "none";
       document.getElementById("personaBtn").style.display = "none";
       document.getElementById("personaPanel").style.display = "none";
+      settingsBtn.style.display = "none";
+    }
+
+    function renderVoiceToggle() {
+      if (!voiceReady) {
+        voiceToggle.textContent = "语音：未配置";
+        voiceToggle.title = voiceProviderConfigured
+          ? "当前人格还没有绑定音色，请到设置里配置"
+          : "MiniMax 语音服务未配置（MINIMAX_API_KEY）";
+      } else {
+        voiceToggle.textContent = voiceEnabled ? "语音：开" : "语音：关";
+        voiceToggle.title = "是否把她的回复自动转成语音";
+      }
+      voiceToggle.setAttribute("aria-pressed", voiceEnabled ? "true" : "false");
+      voiceToggle.classList.toggle("voice-on", voiceEnabled);
+    }
+
+    async function initVoice() {
+      try {
+        const r = await fetch("api/voice/current");
+        if (r.ok) {
+          const d = await r.json();
+          voiceProviderConfigured = Boolean(d.providerConfigured);
+          voiceGender = d.voiceGender === "male" || d.voiceGender === "neutral" ? d.voiceGender : "female";
+          voiceReady = Boolean(d.available && d.providerConfigured);
+        }
+      } catch (error) {
+        console.warn("语音状态读取失败：", error);
+      }
+      let saved = false;
+      try {
+        saved = localStorage.getItem("pyg-voice-enabled") === "1";
+      } catch (error) {
+        console.warn("语音开关读取失败：", error);
+      }
+      voiceEnabled = voiceReady && saved;
+      renderVoiceToggle();
     }
 
     async function pullState() {
@@ -851,12 +1082,13 @@ setInterval(poll, 1000);
         const r = await fetch("api/state");
         const d = await r.json();
         if (d && d.state) renderState(d.state);
-      } catch {
-        /* 下一轮再试 */
+      } catch (error) {
+        console.error("拉取状态失败（下一轮再试）", error);
       }
     }
 
     await pullState();
+    await initVoice();
     await loadHistory();
 
     // 状态（精力、情绪）不用每秒拉，10 秒够了
@@ -870,6 +1102,8 @@ setInterval(poll, 1000);
       meta.innerHTML = "";
       document.getElementById("toggle").style.display = "none";
       picBtn.style.display = "none";   // 镜子还看不了图片
+      voiceToggle.style.display = "none";
+      settingsBtn.style.display = "none";
       addSys("这里是镜子：她用你的方式说话。");
     }
 
@@ -903,8 +1137,21 @@ setInterval(poll, 1000);
           avatarSel.appendChild(og);
         }
         renderPersonaPanel(d);
-      } catch {
-        /* 旧服务端没有这个接口就静默 */
+        renderChatAvatar(d.current?.chatAvatar ?? null);
+      } catch (error) {
+        console.error("读取像/头像失败", error);
+      }
+    }
+
+    /** 聊天背景头像：有就铺到消息区（cover、不拉伸），没有就用纯色 */
+    function renderChatAvatar(url) {
+      const logEl = document.getElementById("log");
+      if (!logEl) return;
+      if (url) {
+        document.documentElement.style.setProperty("--chat-avatar", `url("${url}")`);
+        logEl.classList.add("has-avatar");
+      } else {
+        logEl.classList.remove("has-avatar");
       }
     }
 
@@ -1212,6 +1459,7 @@ setInterval(poll, 1000);
         b.className = "bubble";
         b.textContent = m.text;
         row.appendChild(b);
+        if (m.self && m.id) attachBubbleMenu(row, m.id);
         frag.appendChild(row);
       }
       log.insertBefore(frag, log.firstChild);

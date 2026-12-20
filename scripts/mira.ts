@@ -107,7 +107,7 @@ const COMMANDS: Record<string, Command> = {
   // ── 自检 ──
   test: {
     script: "../scripts/smoke-test.sh",
-    summary: "类型检查 + 8 个隔离记忆回归套件，不用 API key",
+    summary: "类型检查 + 隔离记忆/语音回归套件，不用 API key",
     note: "非完整 HTTP E2E；真实数据库用 SurrealDB CLI / Surrealist 手动验证",
   },
   longrun: {
@@ -152,8 +152,13 @@ const COMMANDS: Record<string, Command> = {
   },
   pagetest: {
     script: "test-page.mjs",
-    summary: "页面脚本运行测试（24 项）：白屏 / 立刻显示 / 按 id 去重 / 任何时候都能发送 / seq 游标 / 两间房 / 发图片",
+    summary: "页面脚本运行测试（42 项）：白屏 / 立刻显示 / 按 id 去重 / 任何时候都能发送 / seq 游标 / 两间房 / 发图片 / 语音提示",
     note: "用 DOM 桩子真跑一遍页面脚本；不需要浏览器和服务器",
+  },
+  voicetest: {
+    script: "test-voice.ts",
+    summary: "语音层（21 项）：参数 / 设计 / 克隆 file_id / 编辑覆盖 / 删除 / 余额提示",
+    note: "mock fetch，不联网、不花额度；不读取真实音色样本",
   },
   recalltest: {
     script: "test-recall.ts",

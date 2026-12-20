@@ -75,6 +75,9 @@ function boot(search = "") {
     typing: new El("div"),
     pic: new El("button"),
     picInput: new El("input"),
+    voiceToggle: new El("button"),
+    settingsBtn: new El("button"),
+    toast: new El("div"),
     avatarSel: new El("select"),
     personaBtn: new El("button"),
     personaPanel: new El("div"),
@@ -125,6 +128,11 @@ function boot(search = "") {
       return (state.qsa ?? []).filter((el) => !k || el.dataset?.k === k);
     },
     body: new El("body"),
+    documentElement: (() => {
+      const el = new El("html");
+      el.style = { setProperty(k, v) { (state.cssVars ??= new Map()).set(k, v); } };
+      return el;
+    })(),
     addEventListener() {},
   };
 
@@ -136,6 +144,7 @@ function boot(search = "") {
     created,
     qsa: [],
     avatars: { current: null, avatars: [] },
+    voiceCurrent: { available: false, providerConfigured: true },
   };
   const posts = [];
 
@@ -168,6 +177,12 @@ function boot(search = "") {
     if (u.startsWith("api/state")) {
       return { ok: true, json: async () => ({ state: {} }) };
     }
+    if (u.startsWith("api/me")) {
+      return { ok: true, json: async () => ({ role: "host", username: "host", displayName: "你" }) };
+    }
+    if (u.startsWith("api/voice/current")) {
+      return { ok: true, json: async () => state.voiceCurrent };
+    }
     if (u.startsWith("api/since")) {
       return { ok: true, json: async () => state.since };
     }
@@ -179,7 +194,7 @@ function boot(search = "") {
 
   globalThis.document = doc;
   globalThis.window = globalThis;
-  globalThis.location = { href: "http://x/", search, reload() {} };
+  globalThis.location = { href: "http://x/", search, reload() {}, replace() {} };
   globalThis.localStorage = { getItem: () => null, setItem() {} };
   globalThis.prompt = () => "测试人格";
   globalThis.EventSource = class { addEventListener() {} close() {} };
@@ -379,6 +394,36 @@ console.log("\n── 镜子和她是两间房（URL 决定，无切换按钮）
   const historyUrl = b.state.urls.find((u) => u.startsWith("api/history"));
   if (historyUrl && historyUrl.includes("conv=mirror")) ok("历史也取镜子的会话");
   else bad("历史也取镜子的会话", JSON.stringify(historyUrl));
+}
+
+console.log("\n── 没绑定音色时要明确提示 ──");
+{
+  const b = boot();
+  new Function(b.js)();
+  await new Promise((r) => setTimeout(r, 50));
+  if (b.inputs.voiceToggle.textContent === "语音：未配置") ok("顶栏语音显示未配置");
+  else bad("顶栏语音显示未配置", b.inputs.voiceToggle.textContent);
+  for (const fn of b.inputs.voiceToggle.handlers["click"] || []) await fn();
+  if (b.inputs.toast.textContent.includes("还没有绑定音色")) ok("点击未配置语音有即时提示");
+  else bad("点击未配置语音的提示", JSON.stringify(b.inputs.toast.textContent));
+}
+
+console.log("\n── 开启语音的提示按音色性别 ──");
+{
+  const b = boot();
+  b.state.voiceCurrent = {
+    available: true,
+    providerConfigured: true,
+    voiceGender: "male",
+  };
+  new Function(b.js)();
+  await new Promise((r) => setTimeout(r, 50));
+  for (const fn of b.inputs.voiceToggle.handlers["click"] || []) await fn();
+  if (b.inputs.toast.textContent === "他现在会给你发送语音信息") {
+    ok("男声音色提示用「他」");
+  } else {
+    bad("男声音色提示", JSON.stringify(b.inputs.toast.textContent));
+  }
 }
 
 console.log("\n── 她的房间默认取当前像的会话 ──");
@@ -650,6 +695,37 @@ console.log("\n── 图片：选图立刻显示并上传 ──");
     if (polled) ok("轮询到的图片消息按 uploads 路径渲染");
     else bad("轮询到的图片消息按 uploads 路径渲染", "没找到");
   }
+}
+
+console.log("\n── 聊天背景头像 ──");
+{
+  const b = boot();
+  b.state.avatars = {
+    current: {
+      avatarId: "virgo",
+      name: "她",
+      personaId: "virgo",
+      chatAvatar: "uploads/avatar-virgo-1.png",
+    },
+    avatars: [
+      {
+        id: "virgo",
+        name: "她",
+        currentPersona: "virgo",
+        personas: [{ id: "virgo", displayName: "Virgo", typeLabel: "细腻型", chronotype: "夜型" }],
+      },
+    ],
+  };
+  new Function(b.js)();
+  await new Promise((r) => setTimeout(r, 50));
+
+  const logEl = b.inputs.log;
+  if (logEl.classList.contains("has-avatar")) ok("有头像时消息区带 has-avatar");
+  else bad("有头像时消息区带 has-avatar", "没有类名");
+
+  const cssVar = b.state.cssVars?.get?.("--chat-avatar") ?? "";
+  if (String(cssVar).includes("uploads/avatar-virgo-1.png")) ok("头像 URL 写进 CSS 变量");
+  else bad("头像 URL 写进 CSS 变量", String(cssVar));
 }
 
 console.log(`\n════════════════════════════`);

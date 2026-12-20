@@ -74,6 +74,11 @@ export function personaMemoryDir(personaId: string): string {
   return join(personaDir(personaId), "memory");
 }
 
+/** 音色样本：上传的原始音频只落在数据目录，不随代码/备份脚本外泄。 */
+export function voiceSamplesRoot(): string {
+  return join(dataRoot(), "voices", "samples");
+}
+
 /** 聊天记录库的位置（独立组件，和人格数据同级但分开） */
 /** 运行日志目录：与 data 分开，默认 <项目根>/logs。 */
 export function logsDir(): string {

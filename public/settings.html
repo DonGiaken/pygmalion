@@ -1,0 +1,1039 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light">
+<title>Pygmalion 设置</title>
+<style>
+  :root {
+    --bg: #f7faff;
+    --bg-soft: #ffffff;
+    --accent: #2563eb;
+    --accent-soft: #eff4ff;
+    --text: #0f172a;
+    --text-dim: #64748b;
+    --line: #e2e8f0;
+    --danger: #dc2626;
+    --shadow: 0 1px 2px rgba(15,23,42,.04), 0 4px 12px rgba(15,23,42,.05);
+  }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  [hidden] { display: none !important; }
+  html, body { margin: 0; min-height: 100%; background: var(--bg); color: var(--text); }
+  body {
+    font: 15px/1.55 -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+    padding-bottom: env(safe-area-inset-bottom);
+  }
+  header {
+    position: sticky; top: 0; z-index: 5;
+    display: flex; align-items: center; gap: 12px;
+    padding: max(10px, env(safe-area-inset-top)) 16px 10px;
+    background: rgba(255,255,255,.9); backdrop-filter: blur(12px);
+    border-bottom: 1px solid var(--line);
+  }
+  header a, header button {
+    color: var(--accent); text-decoration: none; font-size: 13px;
+    background: var(--bg-soft); border: 1px solid var(--line); border-radius: 10px;
+    padding: 6px 10px; cursor: pointer; box-shadow: var(--shadow);
+  }
+  header h1 { margin: 0; font-size: 17px; font-weight: 600; }
+  header .who { margin-left: auto; color: var(--text-dim); font-size: 12px; }
+  main { max-width: 980px; margin: 0 auto; padding: 18px 14px 48px; }
+  .tabs { display: flex; gap: 8px; margin-bottom: 16px; }
+  .tabs button {
+    background: var(--bg-soft); border: 1px solid var(--line); color: var(--text);
+    border-radius: 999px; padding: 8px 16px; font-size: 13px; cursor: pointer;
+  }
+  .tabs button.on { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+  .card {
+    background: var(--bg-soft); border: 1px solid var(--line); border-radius: 16px;
+    padding: 16px; margin-bottom: 14px; box-shadow: var(--shadow);
+  }
+  .card h2 { margin: 0 0 8px; font-size: 14px; font-weight: 600; }
+  .card-head { display: flex; align-items: center; gap: 10px; margin-bottom: 8px; }
+  .card-head h2 { margin: 0; flex: 1 1 auto; }
+  .card-head button {
+    background: var(--bg-soft); border: 1px solid #c7d7fe; color: var(--accent);
+    border-radius: 9px; padding: 6px 10px; font-size: 12px; cursor: pointer; font-weight: 600;
+  }
+  .card-head button:active { background: var(--accent-soft); }
+  .hint { margin: 6px 0; color: var(--text-dim); font-size: 12px; }
+  .msg { min-height: 20px; margin: 8px 0; color: var(--text-dim); font-size: 12px; }
+  .msg.error { color: var(--danger); }
+  .row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .row > select, .row > input { min-width: 180px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 14px; }
+  label.field { display: block; margin: 10px 0; font-size: 12px; color: var(--text-dim); }
+  label.field > input, label.field > select, label.field > textarea {
+    display: block; width: 100%; margin-top: 5px;
+    background: var(--bg-soft); border: 1px solid var(--line); border-radius: 9px;
+    padding: 9px 10px; color: var(--text); font: inherit; font-size: 14px; outline: none;
+  }
+  label.field > input:focus, label.field > select:focus, label.field > textarea:focus { border-color: #93b4ff; }
+  label.field > textarea { resize: vertical; min-height: 76px; }
+  .actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 12px; }
+  .actions button, .voice-row button, .assign button {
+    background: var(--bg-soft); border: 1px solid #c7d7fe; color: var(--accent);
+    border-radius: 9px; padding: 8px 12px; font-size: 12px; cursor: pointer; font-weight: 600;
+  }
+  .actions button:active, .voice-row button:active { background: var(--accent-soft); }
+  .primary { background: var(--accent) !important; border-color: var(--accent) !important; color: #fff !important; }
+  .voice-row, .persona-row {
+    display: flex; align-items: center; gap: 10px; padding: 10px 2px;
+    border-bottom: 1px solid var(--line);
+  }
+  .voice-row:last-child, .persona-row:last-child { border-bottom: none; }
+  .voice-main, .persona-main { flex: 1 1 auto; min-width: 0; }
+  .voice-name, .persona-name { font-size: 14px; font-weight: 600; }
+  .voice-sub, .persona-sub { margin-top: 3px; color: var(--text-dim); font-size: 11px; word-break: break-word; }
+  .tag {
+    display: inline-block; margin-left: 6px; padding: 1px 6px; border-radius: 999px;
+    background: var(--accent-soft); color: var(--accent); font-size: 10px; font-weight: 600;
+    vertical-align: 1px;
+  }
+  .tag.gray { background: #f1f5f9; color: var(--text-dim); }
+  .voice-row .buttons { display: flex; gap: 6px; flex-wrap: wrap; justify-content: flex-end; }
+  .voice-row button { padding: 6px 9px; }
+  .preview-audio { width: 100%; margin-top: 8px; }
+  .style-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 6px 18px; }
+  .style-grid label.field { margin: 6px 0; }
+  .range-line { display: flex; align-items: center; gap: 8px; margin-top: 5px; }
+  .range-line input[type=range] { flex: 1 1 auto; }
+  .range-line .v { flex: 0 0 44px; text-align: right; color: var(--text-dim); font-size: 11px; font-variant-numeric: tabular-nums; }
+  .persona-row.cur { background: var(--accent-soft); border-radius: 9px; }
+  .persona-row .cur-tag { color: var(--accent); font-size: 11px; }
+
+  /* ── 头像设置 ── */
+  .ca-row { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+  #caPreview {
+    width: 96px; height: 96px; object-fit: contain; border-radius: 12px;
+    background: var(--accent-soft); border: 1px solid var(--line);
+  }
+  .ca-actions { display: flex; flex-direction: column; gap: 8px; flex: 1 1 auto; min-width: 200px; }
+  .ca-actions input[type="file"] { font-size: 12px; color: var(--text-dim); }
+  .persona-row button { padding: 6px 9px; }
+  .guest-note { padding: 18px; color: var(--text-dim); }
+  .mbti-toggles { display: flex; gap: 6px; flex: 1 1 auto; margin-top: 5px; }
+  .mbti-toggles .pair { display: flex; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; }
+  .mbti-toggles .pair button {
+    background: var(--bg-soft); border: none; color: var(--text);
+    padding: 5px 9px; font-size: 12px; cursor: pointer;
+  }
+  .mbti-toggles .pair button.on { background: var(--accent); color: #fff; font-weight: 700; }
+  #customForm { margin-top: 14px; border-top: 1px solid var(--line); padding-top: 10px; }
+  #customForm .form-row { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
+  #customForm .form-row > label { flex: 0 0 64px; font-size: 12px; color: var(--text-dim); }
+  #customForm input[type=text], #customForm input:not([type]), #customForm select, #customForm textarea {
+    flex: 1 1 auto; min-width: 0; background: var(--bg-soft); border: 1px solid var(--line);
+    color: var(--text); border-radius: 8px; padding: 7px 9px; font: inherit; font-size: 13px; outline: none;
+  }
+  #customForm input[type=range] { flex: 1 1 auto; }
+  #customForm .v { flex: 0 0 34px; font-size: 11px; color: var(--text-dim); text-align: right; }
+  @media (max-width: 600px) {
+    .voice-row { align-items: flex-start; flex-direction: column; }
+    .voice-row .buttons { justify-content: flex-start; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <a href="./" title="返回聊天">← 聊天</a>
+  <h1>设置</h1>
+  <span class="who" id="who"></span>
+</header>
+<main>
+  <div id="guestNote" class="card guest-note" hidden>
+    只有 host 账号可以修改人格与语音设置。请用主账号登录，或返回聊天。
+  </div>
+
+  <div id="app" hidden>
+    <div class="tabs">
+      <button id="tabVoiceBtn" class="on" data-tab="voice">语音</button>
+      <button id="tabPersonaBtn" data-tab="persona">人格与像</button>
+    </div>
+
+    <section id="tabVoice">
+      <div class="card">
+        <h2>当前人格的音色</h2>
+        <div class="row assign">
+          <select id="assignSelect" aria-label="当前人格音色"></select>
+          <button id="assignBtn" class="primary">保存绑定</button>
+        </div>
+        <p class="hint" id="voiceStatus">…</p>
+        <p class="hint">音色绑定到人格，不绑定到某个联系人；换人格/像后音色跟着人格走。</p>
+      </div>
+
+      <div class="card">
+        <h2>音色库</h2>
+        <div id="voiceList"></div>
+        <audio id="previewAudio" class="preview-audio" controls hidden></audio>
+        <p class="hint">MiniMax 的音色设计/复刻结果是临时音色：7 天内没有正式用于合成会被删除。创建后点一次“试听”即可激活。</p>
+      </div>
+
+      <div class="grid">
+        <div class="card">
+          <div class="card-head">
+            <h2>音色设计</h2>
+            <button id="vdNew">＋ 新加音色</button>
+          </div>
+          <p class="hint" id="vdMode">新加音色</p>
+          <label class="field">名字
+            <input id="vdName" maxlength="40" placeholder="例如：Virgo 女声">
+          </label>
+          <label class="field">性别
+            <select id="vdGender">
+              <option value="female">女声</option>
+              <option value="male">男声</option>
+              <option value="neutral">中性</option>
+            </select>
+          </label>
+          <label class="field">声音描述
+            <textarea id="vdDesc" maxlength="1000" placeholder="例如：偏低、干净、冷静的年轻女声，语速中慢，不甜不客服腔"></textarea>
+          </label>
+          <label class="field">试听文本
+            <input id="vdPreview" maxlength="500" value="你好，我是 Virgo。今天也在这里陪着你。">
+          </label>
+          <div class="actions">
+            <button id="vdCreate" class="primary">生成新音色</button>
+          </div>
+          <p class="hint">MiniMax 会按描述生成一个原创音色；不需要真人样本。没有点「新加音色」时，保存会覆盖当前正在编辑的音色；改描述/性别会重新生成 MiniMax 音色（可能产生费用）。</p>
+        </div>
+
+        <div class="card">
+          <h2>上传声音并克隆</h2>
+          <label class="field">名字
+            <input id="vcName" maxlength="40" placeholder="例如：Virgo 真人声线">
+          </label>
+          <label class="field">性别
+            <select id="vcGender">
+              <option value="female">女声</option>
+              <option value="male">男声</option>
+              <option value="neutral">中性</option>
+            </select>
+          </label>
+          <label class="field">样音文件
+            <input id="vcFile" type="file" accept=".mp3,.m4a,.wav,audio/mpeg,audio/mp4,audio/wav">
+          </label>
+          <label class="field">试听文本
+            <input id="vcPreview" maxlength="500" value="你好，我是 Virgo。今天也在这里陪着你。">
+          </label>
+          <div class="actions">
+            <button id="vcCreate" class="primary">上传并克隆</button>
+          </div>
+          <p class="hint">MiniMax 要求 10 秒–5 分钟、20MB 以内的 mp3 / m4a / wav；克隆需要账号完成实名认证。样音会保存在本机 data/voices/samples，仅 host 可管理。</p>
+        </div>
+      </div>
+
+      <div class="card" id="styleCard" hidden>
+        <h2>音色微调 · <span id="styleVoiceName"></span></h2>
+        <p class="hint">MiniMax 当前没有训练型微调接口；这里是 TTS 自带的音色/情绪参数。情绪不选则为“自动”。</p>
+        <div class="style-grid">
+          <label class="field">默认情绪
+            <select id="vsEmotion"></select>
+          </label>
+          <label class="field">语速
+            <div class="range-line">
+              <input type="range" id="vsSpeed" min="0.5" max="2" step="0.05">
+              <span class="v" id="vsSpeedV"></span>
+            </div>
+          </label>
+          <label class="field">音量
+            <div class="range-line">
+              <input type="range" id="vsVol" min="0.1" max="2" step="0.05">
+              <span class="v" id="vsVolV"></span>
+            </div>
+          </label>
+          <label class="field">音高（半音）
+            <div class="range-line">
+              <input type="range" id="vsPitch" min="-12" max="12" step="1">
+              <span class="v" id="vsPitchV"></span>
+            </div>
+          </label>
+          <label class="field">音色微调 · 低沉/明亮
+            <div class="range-line">
+              <input type="range" id="vsModPitch" min="-100" max="100" step="1">
+              <span class="v" id="vsModPitchV"></span>
+            </div>
+          </label>
+          <label class="field">音色微调 · 刚劲/轻柔
+            <div class="range-line">
+              <input type="range" id="vsModIntensity" min="-100" max="100" step="1">
+              <span class="v" id="vsModIntensityV"></span>
+            </div>
+          </label>
+          <label class="field">音色微调 · 浑厚/清脆
+            <div class="range-line">
+              <input type="range" id="vsModTimbre" min="-100" max="100" step="1">
+              <span class="v" id="vsModTimbreV"></span>
+            </div>
+          </label>
+        </div>
+        <div class="actions">
+          <button id="vsSave" class="primary">保存微调</button>
+          <button id="vsClose">收起</button>
+        </div>
+      </div>
+
+      <div id="voiceMsg" class="msg"></div>
+    </section>
+
+    <section id="tabPersona" hidden>
+      <div class="card">
+        <h2>当前像 · <span id="personaAvatarName">…</span></h2>
+        <div id="personaList"></div>
+        <div class="actions">
+          <button id="newPersonaBtn">＋ 随机人格（本像内，记忆保持）</button>
+          <button id="openCustomBtn">＋ 自定义人格…</button>
+          <button id="newAvatarBtn">＋ 新像（独立人格与记忆）</button>
+        </div>
+
+        <div id="customForm" hidden>
+          <h3>自定义人设</h3>
+          <div class="form-row">
+            <label>名字</label>
+            <input id="cfName" maxlength="32" placeholder="她的名字">
+          </div>
+          <div class="form-row">
+            <label>类型标签</label>
+            <input id="cfType" maxlength="16" placeholder="留空 = 用 MBTI 四字母">
+          </div>
+          <div class="form-row">
+            <label>MBTI</label>
+            <div class="mbti-toggles">
+              <div class="pair"><button data-k="extraversion" data-l="E">E</button><button data-k="extraversion" data-l="I">I</button></div>
+              <div class="pair"><button data-k="openness" data-l="N">N</button><button data-k="openness" data-l="S">S</button></div>
+              <div class="pair"><button data-k="agreeableness" data-l="F">F</button><button data-k="agreeableness" data-l="T">T</button></div>
+              <div class="pair"><button data-k="conscientiousness" data-l="J">J</button><button data-k="conscientiousness" data-l="P">P</button></div>
+            </div>
+          </div>
+          <div class="form-row">
+            <label>作息</label>
+            <select id="cfChrono">
+              <option value="morning">晨型</option>
+              <option value="night">夜型</option>
+            </select>
+          </div>
+          <div class="form-row"><label>外向</label><input type="range" id="cfEx" min="0" max="100" value="50"><span class="v" id="cfExV">50</span></div>
+          <div class="form-row"><label>开放</label><input type="range" id="cfOpen" min="0" max="100" value="50"><span class="v" id="cfOpenV">50</span></div>
+          <div class="form-row"><label>宜人</label><input type="range" id="cfAgr" min="0" max="100" value="50"><span class="v" id="cfAgrV">50</span></div>
+          <div class="form-row"><label>尽责</label><input type="range" id="cfCon" min="0" max="100" value="50"><span class="v" id="cfConV">50</span></div>
+          <div class="form-row"><label>情绪基线</label><input type="range" id="cfMood" min="-100" max="100" value="10"><span class="v" id="cfMoodV">0.10</span></div>
+          <div class="form-row">
+            <label>人设描述</label>
+            <textarea id="cfDesc" rows="12" placeholder="当前 persona.md 显示在这里，可直接修改；清空则按上面的设定自动重新生成"></textarea>
+          </div>
+          <div class="actions">
+            <button id="cfSave" class="primary">保存并切换（本像内，记忆保持）</button>
+            <button id="cfSaveAsAvatar">存为新像（独立记忆）</button>
+            <button id="cfCancel">取消</button>
+          </div>
+        </div>
+      </div>
+      <div class="card">
+        <div class="card-head">
+          <h2>头像</h2>
+          <button id="caClear">去掉头像</button>
+        </div>
+        <p class="hint">放在聊天界面背景里的那张图（按原比例显示，不变形；其余部分用纯色填满）。</p>
+        <div class="ca-row">
+          <img id="caPreview" alt="" hidden>
+          <div class="ca-actions">
+            <input id="caFile" type="file" accept="image/png,image/jpeg,image/gif,image/webp">
+            <button id="caUpload" class="primary">上传头像</button>
+          </div>
+        </div>
+        <div id="avatarMsg" class="msg"></div>
+      </div>
+      <div id="personaMsg" class="msg"></div>
+    </section>
+    <div id="pageMsg" class="msg"></div>
+  </div>
+</main>
+
+<script>
+(() => {
+  const $ = (id) => document.getElementById(id);
+  const api = async (path, options) => {
+    const res = await fetch(path, options);
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(body.error || ("请求失败 " + res.status));
+    return body;
+  };
+  const setMsg = (id, text, isError = false) => {
+    const el = $(id);
+    if (!el) return;
+    el.textContent = text;
+    el.classList.toggle("error", isError);
+  };
+  const genderLabel = (g) => g === "male" ? "男声" : g === "neutral" ? "中性" : "女声";
+  const sourceLabel = (s) => s === "design" ? "文字设计" : s === "clone" ? "声音克隆" : s;
+
+  let state = {
+    me: null,
+    avatars: null,
+    voices: [],
+    personaId: null,
+    assignedVoiceId: null,
+    providerConfigured: false,
+    defaultModel: "",
+    emotionOptions: [],
+    selectedVoiceId: null,
+  };
+  let tab = localStorage.getItem("pyg-settings-tab") === "persona" ? "persona" : "voice";
+  let editingVoiceId = null;
+  const DEFAULT_PREVIEW = "你好，我是 Virgo。今天也在这里陪着你。";
+
+  // ── 顶栏/页签 ──────────────────────────────────────────────
+  function setTab(next) {
+    tab = next;
+    localStorage.setItem("pyg-settings-tab", next);
+    $("tabVoice").hidden = next !== "voice";
+    $("tabPersona").hidden = next !== "persona";
+    $("tabVoiceBtn").classList.toggle("on", next === "voice");
+    $("tabPersonaBtn").classList.toggle("on", next === "persona");
+  }
+  $("tabVoiceBtn").addEventListener("click", () => setTab("voice"));
+  $("tabPersonaBtn").addEventListener("click", () => setTab("persona"));
+
+  // ── 人格与像 ──────────────────────────────────────────────
+  const cf = (id) => $(id);
+  let editingId = null;
+  let mbtiTouched = false;
+  const DIMS = [
+    { key: "extraversion", high: "E", low: "I", el: "cfEx", vel: "cfExV" },
+    { key: "openness", high: "N", low: "S", el: "cfOpen", vel: "cfOpenV" },
+    { key: "agreeableness", high: "F", low: "T", el: "cfAgr", vel: "cfAgrV" },
+    { key: "conscientiousness", high: "J", low: "P", el: "cfCon", vel: "cfConV" },
+  ];
+
+  function refreshMbtiLetters() {
+    for (const d of DIMS) {
+      const score = Number(cf(d.el).value);
+      const letter = score >= 50 ? d.high : d.low;
+      for (const btn of document.querySelectorAll(`.mbti-toggles button[data-k="${d.key}"]`)) {
+        btn.classList.toggle("on", btn.dataset.l === letter);
+      }
+    }
+  }
+  function setDim(key, score) {
+    const d = DIMS.find((x) => x.key === key);
+    if (!d) return;
+    cf(d.el).value = score;
+    cf(d.vel).textContent = score;
+    refreshMbtiLetters();
+  }
+  for (const btn of document.querySelectorAll(".mbti-toggles button")) {
+    btn.addEventListener("click", () => {
+      const d = DIMS.find((x) => x.key === btn.dataset.k);
+      if (!d) return;
+      mbtiTouched = true;
+      setDim(d.key, btn.dataset.l === d.high ? 67 : 33);
+    });
+  }
+
+  function openCustomForm(p) {
+    editingId = p ? p.id : null;
+    mbtiTouched = false;
+    cf("cfName").value = p ? p.displayName : "";
+    const label = p ? (p.typeLabel || "") : "";
+    cf("cfType").value = /^[EINSTFJP]{4}$/.test(label.trim()) ? "" : label;
+    cf("cfChrono").value = p && p.chronotype === "夜型" ? "night" : "morning";
+    const setRange = (rid, vid, v) => {
+      cf(rid).value = v ?? 50;
+      cf(vid).textContent = v ?? 50;
+    };
+    setRange("cfEx", "cfExV", p?.traits?.extraversion);
+    setRange("cfOpen", "cfOpenV", p?.traits?.openness);
+    setRange("cfAgr", "cfAgrV", p?.traits?.agreeableness);
+    setRange("cfCon", "cfConV", p?.traits?.conscientiousness);
+    const mood = p && p.moodBaseline !== null && p.moodBaseline !== undefined
+      ? Math.round(p.moodBaseline * 100) : 10;
+    cf("cfMood").value = mood;
+    cf("cfMoodV").textContent = (mood / 100).toFixed(2);
+    cf("cfDesc").value = p && typeof p.personaMd === "string" ? p.personaMd : "";
+    cf("cfSaveAsAvatar").style.display = editingId ? "none" : "";
+    $("customForm").hidden = false;
+    refreshMbtiLetters();
+  }
+
+  for (const [rid, vid, scale] of [
+    ["cfEx", "cfExV", 1],
+    ["cfOpen", "cfOpenV", 1],
+    ["cfAgr", "cfAgrV", 1],
+    ["cfCon", "cfConV", 1],
+    ["cfMood", "cfMoodV", 0.01],
+  ]) {
+    cf(rid).addEventListener("input", () => {
+      cf(vid).textContent = scale === 0.01
+        ? (Number(cf(rid).value) / 100).toFixed(2)
+        : String(cf(rid).value);
+      refreshMbtiLetters();
+    });
+  }
+
+  function collectForm() {
+    const letters = DIMS.map((d) =>
+      Number(cf(d.el).value) >= 50 ? d.high : d.low,
+    ).join("");
+    const data = {
+      name: cf("cfName").value.trim(),
+      typeLabel: cf("cfType").value.trim(),
+      chronotype: cf("cfChrono").value === "night" ? "night" : "morning",
+      traits: {
+        extraversion: Number(cf("cfEx").value),
+        openness: Number(cf("cfOpen").value),
+        agreeableness: Number(cf("cfAgr").value),
+        conscientiousness: Number(cf("cfCon").value),
+      },
+      moodBaseline: Number(cf("cfMood").value) / 100,
+      description: cf("cfDesc").value.trim(),
+    };
+    if (mbtiTouched) data.mbti = letters;
+    return data;
+  }
+
+  async function saveCustom(asAvatar) {
+    const data = collectForm();
+    if (!data.name) {
+      setMsg("personaMsg", "名字不能为空", true);
+      return;
+    }
+    try {
+      await api(editingId ? "api/personas/update" : "api/personas/custom", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(editingId ? { id: editingId, ...data } : { ...data, asAvatar }),
+      });
+      location.reload();
+    } catch (error) {
+      setMsg("personaMsg", error.message, true);
+    }
+  }
+
+  $("openCustomBtn").addEventListener("click", () => openCustomForm(null));
+  $("cfSave").addEventListener("click", () => void saveCustom(false));
+  $("cfSaveAsAvatar").addEventListener("click", () => void saveCustom(true));
+  $("cfCancel").addEventListener("click", () => {
+    $("customForm").hidden = true;
+    editingId = null;
+  });
+
+  function renderPersonaPanel(d) {
+    const av = (d.avatars || []).find((a) => d.current && a.id === d.current.avatarId);
+    if (!av) return;
+    $("personaAvatarName").textContent = av.name;
+    const list = $("personaList");
+    list.innerHTML = "";
+    for (const p of av.personas) {
+      const row = document.createElement("div");
+      row.className = "persona-row" + (p.id === av.currentPersona ? " cur" : "");
+      const main = document.createElement("div");
+      main.className = "persona-main";
+      main.textContent = p.displayName + " · " + (p.typeLabel || "?") + " · " + (p.chronotype || "?");
+      const sub = document.createElement("div");
+      sub.className = "persona-sub";
+      sub.textContent =
+        "外向 " + (p.traits?.extraversion ?? "?") +
+        " · 开放 " + (p.traits?.openness ?? "?") +
+        " · 宜人 " + (p.traits?.agreeableness ?? "?") +
+        " · 尽责 " + (p.traits?.conscientiousness ?? "?") +
+        (p.moodBaseline !== null && p.moodBaseline !== undefined ? " · 情绪基线 " + p.moodBaseline : "");
+      row.append(main, sub);
+      if (p.id === av.currentPersona) {
+        const tag = document.createElement("span");
+        tag.className = "cur-tag";
+        tag.textContent = "当前";
+        row.appendChild(tag);
+      } else {
+        const btn = document.createElement("button");
+        btn.textContent = "切换";
+        btn.addEventListener("click", async () => {
+          try {
+            await api("api/avatars/switch", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ personaId: p.id }),
+            });
+            location.reload();
+          } catch (error) {
+            setMsg("personaMsg", error.message, true);
+          }
+        });
+        row.appendChild(btn);
+      }
+      const edit = document.createElement("button");
+      edit.textContent = "设定";
+      edit.addEventListener("click", () => openCustomForm(p));
+      row.appendChild(edit);
+      list.appendChild(row);
+    }
+  }
+
+  async function loadAvatars() {
+    const d = await api("api/avatars");
+    state.avatars = d;
+    state.personaId = d.current?.personaId ?? state.personaId;
+    renderPersonaPanel(d);
+    renderChatAvatar(d.current?.chatAvatar ?? null);
+  }
+
+  // ── 聊天背景头像 ────────────────────────────────────────────
+  function renderChatAvatar(url) {
+    const preview = $("caPreview");
+    if (url) {
+      preview.src = url;
+      preview.hidden = false;
+      $("caClear").hidden = false;
+    } else {
+      preview.removeAttribute("src");
+      preview.hidden = true;
+      $("caClear").hidden = true;
+    }
+  }
+
+  async function uploadChatAvatar() {
+    const file = $("caFile").files && $("caFile").files[0];
+    if (!file) {
+      setMsg("avatarMsg", "先选一张图", true);
+      return;
+    }
+    if (file.size > 12 * 1024 * 1024) {
+      setMsg("avatarMsg", "图片太大了（最多 12MB）", true);
+      return;
+    }
+    setMsg("avatarMsg", "正在上传…");
+    try {
+      const dataUrl = await new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result));
+        reader.onerror = () => reject(new Error("读取图片失败"));
+        reader.readAsDataURL(file);
+      });
+      const d = await api("api/avatars/chat-avatar", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ dataUrl, name: file.name }),
+      });
+      $("caFile").value = "";
+      renderChatAvatar(d.chatAvatar ?? null);
+      setMsg("avatarMsg", "头像已保存，聊天界面用新的背景了。");
+    } catch (error) {
+      setMsg("avatarMsg", error.message, true);
+    }
+  }
+
+  async function clearChatAvatar() {
+    setMsg("avatarMsg", "正在去掉…");
+    try {
+      await api("api/avatars/chat-avatar", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ clear: true }),
+      });
+      renderChatAvatar(null);
+      setMsg("avatarMsg", "头像已去掉。");
+    } catch (error) {
+      setMsg("avatarMsg", error.message, true);
+    }
+  }
+
+  $("caUpload").addEventListener("click", () => void uploadChatAvatar());
+  $("caClear").addEventListener("click", () => void clearChatAvatar());
+  $("caFile").addEventListener("change", () => {
+    const file = $("caFile").files && $("caFile").files[0];
+    if (!file) return;
+    // 选了就预览（还没上传）
+    const reader = new FileReader();
+    reader.onload = () => renderChatAvatar(String(reader.result));
+    reader.onerror = () => setMsg("avatarMsg", "读取图片失败", true);
+    reader.readAsDataURL(file);
+  });
+
+  $("newPersonaBtn").addEventListener("click", async () => {
+    const name = prompt("新人设的名字（留空则随机）：") || "";
+    try {
+      await api("api/personas/create", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name: name.trim() }),
+      });
+      location.reload();
+    } catch (error) {
+      setMsg("personaMsg", error.message, true);
+    }
+  });
+
+  $("newAvatarBtn").addEventListener("click", async () => {
+    const name = prompt("新像的名字：");
+    if (!name || !name.trim()) return;
+    try {
+      await api("api/avatars/create", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name: name.trim() }),
+      });
+      location.reload();
+    } catch (error) {
+      setMsg("personaMsg", error.message, true);
+    }
+  });
+
+  // ── 音色 ──────────────────────────────────────────────────
+  function voiceById(id) {
+    return state.voices.find((v) => v.id === id) || null;
+  }
+
+  /** 文字设计表单：传 null = 新加音色；传 voice = 覆盖这条音色。 */
+  function fillDesignForm(v) {
+    editingVoiceId = v ? v.id : null;
+    $("vdName").value = v?.name ?? "";
+    $("vdGender").value = v?.gender ?? "female";
+    $("vdDesc").value = v?.description ?? "";
+    $("vdPreview").value = v?.previewText ?? DEFAULT_PREVIEW;
+    $("vdCreate").textContent = v ? "保存并覆盖当前音色" : "生成新音色";
+    $("vdMode").textContent = v
+      ? "正在编辑：" + v.name + "。保存会覆盖这条音色，不会新增第二条。"
+      : "新加音色";
+  }
+
+  function renderAssignSelect() {
+    const select = $("assignSelect");
+    select.innerHTML = "";
+    const none = document.createElement("option");
+    none.value = "";
+    none.textContent = "未绑定";
+    select.appendChild(none);
+    for (const v of state.voices) {
+      const opt = document.createElement("option");
+      opt.value = v.id;
+      opt.textContent = v.name + "（" + genderLabel(v.gender) + "）";
+      select.appendChild(opt);
+    }
+    select.value = state.assignedVoiceId || "";
+    $("voiceStatus").textContent = state.assignedVoiceId
+      ? "当前人格已绑定音色：" + (voiceById(state.assignedVoiceId)?.name || state.assignedVoiceId)
+      : "当前人格还没有绑定音色。";
+    if (!state.providerConfigured) {
+      $("voiceStatus").textContent += "（未配置 MINIMAX_API_KEY，创建/试听/朗读会失败）";
+    }
+  }
+
+  function renderVoiceList() {
+    const list = $("voiceList");
+    list.innerHTML = "";
+    if (state.voices.length === 0) {
+      list.textContent = "还没有音色。用下面的表单创建一个。";
+      return;
+    }
+    for (const v of state.voices) {
+      const row = document.createElement("div");
+      row.className = "voice-row";
+      const main = document.createElement("div");
+      main.className = "voice-main";
+      const title = document.createElement("div");
+      title.className = "voice-name";
+      title.textContent = v.name;
+      const genderTag = document.createElement("span");
+      genderTag.className = "tag";
+      genderTag.textContent = genderLabel(v.gender);
+      title.appendChild(genderTag);
+      const sourceTag = document.createElement("span");
+      sourceTag.className = "tag gray";
+      sourceTag.textContent = sourceLabel(v.source);
+      title.appendChild(sourceTag);
+      if (v.id === state.assignedVoiceId) {
+        const cur = document.createElement("span");
+        cur.className = "tag";
+        cur.textContent = "当前人格";
+        title.appendChild(cur);
+      }
+      main.appendChild(title);
+      const sub = document.createElement("div");
+      sub.className = "voice-sub";
+      sub.textContent = v.model + " · " + v.providerVoiceId + (v.hasSample ? " · 已保存样音" : "");
+      main.appendChild(sub);
+
+      const buttons = document.createElement("div");
+      buttons.className = "buttons";
+      if (v.source === "design") {
+        const edit = document.createElement("button");
+        edit.textContent = "编辑";
+        edit.addEventListener("click", () => {
+          fillDesignForm(v);
+          $("vdName").scrollIntoView({ behavior: "smooth", block: "center" });
+        });
+        buttons.appendChild(edit);
+      }
+      const preview = document.createElement("button");
+      preview.textContent = "试听";
+      preview.addEventListener("click", () => void previewVoice(v.id));
+      const style = document.createElement("button");
+      style.textContent = "调音";
+      style.addEventListener("click", () => openStyle(v));
+      const assign = document.createElement("button");
+      assign.textContent = "设为当前人格";
+      assign.addEventListener("click", () => void assignVoice(v.id));
+      const del = document.createElement("button");
+      del.textContent = "删除";
+      del.addEventListener("click", async () => {
+        if (!confirm("删除音色「" + v.name + "」？删除后不能恢复。")) return;
+        try {
+          await api("api/voices/delete", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ id: v.id }),
+          });
+          if (editingVoiceId === v.id) fillDesignForm(null);
+          if (state.selectedVoiceId === v.id) {
+            $("styleCard").hidden = true;
+            state.selectedVoiceId = null;
+          }
+          await loadVoices();
+          setMsg("voiceMsg", "音色已删除。");
+        } catch (error) {
+          setMsg("voiceMsg", error.message, true);
+        }
+      });
+      buttons.append(preview, style, assign, del);
+      row.append(main, buttons);
+      list.appendChild(row);
+    }
+  }
+
+  async function previewVoice(id) {
+    setMsg("voiceMsg", "正在生成试听…");
+    try {
+      const d = await api("api/voices/preview", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id }),
+      });
+      const audio = $("previewAudio");
+      audio.src = d.audio;
+      audio.hidden = false;
+      await audio.play().catch((error) => { console.error("试听播放失败", error); });
+      setMsg("voiceMsg", "试听已生成。");
+    } catch (error) {
+      setMsg("voiceMsg", error.message, true);
+    }
+  }
+
+  async function assignVoice(id) {
+    try {
+      await api("api/voices/assign", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ personaId: state.personaId, voiceId: id }),
+      });
+      state.assignedVoiceId = id;
+      renderAssignSelect();
+      renderVoiceList();
+      setMsg("voiceMsg", "已绑定到当前人格。");
+      return true;
+    } catch (error) {
+      setMsg("voiceMsg", error.message, true);
+      return false;
+    }
+  }
+
+  async function loadVoices() {
+    const d = await api("api/voices");
+    state.voices = d.voices || [];
+    state.personaId = d.personaId || state.personaId;
+    state.assignedVoiceId = d.assignedVoiceId || null;
+    state.providerConfigured = Boolean(d.providerConfigured);
+    state.defaultModel = d.defaultModel || "";
+    state.emotionOptions = d.emotionOptions || [];
+    populateEmotionSelect();
+    renderAssignSelect();
+    renderVoiceList();
+  }
+
+  function populateEmotionSelect() {
+    const select = $("vsEmotion");
+    select.innerHTML = "";
+    const auto = document.createElement("option");
+    auto.value = "";
+    auto.textContent = "自动";
+    select.appendChild(auto);
+    for (const option of state.emotionOptions) {
+      const opt = document.createElement("option");
+      opt.value = option.value;
+      opt.textContent = option.label;
+      select.appendChild(opt);
+    }
+  }
+
+  function syncRange(id, valId, value) {
+    $(id).value = value;
+    $(valId).textContent = String(value);
+  }
+
+  function openStyle(v) {
+    state.selectedVoiceId = v.id;
+    $("styleVoiceName").textContent = v.name;
+    $("styleCard").hidden = false;
+    populateEmotionSelect();
+    const s = v.style || {};
+    $("vsEmotion").value = s.emotion || "";
+    syncRange("vsSpeed", "vsSpeedV", s.speed ?? 1);
+    syncRange("vsVol", "vsVolV", s.vol ?? 1);
+    syncRange("vsPitch", "vsPitchV", s.pitch ?? 0);
+    syncRange("vsModPitch", "vsModPitchV", s.voiceModify?.pitch ?? 0);
+    syncRange("vsModIntensity", "vsModIntensityV", s.voiceModify?.intensity ?? 0);
+    syncRange("vsModTimbre", "vsModTimbreV", s.voiceModify?.timbre ?? 0);
+    $("styleCard").scrollIntoView({ behavior: "smooth", block: "nearest" });
+  }
+
+  for (const [id, valId] of [
+    ["vsSpeed", "vsSpeedV"], ["vsVol", "vsVolV"], ["vsPitch", "vsPitchV"],
+    ["vsModPitch", "vsModPitchV"], ["vsModIntensity", "vsModIntensityV"], ["vsModTimbre", "vsModTimbreV"],
+  ]) {
+    $(id).addEventListener("input", () => { $(valId).textContent = $(id).value; });
+  }
+
+  $("vsClose").addEventListener("click", () => {
+    $("styleCard").hidden = true;
+    state.selectedVoiceId = null;
+  });
+
+  $("vsSave").addEventListener("click", async () => {
+    if (!state.selectedVoiceId) return;
+    const style = {
+      ...(($("vsEmotion").value) ? { emotion: $("vsEmotion").value } : {}),
+      speed: Number($("vsSpeed").value),
+      vol: Number($("vsVol").value),
+      pitch: Number($("vsPitch").value),
+      voiceModify: {
+        pitch: Number($("vsModPitch").value),
+        intensity: Number($("vsModIntensity").value),
+        timbre: Number($("vsModTimbre").value),
+      },
+    };
+    try {
+      const d = await api("api/voices/style", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id: state.selectedVoiceId, style }),
+      });
+      const index = state.voices.findIndex((v) => v.id === state.selectedVoiceId);
+      if (index >= 0 && d.voice) state.voices[index] = d.voice;
+      renderVoiceList();
+      setMsg("voiceMsg", "音色微调已保存。");
+    } catch (error) {
+      setMsg("voiceMsg", error.message, true);
+    }
+  });
+
+  async function createVoice(kind) {
+    const nameId = kind === "design" ? "vdName" : "vcName";
+    const genderId = kind === "design" ? "vdGender" : "vcGender";
+    const previewId = kind === "design" ? "vdPreview" : "vcPreview";
+    const name = $(nameId).value.trim();
+    const editing = kind === "design" ? editingVoiceId : null;
+    if (!name) {
+      setMsg("voiceMsg", "音色要有个名字", true);
+      return;
+    }
+    let body = {
+      name,
+      gender: $(genderId).value,
+      previewText: $(previewId).value.trim(),
+    };
+    if (kind === "design") {
+      const description = $("vdDesc").value.trim();
+      if (!description) {
+        setMsg("voiceMsg", "请填写声音描述", true);
+        return;
+      }
+      body.description = description;
+      if (editing) body.id = editing;
+    } else {
+      const file = $("vcFile").files[0];
+      if (!file) {
+        setMsg("voiceMsg", "请选择样音文件", true);
+        return;
+      }
+      if (file.size > 20 * 1024 * 1024) {
+        setMsg("voiceMsg", "样音不能超过 20MB", true);
+        return;
+      }
+      const dataUrl = await new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result));
+        reader.onerror = () => reject(new Error("读取样音失败"));
+        reader.readAsDataURL(file);
+      });
+      body.sample = { dataUrl, name: file.name };
+    }
+    const button = $(kind === "design" ? "vdCreate" : "vcCreate");
+    button.disabled = true;
+    setMsg("voiceMsg", kind === "design" ? "正在生成音色…" : "正在上传并克隆…");
+    try {
+      const d = await api(kind === "design" ? "api/voices/design" : "api/voices/clone", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      await loadVoices();
+      if (d.voice) {
+        const autoBind = !state.assignedVoiceId;
+        const bound = autoBind ? await assignVoice(d.voice.id) : false;
+        if (kind === "design") fillDesignForm(d.voice);
+        openStyle(d.voice);
+        if (autoBind && !bound) {
+          setMsg("voiceMsg", "音色已创建，但绑定失败，请手动点“设为当前人格”。", true);
+        } else if (kind === "design" && editing) {
+          setMsg("voiceMsg", d.regenerated
+            ? "已重新生成并覆盖当前音色（没有新增音色）。"
+            : "当前音色已保存（没有新增音色）。");
+        } else {
+          setMsg("voiceMsg", autoBind
+            ? "音色已创建并绑定到当前人格，可以点“试听”。"
+            : "音色已创建，可以点“试听”。");
+        }
+      }
+    } catch (error) {
+      setMsg("voiceMsg", error.message, true);
+    } finally {
+      button.disabled = false;
+    }
+  }
+
+  $("vdNew").addEventListener("click", () => {
+    fillDesignForm(null);
+    $("vdName").focus();
+  });
+  $("vdCreate").addEventListener("click", () => void createVoice("design"));
+  $("vcCreate").addEventListener("click", () => void createVoice("clone"));
+  $("assignBtn").addEventListener("click", () => void assignVoice($("assignSelect").value));
+
+  // ── 启动 ──────────────────────────────────────────────────
+  async function main() {
+    setTab(tab);
+    try {
+      state.me = await api("api/me");
+    } catch (error) {
+      setMsg("pageMsg", error.message, true);
+      return;
+    }
+    $("who").textContent = (state.me.displayName || state.me.username || "") + " · " + state.me.role;
+    if (state.me.role !== "host") {
+      $("guestNote").hidden = false;
+      return;
+    }
+    $("app").hidden = false;
+    try {
+      await loadAvatars();
+      await loadVoices();
+      const current = voiceById(state.assignedVoiceId);
+      fillDesignForm(current && current.source === "design" ? current : null);
+    } catch (error) {
+      setMsg("pageMsg", error.message, true);
+    }
+  }
+  void main();
+})();
+</script>
+</body>
+</html>

@@ -34,6 +34,8 @@ printf '%s\n' \
 pnpm --dir "$ROOT" typecheck
 env -i PATH="${PATH:?}" PYGMALION_TEST=1 PYGMALION_ENV_FILE=/dev/null \
   node --no-warnings --experimental-strip-types "$ROOT/scripts/test-memory-suite.ts"
+env -i PATH="${PATH:?}" PYGMALION_TEST=1 PYGMALION_ENV_FILE=/dev/null \
+  node --no-warnings --experimental-strip-types "$ROOT/scripts/test-voice.ts"
 printf '%s\n' \
-  'PASS: typecheck + isolated memory/session/prompt regressions.' \
+  'PASS: typecheck + isolated memory/session/prompt + voice regressions.' \
   'NOT TESTED here: real SurrealDB persistence/restart and full HTTP/SSE/UI integration.'
