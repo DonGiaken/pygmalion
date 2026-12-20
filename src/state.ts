@@ -5,12 +5,14 @@
  *
  * 要点：
  * - 模拟人一天内的精力波动，她不该在凌晨 3 点精神抖擞
- * - 精力低时表达方式要变（话短、不爱展开）—— 由 prompt 引导，不靠她"声称"
+ * - 精力低时表达方式要变（话短、不爱展开）—— 由 prompt 引导
  * - 精力 ≠ 情绪：情绪在 src/affect.ts，两者独立建模
- * - ★ 不声称生理状态：不说"我困了"，而是在行为上体现
+ * - ★ 状态也可以说出口（人类作者批注：「for many human, feel being needed is good」）：
+ *   她不再被禁止说"我困了/今天有点低落"，只是不每轮汇报、不拿它要人哄
  */
 
 import type { Chronotype } from "./types.ts";
+import { tzParts } from "./tz.ts";
 
 export type { Chronotype };
 
@@ -49,8 +51,9 @@ export function energyAt(
 ): number {
   const curve = curveFor(chronotype);
 
-  const fractionalHour =
-    date.getHours() + date.getMinutes() / 60 + date.getSeconds() / 3600;
+  // ★ 时区（tz.ts）：精力曲线按她的 UTC+8 生活时区走，与服务器系统时区无关
+  const p = tzParts(date);
+  const fractionalHour = p.hour + p.minute / 60 + date.getSeconds() / 3600;
 
   // 在曲线上做线性插值，避免整点跳变
   const shifted = fractionalHour - driftHours;

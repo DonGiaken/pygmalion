@@ -13,6 +13,7 @@
  */
 
 import { readFileSync } from "node:fs";
+import { logWarn } from "../src/log.ts";
 
 import { readLlmConfig } from "../src/llm.ts";
 import { buildMiraProfile, generateAsMira, keepParticle, sampleNoPunct, sampleTargetChars } from "../src/mira.ts";
@@ -25,7 +26,7 @@ function loadUser(path: string): string[] {
   for (const line of readFileSync(path, "utf8").split("\n")) {
     if (!line.trim()) continue;
     let obj: Json;
-    try { obj = JSON.parse(line) as Json; } catch { continue; }
+    try { obj = JSON.parse(line) as Json; } catch (error) { logWarn("mira-score", error); continue; }
     if (obj["type"] !== "user/message") continue;
     const c = (obj["data"] as Json | undefined)?.["content"];
     const t = Array.isArray(c) ? c.map((p) => String((p as Json)["text"] ?? "")).join("").trim() : "";

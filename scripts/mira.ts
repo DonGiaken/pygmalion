@@ -34,7 +34,7 @@ interface Command {
  * 唯一的例外是下面这几个**本来就要作用于真实数据**的命令，
  * 它们在 TESTS_MAY_TOUCH_REAL 里列出。
  */
-const REAL_DATA_COMMANDS = new Set(["memorycheck", "chatlogtest", "import"]);
+const REAL_DATA_COMMANDS = new Set(["memorycheck", "chatlogtest", "import", "build"]);
 
 const COMMANDS: Record<string, Command> = {
   // ── 看自己 ──
@@ -52,6 +52,12 @@ const COMMANDS: Record<string, Command> = {
     script: "mira-chat.ts",
     summary: "和你的残像对话（可加 --half=all --facet=emotional）",
     needsCorpus: true,
+  },
+  build: {
+    script: "mira-build.ts",
+    summary: "语料 → 完整 persona（config/behavior/persona/memory，与 virgo 同构）",
+    needsCorpus: true,
+    note: "默认 dry-run；--yes 真跑（要 LLM）；--id=mira 指定人格 id",
   },
 
   // ── 量保真 ──
@@ -101,8 +107,8 @@ const COMMANDS: Record<string, Command> = {
   // ── 自检 ──
   test: {
     script: "../scripts/smoke-test.sh",
-    summary: "端到端冒烟测试（31 项，需要 mock LLM，不用 API key）",
-    note: "改完任何东西都应该跑一遍 —— 它抓出过 26 项全红的回归",
+    summary: "类型检查 + 隔离记忆/语音回归套件，不用 API key",
+    note: "非完整 HTTP E2E；真实数据库用 SurrealDB CLI / Surrealist 手动验证",
   },
   longrun: {
     script: "test-longrun.ts",
@@ -126,13 +132,18 @@ const COMMANDS: Record<string, Command> = {
   },
   import: {
     script: "import-history.ts",
-    summary: "把已有的 history.jsonl 导进聊天库（界面才能显示旧记录）",
-    note: "幂等：按时间戳+内容去重，可重复跑",
+    summary: "一次性迁移旧 memory/history.jsonl 到聊天库",
+    note: "默认 dry-run；加 --yes 写入；按同内容+时间窗匹配，稳定 id 幂等",
   },
   memorycheck: {
     script: "check-memory.ts",
     summary: "记忆污染自检：真实人格里有没有混进 mock 测试数据",
     note: "团子/产品经理/上海/失眠 是 mock 的固定假信息",
+  },
+  tooltest: {
+    script: "test-tools.ts",
+    summary: "工具层（时间/搜索格式化）16 项",
+    note: "联网不测（花钱）；只测纯函数",
   },
   authtest: {
     script: "test-auth.ts",
@@ -141,8 +152,13 @@ const COMMANDS: Record<string, Command> = {
   },
   pagetest: {
     script: "test-page.mjs",
-    summary: "页面脚本运行测试（24 项）：白屏 / 立刻显示 / 按 id 去重 / 任何时候都能发送 / seq 游标 / 两间房 / 发图片",
+    summary: "页面脚本运行测试（42 项）：白屏 / 立刻显示 / 按 id 去重 / 任何时候都能发送 / seq 游标 / 两间房 / 发图片 / 语音提示",
     note: "用 DOM 桩子真跑一遍页面脚本；不需要浏览器和服务器",
+  },
+  voicetest: {
+    script: "test-voice.ts",
+    summary: "语音层（21 项）：参数 / 设计 / 克隆 file_id / 编辑覆盖 / 删除 / 余额提示",
+    note: "mock fetch，不联网、不花额度；不读取真实音色样本",
   },
   recalltest: {
     script: "test-recall.ts",
@@ -166,8 +182,8 @@ const COMMANDS: Record<string, Command> = {
   },
   persona: {
     script: "test-persona.ts",
-    summary: "人格生成器单元测试（21 项）：确定性 / 分布 / 取值范围 / 渲染",
-    note: "365 行决定「她是谁」，此前零测试",
+    summary: "人格模块单元测试（29 项）：确定性 / 分布 / 取值范围 / 底色固定 / 风格分离",
+    note: "2026-12 重构为 src/persona/：底色固定文案 + 渲染纯函数",
   },
   memory: {
     script: "test-memory.ts",

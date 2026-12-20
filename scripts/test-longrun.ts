@@ -23,9 +23,9 @@ import {
   applyIgnoredOutreach,
   applyMoodDelta,
   applyUserTurn,
+  caresFromFacts,
   defaultAffect,
   intimacyCeiling,
-  shouldReachOut,
 } from "../src/affect.ts";
 import {
   addThought,
@@ -256,7 +256,6 @@ console.log("\n── 跨会话：放置三年后打开会怎样 ──");
   else bad("系统从不单方面终结关系", "ended 被置真了");
 
   // 长期放置后她仍会尝试一次（人会软化），但不是骚扰循环
-  const reach = shouldReachOut(a, now, { energy: 0.8, extraversion: 28 });
   console.log(`    三年后：mood ${a.mood.toFixed(2)} 亲密 ${a.intimacy.toFixed(2)} 退缩 ${a.withdrawal.toFixed(2)}`);
   if (a.withdrawal < 0.85) ok("时间会软化退缩，允许她再试一次");
   else bad("时间会软化退缩", `退缩仍是 ${a.withdrawal.toFixed(2)}，永远不会再主动`);
@@ -447,47 +446,60 @@ console.log("\n── 记忆 → 状态：重要事实加深亲密度、关键�
   );
   if ((gone.cares ?? []).length === 0) ok("60 天不提彻底淡出");
   else bad("60 天不提彻底淡出", JSON.stringify(gone.cares));
+
+  // 4. caresFromFacts：数据重建后从记忆重新推导在意话题（同一套规则）
+  const derived = caresFromFacts([
+    { keywords: ["失眠", "猫"] },
+    { keywords: ["失眠"] },
+    { keywords: ["猫"] },
+    { keywords: ["失眠", "猫", "失眠", "失眠"] }, // 重复关键词按去重算
+  ]);
+  const got2 = derived.map((c) => `${c.topic}:${c.weight.toFixed(2)}`).join(",");
+  if (got2 === "失眠:0.75,猫:0.75") ok(`重建后在意话题可重新推导（${got2}）`);
+  else bad("重建后在意话题可重新推导", got2);
+  if (caresFromFacts([]).length === 0) ok("空事实 → 空在意话题");
+  else bad("空事实 → 空在意话题", "不是空");
 }
 
 // ---------------------------------------------------------------- 上下文窗口
 
-console.log("\n── 上下文窗口：每轮裁剪到最近 12 轮（bug 回归守卫）──");
+console.log("\n── 上下文窗口：每轮裁剪到最近 24 轮（bug 回归守卫）──");
 {
-  // 40 条消息（20 轮 user+assistant 交替）→ 裁剪后只剩最近 12 轮 = 24 条
+  // 80 条消息（40 轮 user+assistant 交替）→ 裁剪后只剩最近 24 轮 = 48 条
   const msgs: Array<{ role: "user" | "assistant"; content: string }> = [];
-  for (let i = 0; i < 40; i++) {
+  for (let i = 0; i < 80; i++) {
     msgs.push({ role: i % 2 === 0 ? "user" : "assistant", content: `m${i}` });
   }
-  const trimmed = trimWindow(msgs, 12);
+  const trimmed = trimWindow(msgs, 24);
   const users = trimmed.filter((m) => m.role === "user").length;
-  if (users === 12) ok("裁剪后恰好 12 轮（user 消息为界）");
-  else bad("裁剪后恰好 12 轮", `${users} 轮`);
+  if (users === 24) ok("裁剪后恰好 24 轮（user 消息为界）");
+  else bad("裁剪后恰好 24 轮", `${users} 轮`);
 
-  if (trimmed.length === 24) ok("20 轮 → 剩 24 条（12 轮 × 一问一答）");
-  else bad("20 轮 → 剩 24 条", String(trimmed.length));
+  if (trimmed.length === 48) ok("40 轮 → 剩 48 条（24 轮 × 一问一答）");
+  else bad("40 轮 → 剩 48 条", String(trimmed.length));
 
   if (trimmed[0]?.role === "user") ok("从整轮边界切（不把她的回复和你的话切散）");
   else bad("从整轮边界切", String(trimmed[0]?.role));
 
-  if (trimmed[trimmed.length - 1]?.content === "m39") ok("最新一轮完整保留在末尾");
+  if (trimmed[trimmed.length - 1]?.content === "m79") ok("最新一轮完整保留在末尾");
   else bad("最新一轮完整保留在末尾", String(trimmed[trimmed.length - 1]?.content));
 
-  // 不足 12 轮时不裁剪
-  const few = trimWindow(msgs.slice(0, 10), 12);
-  if (few.length === 10) ok("不足 12 轮时原样保留");
-  else bad("不足 12 轮时原样保留", String(few.length));
+  // 不足 24 轮时不裁剪
+  const few = trimWindow(msgs.slice(0, 10), 24);
+  if (few.length === 10) ok("不足 24 轮时原样保留");
+  else bad("不足 24 轮时原样保留", String(few.length));
 
   // 一条 user 后面跟两条她的回复：是同一轮，不能切散
   const multi = [
     { role: "user", content: "a" },
     { role: "assistant", content: "a1" },
     { role: "assistant", content: "a2" },
-    ...Array.from({ length: 24 }, (_, i) => ({
+    ...Array.from({ length: 48 }, (_, i) => ({
       role: i % 2 === 0 ? "user" : "assistant",
       content: `x${i}`,
     })),
   ];
-  const t2 = trimWindow(multi as Array<{ role: "user" | "assistant"; content: string }>, 12);
+  const t2 = trimWindow(multi as Array<{ role: "user" | "assistant"; content: string }>, 24);
   if (t2[0]?.content === "x0" && t2[1]?.content === "x1") ok("多回复轮从整轮边界切（她的连发不被拆开）");
   else bad("多回复轮从整轮边界切", JSON.stringify(t2.slice(0, 3)));
 }

@@ -120,9 +120,12 @@ const server = createServer((req, res) => {
       const parsed = JSON.parse(content);
       console.log(`[mock]   extract → ${parsed.facts.length} 条  ← ${lastUser.slice(0, 40).replace(/\n/g, " ")}`);
     } else if (system.includes("你在外面看了一圈")) {
-      // ★ 生活时刻：B 站浏览的印象压缩。返回固定印象，保持确定性。
+      // ★ 生活时刻：B 站浏览的印象压缩。返回固定印象 + 记忆（2026-12 起浏览也写记忆）。
       kind = "browse";
-      content = '[{"what":"有人在认真怀念小时候的游戏","feel":0.3,"intensity":0.4}]';
+      content = JSON.stringify({
+        impressions: [{ what: "有人在认真怀念小时候的游戏", feel: 0.3, intensity: 0.4 }],
+        memories: [{ text: "最近有款怀旧游戏视频火了", confidence: 0.5, importance: 0.4 }],
+      });
     } else if (system.includes("图片转述")) {
       // ★ 图片转述：返回固定描述，保持确定性（不消耗 chat 队列）
       kind = "vision";

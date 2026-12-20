@@ -14,6 +14,7 @@
  */
 
 import { existsSync, readFileSync, readdirSync } from "node:fs";
+import { logWarn } from "../src/log.ts";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
 
@@ -48,7 +49,8 @@ function testCorpus(): string {
   return TEST_FILES.map((f) => {
     try {
       return readFileSync(join(ROOT, f), "utf8");
-    } catch {
+    } catch (error) {
+          logWarn("check-coverage", error);
       return "";
     }
   }).join("\n");

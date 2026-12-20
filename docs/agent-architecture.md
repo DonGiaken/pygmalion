@@ -19,7 +19,7 @@
 ```
 messages = [
   { role: "system", content: 设定块 },     ← ① 她是谁、怎么说话（跨轮稳定）
-  { role: "system", content: 本轮资料块 },  ← ② 记忆/状态/倾向/余念/见闻（每轮变化）
+  { role: "system", content: 本轮资料块 },  ← ② 记忆/状态/话题/倾向/余念/见闻（每轮变化）
   { role: "user", ... },                   ← ③ 纯对话流：只有真实对话
   { role: "assistant", ... },
   ...
@@ -31,7 +31,7 @@ messages = [
 1. **对话流里只放对话。** user/assistant 消息的内容必须是双方真实说过的话，
    禁止把设定、记忆、指令混进对话消息。
 2. **设定块里只放设定。** 她是谁、说话方式、硬约束。不放本轮记忆、不放对话。
-3. **本轮资料块只放本轮。** 记忆检索结果、状态、倾向指令、余念、见闻、时间。
+3. **本轮资料块只放本轮。** 记忆检索结果、状态、当前聊天状态（话题/open loops）、倾向指令、余念、见闻、时间。
    头一行固定标注「以下资料不是对话」。
 
 ## 2. 为什么（发生过的事故）
@@ -48,9 +48,9 @@ messages = [
 | 层 | 实现 |
 |---|---|
 | 设定块 | `prompts/expression.md` + `<persona>/persona.md` + `memory/self_narrative.md` → [src/prompt.ts](../src/prompt.ts) `buildIdentityPrompt()` |
-| 本轮资料块 | 记忆检索 + 状态 + 倾向 + 余念 + 见闻 + 时间 → `buildContextPrompt()` |
+| 本轮资料块 | 记忆检索 + 状态 + 当前聊天状态/话题种子 + 倾向 + 余念 + 见闻 + 时间 → `buildContextPrompt()` |
 | 纯对话流 | `Session.messages`（只含 user/assistant 真实对话，见 [src/session.ts](../src/session.ts)） |
-| 抓包验证 | `LLM_TRACE=1`，日志 `req/chat-main` 里应看到恰好两个 system 消息 + 纯对话 |
+| 抓包验证 | 开抓包 `touch data/llm.trace.flag` → `tail -f data/llm.trace.log`，`req/chat-main` 里应看到恰好两个 system 消息 + 纯对话；关掉 `rm data/llm.trace.flag`（不用重启服务） |
 
 旧 `buildSystemPrompt()`（合并串）仅保留给单元测试做兼容断言，线上路径一律走三段式。
 

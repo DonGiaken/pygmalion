@@ -7,77 +7,73 @@
  *   links            联觉链接表（fact ↔ image 全量）
  *   dump <id>        某一条的完整向量（JSON 数组，含 meta）
  *
- * 向量存的是 float32 小端 BLOB（memories.sqlite3 的 embedding 列），
- * 维度 = 字节数 / 4（bge-m3 = 1024，Qwen3-VL-Embedding 默认维度以实测为准，
+ * 只读 SurrealDB 仓库快照，embedding 是 number[]，不自动补算或迁移。
+ * 维度 = 数组长度（bge-m3 = 1024，Qwen3-VL-Embedding 默认维度以实测为准，
  * 本地兜底 local-bigram-v1 = 384）。图像主行存图向量，概念行存文字向量。
  */
 
-import { join } from "node:path";
-import { DatabaseSync } from "node:sqlite";
-
 import { personaMemoryDir } from "../src/paths.ts";
+import { resolveDefaultPersonaId } from "../src/registry.ts";
+import { createMemoryRepository } from "../src/memory/surreal.ts";
 
-const persona = process.env["PYGMALION_PERSONA"] ?? "virgo";
-const dbPath = join(personaMemoryDir(persona), "memories.sqlite3");
-const db = new DatabaseSync(dbPath, { readOnly: true });
+const persona = process.argv.find((a) => a.startsWith("--persona="))?.slice("--persona=".length)
+  ?? resolveDefaultPersonaId() ?? "virgo";
+if (!/^[A-Za-z0-9_-]+$/.test(persona)) throw new Error("--persona 必须是合法的人格 id");
+const repository = createMemoryRepository(personaMemoryDir(persona));
+const snapshot = await repository.load().catch((error: unknown) => {
+  console.error(`[向量读取失败] ${error instanceof Error ? error.message : String(error)}\n本工具只读 SurrealDB，不会回退到历史 SQLite。`);
+  process.exit(1);
+});
+const dbPath = `SurrealDB owner=${repository.storeId} revision=${snapshot.revision}`;
 
 interface Row {
   id: string;
   kind: string;
   text: string;
-  embedding: Uint8Array | null;
-  embedding_model: string | null;
+  embedding: number[] | null;
+  embeddingModel: string | null;
   strength: number;
   importance: number;
   confidence: number;
   meta: string | null;
-  group_id: string | null;
-  created_at: number;
-  archived_at: number | null;
+  groupId: string | null;
+  createdAt: number;
+  archivedAt: number | null;
 }
 
 interface Link {
-  a_id: string;
-  b_id: string;
+  aId: string;
+  bId: string;
   strength: number;
-  access_count: number;
-  last_accessed_at: number | null;
-}
-
-function blobToVec(blob: Uint8Array): number[] {
-  const view = new DataView(blob.buffer, blob.byteOffset, blob.byteLength);
-  const out: number[] = [];
-  for (let i = 0; i < blob.byteLength / 4; i++) {
-    out.push(view.getFloat32(i * 4, true));
-  }
-  return out;
+  accessCount: number;
+  lastAccessedAt: number | null;
 }
 
 function iso(epoch: number): string {
   return new Date(epoch * 1000).toISOString();
 }
 
-const rows = db
-  .prepare(
-    "SELECT id, kind, text, embedding, embedding_model, strength, importance, " +
-      "confidence, meta, group_id, created_at, archived_at FROM memories ORDER BY created_at",
-  )
-  .all() as unknown as Row[];
-
-const links = db
-  .prepare("SELECT a_id, b_id, strength, access_count, last_accessed_at FROM memory_links")
-  .all() as unknown as Link[];
+const rows = snapshot.records.filter((r) => r.table === "memory_trace")
+  .map((r) => ({ ...r.data, id: r.id }) as unknown as Row)
+  .sort((a, b) => a.createdAt - b.createdAt);
+const links = snapshot.records.filter((r) => r.table === "memory_link")
+  .map((r) => r.data as unknown as Link);
 
 const byId = new Map(rows.map((r) => [r.id, r]));
 
-const cmd = process.argv[2] ?? "list";
-const target = process.argv[3];
+const args = process.argv.slice(2).filter((a) => !a.startsWith("--"));
+const cmd = args[0] ?? "list";
+const target = args[1];
+if (!["list", "images", "links", "dump"].includes(cmd) || (cmd === "dump" && !target)) {
+  console.error("用法: mem-vectors.ts [list|images|links|dump <id>] [--persona=ID]");
+  process.exit(1);
+}
 
 function describeLinkSide(id: string): string {
   const row = byId.get(id);
   if (!row) return `${id}（已删除）`;
   const tag = row.kind === "image" ? "图" : "事实";
-  return `${tag} · ${row.text.slice(0, 60)}${row.archived_at ? "（已归档）" : ""}`;
+  return `${tag} · ${row.text.slice(0, 60)}${row.archivedAt ? "（已归档）" : ""}`;
 }
 
 // ---------------------------------------------------------------- dump
@@ -88,20 +84,20 @@ if (cmd === "dump" && target) {
     console.error(`找不到 id=${target}`);
     process.exit(1);
   }
-  const vec = row.embedding ? blobToVec(row.embedding) : null;
+  const vec = row.embedding;
   console.log(
     JSON.stringify(
       {
         id: row.id,
         kind: row.kind,
         text: row.text,
-        model: row.embedding_model,
+        model: row.embeddingModel,
         dim: vec?.length ?? 0,
         vector: vec?.map((v) => Number(v.toFixed(6))),
         meta: row.meta ? JSON.parse(row.meta) : null,
-        groupId: row.group_id,
-        createdAt: iso(row.created_at),
-        archivedAt: row.archived_at ? iso(row.archived_at) : null,
+        groupId: row.groupId,
+        createdAt: iso(row.createdAt),
+        archivedAt: row.archivedAt ? iso(row.archivedAt) : null,
       },
       null,
       2,
@@ -117,15 +113,15 @@ if (cmd === "images") {
   console.log(`数据库：${dbPath}`);
   console.log(`图像记忆共 ${imageRows.length} 条\n`);
   for (const img of imageRows) {
-    const vec = img.embedding ? blobToVec(img.embedding) : null;
+    const vec = img.embedding;
     const meta = img.meta ? (JSON.parse(img.meta) as Record<string, unknown>) : null;
     console.log(
-      `${img.id}${img.archived_at ? " [已归档]" : ""}` +
+      `${img.id}${img.archivedAt ? " [已归档]" : ""}` +
         `\n  caption: ${img.text}` +
-        `\n  图向量: ${vec ? `有 · ${vec.length} 维 · ${img.embedding_model}` : "无（编码失败或本地兜底）"}` +
+        `\n  图向量: ${vec ? `有 · ${vec.length} 维 · ${img.embeddingModel}` : "无（编码失败或本地兜底）"}` +
         `\n  重要 ${img.importance.toFixed(2)}  置信 ${img.confidence.toFixed(2)}` +
-        `  创建 ${iso(img.created_at)}` +
-        (img.archived_at ? `  归档 ${iso(img.archived_at)}` : ""),
+        `  创建 ${iso(img.createdAt)}` +
+        (img.archivedAt ? `  归档 ${iso(img.archivedAt)}` : ""),
     );
     if (meta) {
       console.log(
@@ -134,23 +130,23 @@ if (cmd === "images") {
           ` mime=${String(meta["mime"] ?? "—")} bytes=${String(meta["bytes"] ?? "—")}`,
       );
     }
-    const concepts = rows.filter((r) => r.group_id === img.id);
+    const concepts = rows.filter((r) => r.groupId === img.id);
     if (concepts.length > 0) {
       console.log("  概念行：");
       for (const c of concepts) {
-        console.log(`    - ${c.text}${c.archived_at ? "（已归档=忘了）" : ""}`);
+        console.log(`    - ${c.text}${c.archivedAt ? "（已归档=忘了）" : ""}`);
       }
     } else {
       console.log("  概念行：无");
     }
-    const myLinks = links.filter((l) => l.a_id === img.id || l.b_id === img.id);
+    const myLinks = links.filter((l) => l.aId === img.id || l.bId === img.id);
     if (myLinks.length > 0) {
       console.log(`  联觉链接 ${myLinks.length} 条：`);
       for (const l of myLinks) {
-        const other = l.a_id === img.id ? l.b_id : l.a_id;
+        const other = l.aId === img.id ? l.bId : l.aId;
         console.log(
           `    · ${describeLinkSide(other)}  强度 ${l.strength.toFixed(3)}` +
-            `  被想起 ${l.access_count} 次`,
+            `  被想起 ${l.accessCount} 次`,
         );
       }
     }
@@ -166,9 +162,9 @@ if (cmd === "links") {
   console.log(`联觉链接共 ${links.length} 条\n`);
   for (const l of links) {
     console.log(
-      `事实 ${l.a_id}  ⇄  图 ${l.b_id}  强度 ${l.strength.toFixed(3)}  被想起 ${l.access_count} 次\n` +
-        `  事实侧: ${describeLinkSide(l.a_id)}\n` +
-        `  图侧:   ${describeLinkSide(l.b_id)}\n`,
+      `事实 ${l.aId}  ⇄  图 ${l.bId}  强度 ${l.strength.toFixed(3)}  被想起 ${l.accessCount} 次\n` +
+        `  事实侧: ${describeLinkSide(l.aId)}\n` +
+        `  图侧:   ${describeLinkSide(l.bId)}\n`,
     );
   }
   process.exit(0);
@@ -179,12 +175,12 @@ if (cmd === "links") {
 console.log(`数据库：${dbPath}`);
 console.log(`共 ${rows.length} 条记忆\n`);
 for (const row of rows) {
-  const vec = row.embedding ? blobToVec(row.embedding) : null;
+  const vec = row.embedding;
   const head = vec ? vec.slice(0, 4).map((v) => v.toFixed(4)).join(", ") : "（无向量）";
   console.log(
-    `${row.id}  [${row.kind}${row.archived_at ? "·已归档" : ""}]` +
+    `${row.id}  [${row.kind}${row.archivedAt ? "·已归档" : ""}]` +
       `\n  文本: ${row.text}` +
-      `\n  模型: ${row.embedding_model ?? "无"}  维度: ${vec?.length ?? 0}` +
+      `\n  模型: ${row.embeddingModel ?? "无"}  维度: ${vec?.length ?? 0}` +
       `  强度 ${row.strength.toFixed(2)}  重要 ${row.importance.toFixed(2)}  置信 ${row.confidence.toFixed(2)}` +
       `\n  向量前 4 个分量: [${head}]\n`,
   );

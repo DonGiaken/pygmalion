@@ -18,6 +18,7 @@
  */
 
 import { readFileSync } from "node:fs";
+import { logWarn } from "../src/log.ts";
 
 import { chat, readLlmConfig } from "../src/llm.ts";
 import { buildMiraProfile, generateAsMira } from "../src/mira.ts";
@@ -31,7 +32,7 @@ function load(path: string): { user: string[]; agent: string[] } {
   for (const line of readFileSync(path, "utf8").split("\n")) {
     if (!line.trim()) continue;
     let obj: Json;
-    try { obj = JSON.parse(line) as Json; } catch { continue; }
+    try { obj = JSON.parse(line) as Json; } catch (error) { logWarn("mira-eval", error); continue; }
     const data = obj["data"] as Json | undefined;
     const grab = (c: unknown) =>
       Array.isArray(c) ? c.map((p) => String((p as Json)["text"] ?? "")).join("").trim() : "";
@@ -102,7 +103,7 @@ async function main(): Promise<void> {
   const N = nArg ? Number(nArg.split("=")[1]) : 10;
   if (!path) { console.error("用法: mira-eval.ts <sessions.jsonl> [--n=10]"); process.exitCode = 1; return; }
 
-  const { user, agent } = load(path);
+  const { user } = load(path);
   if (user.length < 30) { console.error(`用户样本不足：${user.length}`); process.exitCode = 1; return; }
 
   const mid = Math.floor(user.length / 2);

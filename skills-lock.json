@@ -1,0 +1,75 @@
+{
+  "skills": {
+    "surrealdb-agent-memory-docs": {
+      "commit": "23ee384011cc9653a7b4b3db7a1fdb63e1071c3d",
+      "computedHash": "90ea57f681d41c3c4fd7db96446699ac93be56264f4e6c35a1471cd218b6128e",
+      "skillPath": "skills/surrealdb-agent-memory-docs/SKILL.md",
+      "source": "surrealdb/agent-skills",
+      "sourceType": "github"
+    },
+    "surrealdb-cli": {
+      "commit": "23ee384011cc9653a7b4b3db7a1fdb63e1071c3d",
+      "computedHash": "b87906f3dc30899813aa3d6cb0cf07f0daae6eb6fd341c6e2b1334c9420bd4da",
+      "skillPath": "skills/surrealdb-cli/SKILL.md",
+      "source": "surrealdb/agent-skills",
+      "sourceType": "github"
+    },
+    "surrealdb-docs": {
+      "commit": "23ee384011cc9653a7b4b3db7a1fdb63e1071c3d",
+      "computedHash": "63d4d538c3852235d0565a1f81f1d1834bea1b674153d51ebba3af39f7c0be09",
+      "skillPath": "skills/surrealdb-docs/SKILL.md",
+      "source": "surrealdb/agent-skills",
+      "sourceType": "github"
+    },
+    "surrealdb-js": {
+      "commit": "23ee384011cc9653a7b4b3db7a1fdb63e1071c3d",
+      "computedHash": "b33196795b6f0d65f1fef1e52c28454725bcb9a0bc1d7ee32266a8f05ca4a2ad",
+      "skillPath": "skills/surrealdb-js/SKILL.md",
+      "source": "surrealdb/agent-skills",
+      "sourceType": "github"
+    },
+    "surrealdb-python": {
+      "commit": "23ee384011cc9653a7b4b3db7a1fdb63e1071c3d",
+      "computedHash": "346033ad82a6dfc0e0efe305c048d2c8a298201e0f697d867f9b2e3ca743e566",
+      "skillPath": "skills/surrealdb-python/SKILL.md",
+      "source": "surrealdb/agent-skills",
+      "sourceType": "github"
+    },
+    "surrealdb-vector": {
+      "commit": "23ee384011cc9653a7b4b3db7a1fdb63e1071c3d",
+      "computedHash": "3e6dc3bdffcfeb4184eae23356969356015a4845d92980814071d97b86597ef0",
+      "skillPath": "skills/surrealdb-vector/SKILL.md",
+      "source": "surrealdb/agent-skills",
+      "sourceType": "github"
+    },
+    "surrealkit": {
+      "commit": "23ee384011cc9653a7b4b3db7a1fdb63e1071c3d",
+      "computedHash": "4b220df31876d64c937e57f4a85770fb61518538915fe93dd6df08a75b1aaac5",
+      "skillPath": "skills/surrealkit/SKILL.md",
+      "source": "surrealdb/agent-skills",
+      "sourceType": "github"
+    },
+    "surrealql": {
+      "commit": "23ee384011cc9653a7b4b3db7a1fdb63e1071c3d",
+      "computedHash": "75e2cd53486acf9e9532a22bcebd494d5a5f4582e8dc946ee153cb7265ec79f7",
+      "skillPath": "skills/surrealql/SKILL.md",
+      "source": "surrealdb/agent-skills",
+      "sourceType": "github"
+    },
+    "surrealql-functions": {
+      "commit": "23ee384011cc9653a7b4b3db7a1fdb63e1071c3d",
+      "computedHash": "2991981064606f34980b34a3a0354ebdb782a280f45bf71bd2fe82379b443766",
+      "skillPath": "skills/surrealql-functions/SKILL.md",
+      "source": "surrealdb/agent-skills",
+      "sourceType": "github"
+    },
+    "surrealql-performance": {
+      "commit": "23ee384011cc9653a7b4b3db7a1fdb63e1071c3d",
+      "computedHash": "535c912b2f63eed4300dc6c1c569bd12d1adbb22aa74ce97a68bb99b361b6f05",
+      "skillPath": "skills/surrealql-performance/SKILL.md",
+      "source": "surrealdb/agent-skills",
+      "sourceType": "github"
+    }
+  },
+  "version": 2
+}

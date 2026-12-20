@@ -176,6 +176,42 @@ export class ChatLog {
     };
   }
 
+  listParticipants(): Participant[] {
+    const rows = this.db
+      .prepare("SELECT id, handle, display_name, kind FROM participants ORDER BY created_at, id")
+      .all() as Array<{ id: string; handle: string; display_name: string | null; kind: string }>;
+    return rows.map((r) => ({
+      id: r.id,
+      handle: r.handle,
+      displayName: r.display_name,
+      kind: r.kind as ParticipantKind,
+    }));
+  }
+
+  addMember(conversationId: string, participantId: string): void {
+    this.db
+      .prepare(
+        "INSERT OR IGNORE INTO conversation_members (conversation_id, participant_id, joined_at) VALUES (?, ?, ?)",
+      )
+      .run(conversationId, participantId, Date.now());
+  }
+
+  listMembers(conversationId: string): Participant[] {
+    const rows = this.db
+      .prepare(
+        `SELECT p.id, p.handle, p.display_name, p.kind
+         FROM participants p JOIN conversation_members m ON m.participant_id = p.id
+         WHERE m.conversation_id = ? ORDER BY m.joined_at, p.id`,
+      )
+      .all(conversationId) as Array<{ id: string; handle: string; display_name: string | null; kind: string }>;
+    return rows.map((r) => ({
+      id: r.id,
+      handle: r.handle,
+      displayName: r.display_name,
+      kind: r.kind as ParticipantKind,
+    }));
+  }
+
   // ------------------------------------------------------------ 会话
 
   createConversation(input: {

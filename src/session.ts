@@ -7,30 +7,51 @@
  * 这里集中了：
  *   - 人格 / 记忆 / 情绪状态的加载与保存
  *   - 每轮的表达采样与 prompt 组装
- *   - 记忆抽取的后台调度
+ *   - 原始对话记忆及可选强度评分的后台调度
  *   - 主动搭话的判断
  */
 
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { randomUUID } from "node:crypto";
+import { logError, logWarn } from "./log.ts";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { basename, join } from "node:path";
 
 import { replyDelayMs } from "./timing.ts";
 import { chatlogPath } from "./paths.ts";
 import { RECALL_TOOL, runRecall } from "./recall.ts";
+import { SEARCH_TOOL, TIME_TOOL, runSearch, runTime } from "./tools.ts";
 import { ChatLog, type Message } from "./chatlog/index.ts";
 
 import {
   applyAgentTurn,
-  applyDecay,
   applyFactStatus,
+  applyGlobalDecay,
   applyIgnoredOutreach,
   applyMoodDelta,
+  applyRelationDecay,
   applyUserTurn,
+  composeAffect,
+  defaultAffect,
+  defaultRelationState,
   intimacyCeiling,
   loadAffect,
+  loadGlobalAffect,
   saveAffect,
+  saveGlobalAffect,
   shouldReachOut,
+  splitAffect,
 } from "./affect.ts";
+import {
+  bindAccount,
+  contactForParticipant,
+  ensureAvatarContact,
+  ensureHostContact,
+  getContact,
+  getHostContact,
+  loadRelationState,
+  saveRelationState,
+  type ContactRole,
+} from "./contacts.ts";
 import {
   aggregateMoodDelta,
   describeImpressions,
@@ -40,7 +61,8 @@ import { Extractor, generateSelfNarrative } from "./extract.ts";
 import {
   applyModifiers,
   computeSignals,
-  loadBehavior,
+  isSilenceReply,
+  loadBehaviorForPersona,
   memoryMultipliers,
   renderDirective,
   sampleTurn,
@@ -52,38 +74,52 @@ import {
   addThought,
   consumeThought,
   dueThoughts,
-  loadMind,
+  loadMindForConversation,
   sampleThoughtDelay,
-  saveMind,
+  saveMindForConversation,
   tickMind,
   type Mind,
 } from "./mind.ts";
-import { MemoryStore } from "./memory.ts";
-import { PROJECT_ROOT, personaDir, personaMemoryDir } from "./paths.ts";
+import { MemoryStore, type MemoryWriteContext } from "./memory.ts";
+import {
+  activatePausedTopicForCue,
+  activeTopicQuery,
+  applyChatStateUpdate,
+  carryIntoVirgoState,
+  effectiveLengthBias,
+  loadChatState,
+  loadVirgoState,
+  saveChatState,
+  saveVirgoState,
+  takeTopicSeeds,
+  tickChatState,
+  tickVirgoState,
+  type ChatState,
+  type VirgoState,
+} from "./chat-state.ts";
+import { conversationMemoryContext, rememberChatMessage, type ChatMemoryInput } from "./conversation-memory.ts";
+import { PROJECT_ROOT, personaMemoryDir } from "./paths.ts";
 import {
   buildContextPrompt,
   buildIdentityPrompt,
   loadExpressionBaseline,
   loadPersona,
+  nowLine,
+  pureTimeAnswer,
   type LoadedPersona,
+  type MemorySelection,
 } from "./prompt.ts";
 import { rngFromEnv } from "./rng.ts";
 import { describeEnergy, energyAt } from "./state.ts";
 import type { Affect } from "./types.ts";
 
-/** 启动时回灌多少轮历史对话；也是上下文窗口的固定大小（见 CONTEXT_WINDOW_ROUNDS） */
-const HISTORY_REPLAY = 12;
-
 /**
  * 上下文窗口：她真正看得到的最近轮数（以 user 消息为界）。
  *
- * ★ 必须和 prompt.ts 里写的「你只看得到最近 12 轮」一致。
- *   原来是只在启动时回灌 12 轮、之后只 push 不裁剪 —— 服务跑得越久，
- *   实际喂给模型的窗口越长，而她被明确告知自己只有 12 轮：
- *   在"被告知看不到"的内容里做判断会抑制 recall，token 成本也无上限增长。
- *   现在每轮裁剪，窗口恒定。
+ * ★ 必须和 prompt.ts 里写的「你只看得到最近 N 轮」一致（N 来自 recentTurns）。
+ *   窗口从聊天库按 conversationId 读取，每轮裁剪，恒定不变。2026-12 起扩到 24 轮。
  */
-const CONTEXT_WINDOW_ROUNDS = HISTORY_REPLAY;
+const CONTEXT_WINDOW_ROUNDS = 24;
 
 /**
  * 把对话窗口裁剪到最近 maxRounds 轮（以 user 消息为界）。
@@ -111,6 +147,18 @@ export function trimWindow(messages: ChatMessage[], maxRounds: number): ChatMess
 
 /** 每多少轮用户发言重算一次她的自我描述（网页版不会"退出"，所以不能只靠 shutdown） */
 const NARRATIVE_EVERY_TURNS = 10;
+
+interface RespondOptions {
+  messageId?: string | null;
+  logUserMessage?: boolean;
+  /** 这一条用户消息入聊天库的时间戳；recall 只翻比它更早的记录 */
+  recallBeforeAt?: number;
+  /**
+   * Legacy image caller compatibility. Raw chat persistence always uses the durable
+   * message content; this field cannot suppress a greeting, question or image message.
+   */
+  extractInput?: string;
+}
 
 /**
  * 把模型输出切成多条消息。
@@ -225,6 +273,12 @@ export interface SessionState {
 
 export class Session {
   personaId: string;
+  /** 这个会话属于哪个像、哪个联系人；多联系人隔离的根。 */
+  avatarId: string;
+  contactId: string;
+  contactRole: ContactRole;
+  /** 给提示词/抽取用的当前联系人称呼：host 用「他」，guest 用显示名。 */
+  contactLabel: string;
   persona: LoadedPersona;
   baseline: string;
   memory: MemoryStore;
@@ -235,7 +289,7 @@ export class Session {
 
   private extractor: Extractor;
   private rng: () => number;
-  /** 送给模型的对话上下文（内存态，与 memory.history 分开） */
+  /** 送给模型的对话上下文（内存态窗口，启动时从聊天库回灌） */
   private messages: ChatMessage[];
   private proactiveSent = false;
   private userEngaged = false;
@@ -258,6 +312,10 @@ export class Session {
   afterthoughtStats = { attempts: 0, valid: 0, discarded: 0 };
   /** 余念：没当场说出来的后续想法 */
   private mind: Mind;
+  /** 当前会话的短期工作状态（话题 / 未接上的线索 / 语气 / 长度倾向） */
+  private chatState: ChatState;
+  /** Virgo 自己的短期状态（跨会话，会衰减回基准） */
+  private virgoState: VirgoState;
 
   /** 聊天记录库（注入才有"翻记录"能力；为 null 时她只能看窗口） */
   private chatlog: ChatLog | null = null;
@@ -265,6 +323,21 @@ export class Session {
   private participantNames = new Map<string, string>();
   private selfParticipantId: string | null = null;
   private userParticipantId: string | null = null;
+  /** 发送层已保存、尚未轮到 respond 的消息；按真实记录 id 复用，不再双写。 */
+  private pendingUserMessages = new Map<string, Message>();
+  /** Source identity when chat logging is disabled/unavailable; reused by the matching respond. */
+  private pendingLocalUserInputs = new Map<string, ChatMemoryInput>();
+  /** 后台记忆抽取等写回必须被 flush/shutdown 等到。 */
+  private pendingTasks = new Set<Promise<void>>();
+  private initialization: Promise<void> | null = null;
+  private memoryWriteFailure: Error | null = null;
+  /** 旧的无 scope 记忆只允许 host 的当前会话兼容；guest 永远关闭。 */
+  private includeLegacyMemory = false;
+  /**
+   * 群聊会话：一个群共享一个窗口/记忆 scope，但每收到一条消息都要把
+   * contactId / userParticipantId / 关系切到当前发言者。
+   */
+  private groupConversation = false;
 
   constructor(
     personaId: string,
@@ -275,7 +348,20 @@ export class Session {
       selfParticipantId: string;
       userParticipantId: string;
       participantNames: Map<string, string>;
+      /** 当前像 / 联系人；缺省时按默认像 + host 处理。 */
+      avatarId?: string;
+      contactId?: string;
+      /** 仅 host 的旧记录兼容；guest 不应打开。 */
+      includeLegacyMemory?: boolean;
+      /** 群聊：不把当前发言者绑定到该群的 avatar_contacts（那是 1:1 映射）。 */
+      groupConversation?: boolean;
     },
+    /**
+     * 记忆目录覆盖 —— 「像」用：
+     * 同一个像里切换人格时，记忆目录指向像的记忆宿主（像 id），
+     * 于是记忆/状态/聊天历史连贯，只有"她是谁"换了。
+     */
+    memoryDirOverride?: string,
   ) {
     this.personaId = personaId;
     this.llm = llm;
@@ -287,51 +373,211 @@ export class Session {
       this.selfParticipantId = chatlogOptions.selfParticipantId;
       this.userParticipantId = chatlogOptions.userParticipantId;
       this.participantNames = chatlogOptions.participantNames;
+      this.groupConversation = chatlogOptions.groupConversation === true;
     } else if (process.env["PYGMALION_NO_CHATLOG"] !== "1") {
       // ★ 没显式注入时，默认也写聊天库。
       //   否则命令行聊过的话永远不出现在界面里 ——
       //   "聊天工具中显示以往所有记录"就漏了一半。
       try {
         this.attachDefaultChatLog(personaId);
-      } catch {
+      } catch (error) {
+        logWarn("session/attachDefaultChatLog", error);
         /* 打不开就算了，不能因为记录功能拖垮对话 */
       }
     }
+    // 身份：一个像 + 一个联系人。默认是 host；guest 必须由调用方显式指定。
+    this.avatarId = chatlogOptions?.avatarId
+      ?? (memoryDirOverride ? basename(memoryDirOverride) : personaId);
+    const requestedContactId = chatlogOptions?.contactId;
+    let contact = requestedContactId
+      ? (requestedContactId === "host" ? (getHostContact() ?? getContact(requestedContactId)) : getContact(requestedContactId))
+      : getHostContact();
+    if (!contact) {
+      if (requestedContactId && requestedContactId !== "host") {
+        throw new Error(`没有这个联系人：${requestedContactId}`);
+      }
+      contact = ensureHostContact({
+        participantId: this.userParticipantId ?? "",
+        displayName: this.userParticipantId
+          ? (this.participantNames.get(this.userParticipantId) ?? "你")
+          : "你",
+      });
+    }
+    this.contactId = contact.id;
+    this.contactRole = contact.role;
+    this.contactLabel = contact.role === "host" ? "他" : (contact.displayName.trim() || "对方");
+
+    // 账号归属要明确；已有绑定不覆盖，避免把 root/guest 静默合并。
+    if (this.userParticipantId) {
+      const mapped = contactForParticipant(this.userParticipantId);
+      if (!mapped) bindAccount(this.userParticipantId, contact.id, "web");
+      else if (mapped.id !== contact.id) {
+        throw new Error(`账号已绑定给另一个联系人：${this.userParticipantId}`);
+      }
+    }
+    if (this.chatlog && this.chatlogConversationId && !this.groupConversation) {
+      ensureAvatarContact(this.avatarId, this.contactId, this.chatlogConversationId);
+    }
+
+    // 旧记录没有 scope，是单联系人时期的事实；只有 host 当前会话可以兼容。
+    const singleContact = this.chatlog === null || (
+      this.participantNames.size === 2 &&
+      this.selfParticipantId !== this.userParticipantId &&
+      this.participantNames.has(this.selfParticipantId ?? "") &&
+      this.participantNames.has(this.userParticipantId ?? "")
+    );
+    this.includeLegacyMemory = !this.groupConversation && singleContact && this.contactRole === "host"
+      && (chatlogOptions?.includeLegacyMemory ?? true);
     this.baseline = loadExpressionBaseline();
 
-    this.memoryDir = personaMemoryDir(personaId);
+    this.memoryDir = memoryDirOverride ?? personaMemoryDir(personaId);
     mkdirSync(this.memoryDir, { recursive: true });
 
     this.memory = new MemoryStore(this.memoryDir);
-    this.memory.load();
 
     const now = new Date();
-    this.affect = applyDecay(
-      loadAffect(
-        join(this.memoryDir, "affect.json"),
-        this.persona.config.moodBaseline ?? 0.1,
-      ),
-      now,
-    );
-    this.archived = this.memory.applyForgetting(now);
+    this.affect = defaultAffect(this.persona.config.moodBaseline ?? 0.1, now);
+    this.migrateLegacyAffect();
+    this.refreshAffectFromStorage(now);
+    this.archived = 0;
 
-    this.behavior = loadBehavior(personaDir(personaId));
+    this.behavior = loadBehaviorForPersona(personaId);
     // ★ 外部见闻：只在会话开始时施加一次极小的情绪偏移。
     //   每轮都施加会累积，那就不是"轻轻影响"了。
     //   spec §2.2：外部互动只能写 state，永远不写 identity / facts。
     const impressions = loadImpressions(this.memoryDir);
     if (impressions.length > 0) {
       const delta = aggregateMoodDelta(impressions, now);
-      if (delta !== 0) this.affect = applyMoodDelta(this.affect, delta);
+      if (delta !== 0) {
+        this.affect = applyMoodDelta(this.affect, delta);
+        this.save();
+      }
     }
-    this.mind = tickMind(loadMind(this.memoryDir), now);
-    saveMind(this.memoryDir, this.mind);
+    this.mind = loadMindForConversation(this.memoryDir, this.stateConversationId(), now, {
+      legacyFallback: this.contactRole === "host",
+    });
+    this.saveMindCache();
+    this.chatState = loadChatState(this.memoryDir, this.stateConversationId(), now);
+    this.virgoState = loadVirgoState(this.memoryDir, now);
     this.extractor = new Extractor(llm);
     this.rng = rngFromEnv();
-    this.messages = this.memory.recentTurns(HISTORY_REPLAY).map((turn) => ({
-      role: turn.role === "user" ? ("user" as const) : ("assistant" as const),
-      content: turn.content,
-    }));
+    this.messages = [];
+  }
+
+  /**
+   * 群聊里切换当前发言者：要保留上一个发言者的关系状态，再用新发言者的
+   * 关系/聊天账号继续同一份群窗口。窗口和记忆 scope 不变。
+   */
+  setGroupSpeaker(input: {
+    contactId: string;
+    userParticipantId: string;
+    label: string;
+    participantNames?: Map<string, string>;
+  }): void {
+    if (!this.groupConversation) {
+      throw new Error("只有群聊会话可以切换发言者");
+    }
+    this.save();
+    const contact = getContact(input.contactId);
+    if (!contact) throw new Error(`没有这个联系人：${input.contactId}`);
+    this.contactId = contact.id;
+    this.contactRole = contact.role;
+    this.contactLabel = input.label || (contact.role === "host" ? "他" : contact.displayName) || "群成员";
+    this.userParticipantId = input.userParticipantId;
+    if (input.participantNames) this.participantNames = input.participantNames;
+    this.refreshAffectFromStorage(this.clock());
+  }
+
+  /** 所有入口先等待权威快照；初始化失败不伪装成空记忆。 */
+  ready(): Promise<void> {
+    if (this.initialization) return this.initialization;
+    const init = (async () => {
+      await this.memory.load();
+      this.archived = await this.memory.applyForgetting(this.clock());
+      this.messages = this.recentWindowFromChatlog();
+    })();
+    this.initialization = init;
+    // 初始化失败不要永久缓存 rejected promise，允许后续请求在数据库恢复后重试。
+    init.catch((error: unknown) => {
+      logError("session/init", error);
+      if (this.initialization === init) this.initialization = null;
+    });
+    return init;
+  }
+
+  /**
+   * 从聊天库载入当前会话的最近窗口。
+   *
+   * 聊天库是原始对话的唯一持久源；长期记忆只负责语义回忆。
+   * 按 conversationId 取，所以不同联系人/房间的窗口不会互相串。
+   * 历史文件（history.jsonl）不再读取。
+   */
+  private recentWindowFromChatlog(): ChatMessage[] {
+    if (!this.chatlog || !this.chatlogConversationId) return [];
+    const collected: Message[] = [];
+    let before: number | undefined;
+    let beforeSeq: number | undefined;
+    // 每页 200 条；只为了凑够最近 24 个用户轮次，正常会话一页就够。
+    for (let pageNo = 0; pageNo < 50; pageNo++) {
+      const page = this.chatlog.listMessages({
+        conversationId: this.chatlogConversationId,
+        limit: 200,
+        ...(before === undefined ? {} : { before, beforeSeq }),
+      });
+      if (page.length === 0) break;
+      collected.unshift(...page);
+      const rounds = collected
+        .filter((message) => this.isWindowMessage(message))
+        .filter((message) => message.senderId !== this.selfParticipantId).length;
+      if (rounds > CONTEXT_WINDOW_ROUNDS) break;
+      if (page.length < 200) break;
+      const first = page[0]!;
+      before = first.createdAt;
+      beforeSeq = first.seq;
+    }
+    const window = collected
+      .filter((message) => this.isWindowMessage(message))
+      .map((message) => ({
+        role: message.senderId === this.selfParticipantId ? ("assistant" as const) : ("user" as const),
+        content: this.windowContent(message),
+      }));
+    return trimWindow(window, CONTEXT_WINDOW_ROUNDS);
+  }
+
+  private isWindowMessage(message: Message): boolean {
+    return message.type === "text" || message.type === "image";
+  }
+
+  /**
+   * 聊天库里的图片消息只存附件路径；给模型的窗口必须还是她当时看到的文字。
+   * 图像存储保持原样（文件 + 记忆表征），这里只按 messageId 找回 caption。
+   */
+  private windowContent(message: Message): string {
+    if (message.type !== "image") {
+      if (!this.groupConversation) return message.content;
+      const name = this.speakerName(message);
+      return `${name}：${message.content}`;
+    }
+    const isSelf = message.senderId === this.selfParticipantId;
+    const options = { scopeId: this.memoryScopeId, includeLegacy: this.includeLegacyMemory };
+    const imageId = this.memory.findImageByMessageId(message.id, options);
+    const caption = imageId
+      ? this.memory.recallImage(imageId, options).main?.text?.replace(/^他给我看过一张照片[，,]\s*/, "") ?? null
+      : null;
+    if (isSelf) return caption ? `（你发了一张图片：${caption}）` : "（你发了一张图片）";
+    const from = this.groupConversation
+      ? this.speakerName(message)
+      : (this.contactLabel || "他");
+    return caption
+      ? `（${from}发来一张图片，你看到的是：${caption}）`
+      : `（${from}发来一张图片，但你没能看清里面是什么）`;
+  }
+
+  private speakerName(message: Message): string {
+    return this.participantNames.get(message.senderId)
+      ?? (message.senderId === this.userParticipantId
+        ? this.contactLabel
+        : (this.groupConversation ? "群成员" : "他"));
   }
 
   // ------------------------------------------------------------ 查询
@@ -350,6 +596,73 @@ export class Session {
     return pinned ? new Date(pinned) : new Date();
   }
 
+  /** 会话状态按 conversationId 隔离；没有聊天库的本地会话用 local。 */
+  private stateConversationId(): string {
+    return this.chatlogConversationId ?? "local";
+  }
+
+  private saveMindCache(): void {
+    saveMindForConversation(this.memoryDir, this.stateConversationId(), this.mind);
+  }
+
+  /**
+   * 旧 affect.json 是单联系人时代的完整状态。
+   * 第一次遇到时把关系字段归给 host，文件只保留全局 mood；幂等。
+   */
+  private migrateLegacyAffect(): void {
+    const path = join(this.memoryDir, "affect.json");
+    if (!existsSync(path)) return;
+    let raw: Record<string, unknown>;
+    try {
+      const parsed = JSON.parse(readFileSync(path, "utf8")) as unknown;
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
+      raw = parsed as Record<string, unknown>;
+    } catch (error) {
+      logWarn("session/migrateLegacyAffect", error);
+      return;
+    }
+    const legacy = ["intimacy", "withdrawal", "lastUserAt", "lastAgentAt", "unansweredOutreach", "ended", "cares"]
+      .some((key) => key in raw);
+    if (!legacy) return;
+    const full = loadAffect(path, this.persona.config.moodBaseline ?? 0.1);
+    const { global, relation } = splitAffect(full);
+    const host = getHostContact();
+    if (host && !loadRelationState(this.avatarId, host.id)) {
+      saveRelationState(this.avatarId, host.id, relation);
+    }
+    saveGlobalAffect(path, global);
+  }
+
+  /** 从持久层取最新的全局状态 + 当前关系；各自按自己的时间衰减。 */
+  private refreshAffectFromStorage(now: Date): void {
+    if (!this.avatarId || !this.contactId) return;
+    const baseline = this.persona.config.moodBaseline ?? 0.1;
+    const global = applyGlobalDecay(loadGlobalAffect(join(this.memoryDir, "affect.json"), baseline), now);
+    const stored = loadRelationState(this.avatarId, this.contactId);
+    const relation = applyRelationDecay(
+      stored ? { ...defaultRelationState(now), ...stored } : defaultRelationState(now),
+      now,
+    );
+    this.affect = composeAffect(global, relation);
+  }
+
+  private saveChatStateCache(): void {
+    saveChatState(this.memoryDir, this.chatState);
+  }
+
+  private saveVirgoStateCache(): void {
+    saveVirgoState(this.memoryDir, this.virgoState);
+  }
+
+  /** 缓存是 short-lived 的：失败只记账，不影响长期记忆的失败语义。 */
+  private trackEphemeral(task: Promise<unknown>): void {
+    const tracked = task.then(() => {}, (error) => {
+      traceEvent("chat-state-failed", { message: String(error) });
+    });
+    this.pendingTasks.add(tracked);
+    void tracked.then(() => this.pendingTasks.delete(tracked));
+  }
+
   energyNow(): number {
     const config = this.persona.config;
     return energyAt(this.clock(), config.chronotype, config.chronotypeDrift);
@@ -361,11 +674,12 @@ export class Session {
 
   /** 最近若干轮对话（供照见逻辑取"你最近说的话"） */
   recentTurns(n: number) {
-    return this.memory.recentTurns(n);
+    return this.messages.slice(-n);
   }
 
   stateSummary(): SessionState {
     const config = this.persona.config;
+    this.refreshAffectFromStorage(this.clock());
     const energy = this.energyNow();
     return {
       personaId: this.personaId,
@@ -389,29 +703,26 @@ export class Session {
     text: string;
     confidence: number;
     importance: number;
+    source: string;
   }> {
-    return this.memory.topByImportance(50).map((fact) => ({
+    // ★ 面板要能看到全部记忆（含浏览见闻），单独列出 source 便于区分
+    return this.memory.topByImportance(50, ["user", "inference", "browse"], {
+      scopeId: this.memoryScopeId,
+      includeLegacy: this.includeLegacyMemory,
+    }).map((fact) => ({
       id: fact.id,
       text: fact.text,
       confidence: fact.confidence,
       importance: fact.importance,
+      source: fact.source,
     }));
   }
 
   /** 纠正她记错的东西 */
-  forget(id: string): boolean {
+  async forget(id: string): Promise<boolean> {
+    await this.ready();
+    await this.memory.refresh();
     return this.memory.forget(id);
-  }
-
-  /**
-   * 最近几轮她自己消息的平均字数，用于"热络度"。
-   * 让长度有惯性的另一半：聊开了会连着长。
-   */
-  private recentAvgChars(): number {
-    const recent = this.messages.filter((m) => m.role === "assistant").slice(-4);
-    if (recent.length === 0) return 20;
-    const total = recent.reduce((sum, m) => sum + m.content.length, 0);
-    return total / recent.length;
   }
 
   /** 她最近连续问了几轮 —— 防止连珠炮（见 src/expression.ts） */
@@ -428,15 +739,225 @@ export class Session {
 
   // ------------------------------------------------------------ 抽取
 
+  private get memoryScopeId(): string {
+    return `${this.personaId}:${this.chatlogConversationId ?? "local"}`;
+  }
+
+  /** 保存/复用原始消息身份，所有重试共享同一 evidence / episode。 */
+  private userMemoryInput(
+    text: string,
+    options: { messageId?: string | null; logUserMessage?: boolean; recallBeforeAt?: number },
+    now: Date,
+  ): ChatMemoryInput {
+    const localInputs = this.pendingLocalUserInputs ??= new Map();
+    const localInput = options.messageId ? localInputs.get(options.messageId) :
+      [...localInputs.values()].find((input) => input.text === text &&
+        (options.recallBeforeAt === undefined || input.createdAt === options.recallBeforeAt));
+    if (localInput) {
+      localInputs.delete(localInput.id);
+      return localInput;
+    }
+    let message: Message | null = null;
+    if (options.messageId) {
+      message = this.pendingUserMessages.get(options.messageId) ?? null;
+      if (!message && this.chatlog) {
+        try {
+          message = this.chatlog.getMessage(options.messageId);
+        } catch (error) {
+          logWarn("session/getMessage", error);
+          /* 记录库故障时仍保留本轮稳定 id，但不伪造已持久化的 sourceRef。 */
+        }
+      }
+    } else if (options.logUserMessage === false) {
+      // 老发送层可能没传服务端生成的 id；只复用已排队的真实消息。
+      message = [...this.pendingUserMessages.values()].find((m) =>
+        m.content === text && (options.recallBeforeAt === undefined || m.createdAt === options.recallBeforeAt),
+      ) ?? null;
+    }
+    if (message && (message.conversationId !== this.chatlogConversationId || message.senderId !== this.userParticipantId)) {
+      message = null;
+    }
+    if (!message && options.logUserMessage !== false) {
+      message = this.logToChatLog(text, true, options.messageId ?? randomUUID());
+    }
+    if (message) this.pendingUserMessages.delete(message.id);
+    const messageId = message?.id ?? options.messageId ?? randomUUID();
+    return {
+      id: messageId, conversationId: message?.conversationId ?? this.chatlogConversationId ?? "local",
+      senderId: message?.senderId ?? this.userParticipantId ?? "local-user",
+      observerId: this.personaId, role: "user", text: message?.content ?? text,
+      createdAt: message?.createdAt ?? options.recallBeforeAt ?? now.getTime(),
+    };
+  }
+
+  private async rememberInput(input: ChatMemoryInput): Promise<void> {
+    await this.ready();
+    await this.memory.refresh();
+    const result = await rememberChatMessage(this.memory, this.extractor, input);
+    if (result.ratingFailed) traceEvent("memory-rating-failed", { messageId: input.id });
+    if (result.created && input.role === "user") {
+      this.affect = applyFactStatus(this.affect, [result.fact], new Date(input.createdAt));
+      if (result.moodDelta !== 0) this.affect = applyMoodDelta(this.affect, result.moodDelta);
+      this.save();
+    }
+  }
+
+  /** 这轮真正出现在提示词里的语义事实（不把原文消息和浏览见闻当"已回想的事实"）。 */
+  private recalledForModule(selection: MemorySelection): Array<{ id: string; text: string }> {
+    const selected = new Set([...selection.directIds, ...selection.associatedIds]);
+    return this.memory.facts
+      .filter((fact) =>
+        selected.has(fact.id) &&
+        fact.kind === "fact" &&
+        fact.source !== "browse" &&
+        (fact.binding?.representation === "semantic" || !fact.binding))
+      .slice(0, 12)
+      .map((fact) => ({ id: fact.id, text: fact.text }));
+  }
+
+  /**
+   * 从用户这句话提炼事实 —— **在回想之后**才写入。
+   *
+   * ★ 顺序是刻意的（人类作者要求）：
+   *   先检索旧记忆并注入本轮提示词，再把这一轮提炼出的新事实写回。
+   *   这样新事实不会立刻挤进同一轮的回忆，也不会自己引用自己。
+   *   传入的 recalled 只用于判断"用户是否明确说某件旧事已经结束"。
+   *   模型调用失败只是"这轮没提炼出东西"；数据库写入失败仍会由 flush 暴露。
+   */
+  private async extractFactsAfterRecall(
+    input: ChatMemoryInput,
+    context: MemoryWriteContext,
+    selection: MemorySelection,
+  ): Promise<void> {
+    if (input.role !== "user") return;
+    const recalled = this.recalledForModule(selection);
+
+    const result = await this.extractor.extractFacts({
+      text: input.text,
+      occurredAt: new Date(input.createdAt),
+      recalled,
+      subject: this.contactLabel,
+    });
+    if (result.facts.length === 0 && result.invalidates.length === 0) return;
+
+    // 只允许结束这轮真的回忆起来、且属于当前会话的旧事实。
+    const known = new Set(recalled.map((fact) => fact.id));
+    const invalidates = result.invalidates.filter((item) => known.has(item.id));
+    const occurredSec = Math.floor(input.createdAt / 1000);
+    // 事实的发生时间 = 他说这句话的时间，不是提炼完成的时间。
+    const facts = result.facts.map((fact) => ({
+      ...fact,
+      createdAt: occurredSec,
+      updatedAt: occurredSec,
+    }));
+
+    if (facts.length > 0) {
+      await this.memory.addFacts(facts, { ...context, representation: "semantic" });
+    }
+    if (invalidates.length > 0) {
+      const closed = await this.memory.closeFacts(invalidates, context);
+      traceEvent("facts-closed", { closed });
+    }
+    traceEvent("facts-extracted", {
+      facts: facts.length,
+      invalidates: invalidates.length,
+      recalled: recalled.length,
+    });
+  }
+
+  /**
+   * 回复之后更新当前聊天状态：话题、open loops、短期语气/长度、新话题种子。
+   *
+   * 这是缓存，不是长期记忆；失败/格式不对时保留旧状态，只刷新时间戳。
+   * 全局 VirgoState 只接收"这次会话留下的整体倾向"，不接收话题内容。
+   */
+  private async updateChatStateAfterTurn(input: {
+    userText: string;
+    assistantText: string;
+    userAt: Date;
+    agentAt: Date | null;
+    memorySelection: MemorySelection;
+    thoughts: readonly string[];
+    now: Date;
+  }): Promise<void> {
+    const recalled = this.recalledForModule(input.memorySelection);
+    const raw = await this.extractor.updateChatState({
+      now: input.now,
+      conversationId: this.stateConversationId(),
+      previous: this.chatState,
+      userText: input.userText,
+      assistantText: input.assistantText,
+      recalled,
+      thoughts: input.thoughts,
+    });
+    const allowedMemoryIds = new Set([
+      ...recalled.map((fact) => fact.id),
+      ...this.chatState.topics.flatMap((topic) => topic.sourceMemoryIds),
+    ]);
+    const next = applyChatStateUpdate(this.chatState, raw, {
+      now: input.now,
+      allowedMemoryIds,
+      userAt: input.userAt.toISOString(),
+      agentAt: input.agentAt ? input.agentAt.toISOString() : null,
+    });
+    this.chatState = next;
+    this.virgoState = carryIntoVirgoState(this.virgoState, next, input.now);
+    this.saveChatStateCache();
+    this.saveVirgoStateCache();
+    traceEvent("chat-state-updated", {
+      topics: next.topics.length,
+      tone: next.tone,
+      lengthBias: Number(next.lengthBias.toFixed(2)),
+      seeds: next.pendingTopicSeeds.length,
+      written: raw !== null,
+    });
+  }
+
+  /** Ingest an already durable arrival (also image messages before optional vision processing). */
+  rememberLoggedMessage(message: Message): void {
+    if (message.conversationId !== this.chatlogConversationId) throw new Error("Chat message conversation mismatch");
+    const role = message.senderId === this.selfParticipantId ? "assistant" : "user";
+    this.trackTask(this.rememberInput({
+      id: message.id, conversationId: message.conversationId, senderId: message.senderId,
+      observerId: this.personaId, role, text: message.content, createdAt: message.createdAt,
+    }));
+  }
+
+  private trackTask(task: Promise<unknown>): void {
+    const tracked = task.then(() => {}, (error: unknown) => {
+      const message = error instanceof Error ? error.message : String(error);
+      this.memoryWriteFailure ??= new Error(
+        `后台记忆未能确认持久化；请检查 SurrealDB 并重新加载会话，不能视为已经记住。原因：${message}`,
+      );
+      traceEvent("memory-write-failed", { error: message });
+    });
+    this.pendingTasks.add(tracked);
+    void tracked.then(() => this.pendingTasks.delete(tracked));
+  }
+
+  private async activateMemory(selection: MemorySelection, turnId: string, now: Date, scopeId: string): Promise<void> {
+    const context = { turnId, now, scopeId, includeLegacy: this.includeLegacyMemory };
+    // 注入上下文只证明被注意；只有远端确认提交后才算写回成功。
+    await this.memory.recordActivation({ ...context, ids: selection.directIds, mode: "attended" });
+    await this.memory.recordActivation({ ...context, ids: selection.associatedIds, mode: "associated" });
+  }
+
   /**
    * 近期记忆的关键词 —— "记忆 → 行为"通道的输入。
    *
    * ★ 只取最重要的 12 条事实的关键词：记忆很大，行为调节只该看
    *   她现在最上心的那部分（和窗口/检索的取舍同一个道理）。
    */
+  private scopedTopFacts(limit: number) {
+    return this.memory.topByImportance(limit, ["user", "inference"], {
+      scopeId: this.memoryScopeId,
+      includeLegacy: this.includeLegacyMemory,
+    });
+  }
+
   private memoryTopicsForSignals(): Set<string> {
     const topics = new Set<string>();
-    for (const fact of this.memory.topByImportance(12)) {
+    for (const fact of this.scopedTopFacts(12)) {
       for (const kw of fact.keywords ?? []) {
         if (kw.trim()) topics.add(kw.trim());
       }
@@ -487,7 +1008,7 @@ export class Session {
         const raw = await chat(
           this.llm,
           [
-            { role: "system", content: prompt },
+            { role: "system", content: `${nowLine(this.clock())}\n\n${prompt}` },
             { role: "user", content: `他：${userText}\n\n她：${agentText}` },
           ],
           { temperature: 1.0 },
@@ -509,32 +1030,53 @@ export class Session {
           },
           new Date(),
         );
-        saveMind(this.memoryDir, this.mind);
-      } catch {
+        this.saveMindCache();
+      } catch (error) {
+        logWarn("session/offerThoughts", error);
         /* 余念生成失败不影响对话 */
       }
     })();
   }
 
-  /**
-   * 排空在途任务（兼容旧调用方）。
-   *
-   * ★ 2026-12 两阶段流水线改造后，记忆抽取在回复**之前**同步完成，
-   *   不再有后台抽取链；余念生成是即发即弃，不需要等。
-   *   保留这个方法是为了 shutdown / 旧调用方不破。
-   */
+  /** 排空后台抽取/远端写回；失败必须由调用方看见，不能假称本地已保存。 */
   async flush(): Promise<void> {
-    /* 无在途任务 */
+    await this.ready();
+    while (this.pendingTasks.size > 0) {
+      await Promise.all([...this.pendingTasks]);
+    }
+    await this.memory.flushEmbeddings();
+    if (this.memoryWriteFailure) throw this.memoryWriteFailure;
   }
 
   private save(): void {
+    if (this.avatarId && this.contactId) {
+      const { global, relation } = splitAffect(this.affect);
+      saveGlobalAffect(join(this.memoryDir, "affect.json"), global);
+      saveRelationState(this.avatarId, this.contactId, relation);
+      return;
+    }
+    // 测试桩或旧调用没有联系人身份时保留完整文件，避免静默丢字段。
     saveAffect(join(this.memoryDir, "affect.json"), this.affect);
+  }
+
+  /**
+   * 换人格后：情绪基线跟新人设走。
+   *
+   * ★ 「像」内切换人格时调用 —— 记忆/亲密度/退缩等关系状态保持
+   *   （记忆连贯），只有"她是谁"换了，所以情绪基线（人格自带属性）
+   *   要更新成新人设的基线，但当前情绪值不动。
+   */
+  rebaselineMood(): void {
+    this.affect.moodBaseline = this.persona.config.moodBaseline ?? this.affect.moodBaseline;
+    this.save();
   }
 
   // ------------------------------------------------------------ 主动搭话
 
   shouldReachOut(): { should: boolean; reason: string } {
-    return shouldReachOut(this.affect, new Date(), {
+    const now = this.clock();
+    this.refreshAffectFromStorage(now);
+    return shouldReachOut(this.affect, now, {
       energy: this.energyNow(),
       extraversion: this.persona.config.traits.extraversion,
     });
@@ -549,7 +1091,12 @@ export class Session {
     try {
       // ★ 余念 → 资料：主动搭话时同样把到点的念头交给她（用户要求），
       //   由她决定要不要说。每条只提供一次。
-      const reachNow = new Date();
+      await this.flush();
+      const reachNow = this.clock();
+      this.refreshAffectFromStorage(reachNow);
+      const scopeId = this.memoryScopeId;
+      const turnId = `${scopeId}:outreach:${randomUUID()}`;
+      const memorySelection: MemorySelection = { directIds: [], associatedIds: [] };
       this.mind = tickMind(this.mind, reachNow);
       const dueNow = dueThoughts(this.mind, reachNow).slice(0, 3);
       const offeredThoughts: string[] = [];
@@ -558,20 +1105,27 @@ export class Session {
         this.mind = consumeThought(this.mind, t.id);
       }
       if (offeredThoughts.length > 0) {
-        saveMind(this.memoryDir, this.mind);
+        this.saveMindCache();
         traceEvent("thoughts-offered", { texts: offeredThoughts, proactive: true });
       }
 
+      // 主动搭话也需线索：沿用最近收到的话/到点余念，不无条件扫全库。
+      const cue = offeredThoughts.join("\n") || [...this.messages].reverse().find((m) => m.role === "user")?.content || "";
+      await this.memory.prepareQuery(cue);
       const promptContext = {
         persona: this.persona,
         personaId: this.personaId,
         baseline: this.baseline,
         memory: this.memory,
+        scopeId,
+        includeLegacyMemory: this.includeLegacyMemory,
+        memorySelection,
         affect: this.affect,
-        query: "",
+        query: cue,
         now: reachNow,
         proactive: true,
         thoughts: offeredThoughts,
+        contactName: this.contactLabel,
       };
       // ★ 三段式（docs/agent-architecture.md）：设定 / 本轮资料 / 纯对话
       const reply = await chat(this.llm, [
@@ -586,20 +1140,10 @@ export class Session {
 
       const messages = splitMessages(reply);
       if (messages.length === 0) return [];
+      await this.activateMemory(memorySelection, turnId, reachNow, scopeId);
 
       this.proactiveSent = true;
-      const agentText = messages.join("\n");
-      this.memory.appendTurn({
-        role: "agent",
-        content: agentText,
-        at: new Date().toISOString(),
-      });
-      this.memory.saveHistory();
-      // ★ 她主动说过的话也必须进自己的上下文 —— 否则下次接话时
-      //   她不记得自己开过这个头（和余念溢出是同一类 bug）。
-      this.messages.push({ role: "assistant", content: agentText });
-      this.affect = applyAgentTurn(this.affect, new Date());
-      this.save();
+      // Generation is not delivery. logAgentMessage records each actually sent utterance.
 
       return messages;
     } finally {
@@ -610,7 +1154,9 @@ export class Session {
   /** 她主动搭话了，但用户始终没接 —— 记为"被无视" */
   markIgnoredOutreach(): boolean {
     if (!this.proactiveSent || this.userEngaged) return false;
-    this.affect = applyIgnoredOutreach(this.affect, new Date());
+    const now = this.clock();
+    this.refreshAffectFromStorage(now);
+    this.affect = applyIgnoredOutreach(this.affect, now);
     this.save();
     return true;
   }
@@ -624,8 +1170,8 @@ export class Session {
   /**
    * 往聊天记录库写一条。
    *
-   * ★ 这是**双写**：内存里的窗口（memory.history）和持久记录（chatlog）
-   *   各写各的，互不影响。删人格不会影响记录，导出记录也不需要人格。
+   * ★ 聊天库是原始记录的持久源；内存里的窗口只是当前会话的临时回放。
+   *   删人格不会影响记录，导出记录也不需要人格。
    *   没注入 chatlog 时这是空操作。
    */
   private logToChatLog(
@@ -634,16 +1180,25 @@ export class Session {
     id?: string | null,
   ): Message | null {
     if (!this.chatlog || !this.chatlogConversationId || !this.selfParticipantId) return null;
+    const senderId = fromUser ? this.userParticipantId : this.selfParticipantId;
+    if (!senderId) return null;
     try {
+      if (id) {
+        const existing = this.chatlog.getMessage(id);
+        if (existing) {
+          // 同 id 重试要取原始时间/记录；别将其他会话的消息冒认成本轮证据。
+          return existing.conversationId === this.chatlogConversationId && existing.senderId === senderId
+            ? existing : null;
+        }
+      }
       return this.chatlog.appendMessage({
         ...(id ? { id } : {}),
         conversationId: this.chatlogConversationId,
-        senderId: fromUser
-          ? (this.userParticipantId ?? this.selfParticipantId)
-          : this.selfParticipantId,
+        senderId,
         content,
       });
-    } catch {
+    } catch (error) {
+      logError("session/logAgentMessage", error);
       /* 记录失败不该打断对话 */
       return null;
     }
@@ -660,8 +1215,21 @@ export class Session {
    *   所以记录点挪到真正"发出去"的那一刻 ——
    *   由发送层（网页 / 命令行）在每条的延迟之后调用。
    */
-  logAgentMessage(text: string): void {
-    this.logToChatLog(text, false);
+  logAgentMessage(text: string, id?: string): void {
+    const message = this.logToChatLog(text, false, id);
+    const at = message?.createdAt ?? this.clock().getTime();
+    // The sender calls this only after delivery, including proactive/time shortcut paths.
+    this.messages.push({ role: "assistant", content: text });
+    this.messages = trimWindow(this.messages, CONTEXT_WINDOW_ROUNDS);
+    this.refreshAffectFromStorage(new Date(at));
+    this.affect = applyAgentTurn(this.affect, new Date(at));
+    this.save();
+    if (message) this.rememberLoggedMessage(message);
+    else this.trackTask(this.rememberInput({
+      id: id ?? randomUUID(), conversationId: this.chatlogConversationId ?? "local",
+      senderId: this.selfParticipantId ?? this.personaId, observerId: this.personaId,
+      role: "assistant", text, createdAt: at,
+    }));
   }
 
   /**
@@ -674,7 +1242,20 @@ export class Session {
    *   那时再记就晚了，所以由发送层先记、respond() 跳过重复记录。
    */
   logUserMessage(text: string, id?: string | null): Message | null {
-    return this.logToChatLog(text, true, id ?? null);
+    const message = this.logToChatLog(text, true, id ?? null);
+    if (message) {
+      this.pendingUserMessages.set(message.id, message);
+      this.rememberLoggedMessage(message);
+    } else {
+      const input: ChatMemoryInput = {
+        id: id ?? randomUUID(), conversationId: this.chatlogConversationId ?? "local",
+        senderId: this.userParticipantId ?? "local-user", observerId: this.personaId,
+        role: "user", text, createdAt: this.clock().getTime(),
+      };
+      (this.pendingLocalUserInputs ??= new Map()).set(input.id, input);
+      this.trackTask(this.rememberInput(input));
+    }
+    return message;
   }
 
   /** 打开默认聊天库并接上（命令行、网页都写同一份记录） */
@@ -703,8 +1284,8 @@ export class Session {
    * 生成回复 —— 允许她先"去翻一下以前的记录"。
    *
    * ★ 关键设计：
-   *   她看到的上下文只有窗口内的 HISTORY_REPLAY 条。
-   *   更早的东西她**没有**，想用得自己查（调 recall 工具）。
+   *   对话原文只有窗口内的 CONTEXT_WINDOW_ROUNDS 轮；更早的内容可能由自动记忆带出。
+   *   自动记忆不是逐字档案，要核对原话/顺序时自己查（调 recall 工具）。
    *   查不到就如实说记不清 —— 不许凭印象编。
    *
    *   最多两轮：先让她决定查不查，查完再生成。
@@ -727,8 +1308,13 @@ export class Session {
 
     const convo: ChatMessage[] = [...head, ...this.messages];
 
+    // 三个工具：翻记录 / 查时间 / 联网搜索。
+    // 搜索花钱（5 元/千次），用 PYGMALION_SEARCH=0 可以只关掉它。
+    const searchOn = (process.env["PYGMALION_SEARCH"] ?? "1") !== "0";
+    const toolList = searchOn ? [RECALL_TOOL, TIME_TOOL, SEARCH_TOOL] : [RECALL_TOOL, TIME_TOOL];
+
     for (let round = 0; round < 2; round++) {
-      const result = await chatWithTools(this.llm, convo, [RECALL_TOOL]);
+      const result = await chatWithTools(this.llm, convo, toolList);
 
       if (result.toolCalls.length === 0) return result.content;
 
@@ -739,23 +1325,39 @@ export class Session {
       });
 
       for (const call of result.toolCalls) {
-        let payload: { query?: unknown } = {};
+        let payload: Record<string, unknown> = {};
         try {
-          payload = JSON.parse(call.function.arguments || "{}") as { query?: unknown };
-        } catch {
+          payload = JSON.parse(call.function.arguments || "{}") as Record<string, unknown>;
+        } catch (error) {
+          logWarn("session/toolArguments", error);
           payload = {};
         }
-        const query = String(payload.query ?? "");
-        this.onRecall?.(query);
 
-        const { text } = runRecall(
-          this.chatlog,
-          this.chatlogConversationId,
-          query,
-          this.participantNames,
-          this.clock(),
-          recallBeforeAt,
-        );
+        let text: string;
+        switch (call.function.name) {
+          case "recall": {
+            const query = String(payload["query"] ?? "");
+            this.onRecall?.(query);
+            ({ text } = await runRecall(
+              this.memory,
+              this.memoryScopeId,
+              query,
+              this.participantNames,
+              this.clock(),
+              recallBeforeAt,
+            ));
+            break;
+          }
+          case "get_time":
+            text = runTime(this.clock());
+            break;
+          case "search_web":
+            text = await runSearch(String(payload["query"] ?? ""), this.llm);
+            break;
+          default:
+            text = `（未知工具 ${call.function.name}，忽略）`;
+        }
+
         convo.push({ role: "tool", tool_call_id: call.id, content: text });
       }
     }
@@ -764,50 +1366,53 @@ export class Session {
     return chat(this.llm, convo);
   }
 
-  async respond(
-    userText: string,
-    options: {
-      messageId?: string | null;
-      logUserMessage?: boolean;
-      /** 这一条用户消息入聊天库的时间戳；recall 只翻比它更早的记录 */
-      recallBeforeAt?: number;
-      /**
-       * 记忆抽取的输入（发图轮用）：图片的 caption 已作为图像记忆落库
-       * （kind='image'），不该再被抽成文字事实；这里只抽用户自己附带说的话。
-       * 空字符串 = 本轮没有要抽的文字（纯图），跳过抽取。
-       * 不传 = 沿用 userText（普通文字轮）。
-       */
-      extractInput?: string;
-    } = {},
-  ): Promise<string[]> {
+  async respond(userText: string, options: RespondOptions = {}): Promise<string[]> {
+    return this.respondTurn(userText, options);
+  }
+
+  private async respondTurn(userText: string, options: RespondOptions): Promise<string[]> {
     this.lastTurnSilent = false;
     await this.flush();
+    // 同一像的其它会话可能已写入；原文写回与行为取材前先刷新，不能等到构建 prompt 才刷新。
+    await this.memory.refresh();
 
     // 允许测试锚定时间，否则同样的配置在白天和半夜测出来的长度差一倍
-  const now = this.clock();
-    // 时间流逝造成的回落，每轮都算一次
-    this.affect = applyDecay(this.affect, now);
-
-    // ★ ① 两阶段流水线第一步：先更新记忆与状态（独立 LLM 调用）。
-    //   回复必须基于"刚记住的事"——你刚说考驾照，她回的时候就知道。
-    //   （docs/agent-architecture.md §4）
-    //   失败兜底：抓异常、用上一轮的记忆与状态继续回复，绝不阻塞聊天。
-    const extractSource = options.extractInput === undefined ? userText : options.extractInput;
-    if (extractSource.trim().length > 0) {
-      try {
-        const extraction = await this.extractor.extract(extractSource, "");
-        if (extraction.facts.length > 0) {
-          this.memory.addFacts(extraction.facts);
-          this.affect = applyFactStatus(this.affect, extraction.facts, now);
-        }
-        if (extraction.moodDelta !== 0) {
-          this.affect = applyMoodDelta(this.affect, extraction.moodDelta);
-        }
-        this.save();
-      } catch {
-        traceEvent("extract-failed", {});
-      }
+    const now = this.clock();
+    this.refreshAffectFromStorage(now);
+    // 工作状态是缓存：先按时间衰减/过期；用户这句如果 cue 到 paused 话题，先把它接回来
+    this.chatState = tickChatState(this.chatState, now);
+    // 自身短期状态是跨会话共享的：取磁盘上的最新值再衰减，避免一个会话覆盖另一个。
+    this.virgoState = tickVirgoState(loadVirgoState(this.memoryDir, now), now);
+    const activatedTopic = activatePausedTopicForCue(this.chatState, userText, now);
+    if (activatedTopic !== this.chatState) {
+      this.chatState = activatedTopic;
+      this.saveChatStateCache();
     }
+    const memoryInput = this.userMemoryInput(userText, options, now);
+    const userAt = new Date(memoryInput.createdAt);
+    const writeContext = conversationMemoryContext(memoryInput);
+    const turnId = writeContext.episodeId;
+    const scopeId = writeContext.evidence.scopeId;
+    // Persist every arrival before shortcuts, silence, or reply generation. extractInput
+    // affects image processing only; the durable raw message is never filtered by it.
+    await this.rememberInput(memoryInput);
+
+    // ★ 纯时间问题：代码直接答，不走模型。
+    //   实测 deepseek-flash 在这个复杂提示词里抄不对注入的时间戳
+    //   （22:37 被答成十点二十三/十点四十一/十点三十一），
+    //   哪怕把要说的整句话写好让它照抄都不稳。时间必须精确到分钟，
+    //   那就别让模型经手。
+    const timeAnswer = pureTimeAnswer(userText, now);
+    if (timeAnswer) {
+      const answer = timeAnswer;
+      this.messages.push({
+        role: "user",
+        content: this.groupConversation ? `${this.contactLabel}：${userText}` : userText,
+      });
+      this.messages = trimWindow(this.messages, CONTEXT_WINDOW_ROUNDS);
+      return [answer];
+    }
+    // No model-selected fact gate or second extraction: the raw event above is authoritative.
 
     const config = this.persona.config;
     const energy = energyAt(now, config.chronotype, config.chronotypeDrift);
@@ -828,6 +1433,13 @@ export class Session {
     // 漂移后的值存回会话 —— 长度才有惯性
     this.verbosity = sample.verbosity;
 
+    // ★ 短期聊天状态只做轻度表达调节：会话自己的倾向优先，否则用她自己的整体倾向。
+    //   它不覆盖长期 mood/亲密度，也不改人格。
+    const lengthBias = effectiveLengthBias(this.chatState, this.virgoState);
+    if (lengthBias !== 1 && sample.sentenceChars > 0) {
+      sample.sentenceChars = Math.max(3, Math.round(sample.sentenceChars * lengthBias));
+    }
+
     // 测试用：强制指定本轮目标长度，用来单独测"长目标服从度"，
     // 不受采样运气影响。
     const forced = process.env["PYGMALION_FORCE_CHARS"];
@@ -845,60 +1457,89 @@ export class Session {
       this.mind = consumeThought(this.mind, t.id);
     }
     if (offeredThoughts.length > 0) {
-      saveMind(this.memoryDir, this.mind);
+      this.saveMindCache();
       traceEvent("thoughts-offered", { texts: offeredThoughts });
     }
 
-    // ★ 语义检索：先把当前这句话的向量算好（云端模式是一次异步调用），
-    //   检索本身保持同步纯函数。
-    await this.memory.prepareQuery(userText);
+    // ★ 新话题种子：只有行为采样到"可以起新话头"、且这轮不是难过/提问时才给。
+    //   她可以不接（就是不提），取走即从缓存移除 —— 和余念一样，绝不强制发送。
+    let offeredTopicSeeds: string[] = [];
+    const signals = new Set(sample.signals);
+    if (
+      sample.acts.initiateTopic &&
+      this.chatState.pendingTopicSeeds.length > 0 &&
+      !signals.has("userNegative") &&
+      !signals.has("userSad") &&
+      !signals.has("userAsked") &&
+      !signals.has("userExplicitAsk")
+    ) {
+      const taken = takeTopicSeeds(this.chatState, 2);
+      this.chatState = taken.state;
+      offeredTopicSeeds = taken.seeds.map((seed) => seed.text);
+      if (offeredTopicSeeds.length > 0) {
+        this.saveChatStateCache();
+        traceEvent("topic-seeds-offered", { seeds: offeredTopicSeeds });
+      }
+    }
 
+    // ★ 语义检索：先把当前这句话的向量算好（云端模式是一次异步调用），
+    //   检索本身保持同步纯函数。当前话题是第二个 query。
+    await this.memory.prepareQuery(userText);
+    const topicQuery = activeTopicQuery(this.chatState);
+    if (topicQuery) await this.memory.prepareQuery(topicQuery);
+
+    const memorySelection: MemorySelection = { directIds: [], associatedIds: [] };
     const promptContext = {
       persona: this.persona,
       personaId: this.personaId,
       baseline: this.baseline,
       memory: this.memory,
+      scopeId,
+      includeLegacyMemory: this.includeLegacyMemory,
+      memorySelection,
       affect: this.affect,
       query: userText,
       now,
+      contactName: this.contactLabel,
       turnDirective: renderDirective(sample, this.behavior),
       impressions: describeImpressions(loadImpressions(this.memoryDir), now),
       canRecall: this.chatlog !== null,
-      recentTurns: HISTORY_REPLAY,
+      recentTurns: CONTEXT_WINDOW_ROUNDS,
       thoughts: offeredThoughts,
+      topicSeeds: offeredTopicSeeds,
+      chatState: this.chatState,
+      ownState: this.virgoState,
     };
     // ★ 三段式（docs/agent-architecture.md）：设定 / 本轮资料 / 纯对话，分开传
     const identityBlock = buildIdentityPrompt(promptContext);
     const contextBlock = buildContextPrompt(promptContext);
 
-    this.messages.push({ role: "user", content: userText });
-    // ★ 窗口恒定：只保留最近 12 轮。否则服务跑得越久上下文越长，
-    //   和提示词「你只看得到最近 12 轮」自相矛盾（见 CONTEXT_WINDOW_ROUNDS）。
-    this.messages = trimWindow(this.messages, CONTEXT_WINDOW_ROUNDS);
-    this.memory.appendTurn({ role: "user", content: userText, at: now.toISOString() });
-    // ★ 默认由 respond 自己记；排队场景下发送层已经先记过（见 logUserMessage），
-    //   这里跳过，否则聊天库会出现两条一模一样的话。
-    if (options.logUserMessage !== false) {
-      this.logToChatLog(userText, true, options.messageId ?? null);
-    }
+    // ★ 事实提炼排在回想之后：contextBlock 已经拿到本轮要注入的旧记忆，
+    //   提炼随后在后台写入，不会挤进这一轮的回忆。
+    this.trackTask(this.extractFactsAfterRecall(memoryInput, writeContext, memorySelection));
 
-    // ★ 采样结果是她这轮选择不回复：不调用模型，但消息已读、状态照常更新。
-    //   记忆与状态在第①步已经更新过了，这里不需要再补抽取。
+    this.messages.push({
+      role: "user",
+      content: this.groupConversation ? `${this.contactLabel}：${userText}` : userText,
+    });
+    // ★ 窗口恒定：只保留最近 CONTEXT_WINDOW_ROUNDS 轮。否则服务跑得越久上下文越长，
+    //   和提示词里写的窗口轮数自相矛盾（见 CONTEXT_WINDOW_ROUNDS）。
+    this.messages = trimWindow(this.messages, CONTEXT_WINDOW_ROUNDS);
+    // 原始用户消息已经在抽取前保存/复用，不能在这里再次追加。
+
+    // ★ 强制沉默钩子（只用于测试"沉默时也不能丢抽取"）。
+    //   正常路径不再由代码掷骰子决定回不回 —— 那是 LLM 看完这句话之后的判断。
     if (sample.messageCount === 0) {
       this.lastTurnSilent = true;
-      traceEvent("silent", {});
+      traceEvent("silent", { by: "force" });
       this.affect = applyUserTurn(this.affect, 0, now, intimacyCeiling(this.persona.config.createdAt, now));
       this.save();
-      this.memory.saveHistory();
       return [];
     }
 
     // 结构性状态立即生效（不依赖抽取结果）
     this.affect = applyUserTurn(this.affect, 0, now, intimacyCeiling(this.persona.config.createdAt, now));
     this.save();
-
-    this.userEngaged = true;
-    this.userTurns++;
 
     let reply: string;
     try {
@@ -908,12 +1549,34 @@ export class Session {
       throw error;
     }
 
+    // ★ 回不回由 LLM 判断（人类作者批注：某些话语是期待回应的）。
+    //   模型若只输出 [[不回]]，这一轮就是她看过、但选择不接 —— 消息已读，
+    //   状态与记忆照常更新，不算一次"用户对话轮次"。
+    if (isSilenceReply(reply)) {
+      this.lastTurnSilent = true;
+      traceEvent("silent", { by: "llm" });
+      this.trackEphemeral(this.updateChatStateAfterTurn({
+        userText,
+        assistantText: "",
+        userAt,
+        agentAt: null,
+        memorySelection,
+        thoughts: offeredThoughts,
+        now,
+      }));
+      this.save();
+      return [];
+    }
+
+    this.userEngaged = true;
+    this.userTurns++;
+
     // ★ 长度欠交时重试一次。
     //   实测：目标是 67 字时会写成 8 字，模型把"话少"的设定当成硬约束。
     //   提示词里写长度没用，必须在生成后检查并补救。只重试一次，避免拖长延迟。
     if (sample.sentenceChars >= 40 && reply.trim().length < sample.sentenceChars * 0.6) {
       try {
-        reply = await chat(this.llm, [
+        const retry = await chat(this.llm, [
           { role: "system", content: identityBlock },
           {
             role: "system",
@@ -924,16 +1587,33 @@ export class Session {
           },
           ...this.messages,
         ]);
-      } catch {
+        // ★ 重试只准"换得更好"：空回复/比原来更短 = 重试失败，保留原来的。
+        //   实测事故：目标 90 字、首答 41 字，重试返回空 → 原回复被丢弃、
+        //   这一轮什么都没发出去（用户看到的是"她没回"）。
+        if (retry.trim().length > reply.trim().length) {
+          traceEvent("retry-replaced", { from: reply.trim().length, to: retry.trim().length });
+          reply = retry;
+        } else {
+          traceEvent("retry-kept", { kept: reply.trim().length, retry: retry.trim().length });
+        }
+      } catch (error) {
+        logWarn("session/retry", error);
         /* 重试失败就用原来的 */
       }
     }
 
-    this.messages.push({ role: "assistant", content: reply });
-
     const raw = splitMessages(reply);
     if (raw.length === 0) {
       // ★ 模型偶尔会返回空。记忆与状态在第①步已经更新过，直接返回。
+      this.trackEphemeral(this.updateChatStateAfterTurn({
+        userText,
+        assistantText: "",
+        userAt,
+        agentAt: null,
+        memorySelection,
+        thoughts: offeredThoughts,
+        now,
+      }));
       return [];
     }
     // ★ 兑现采样出的条数：模型只写一行时按句子切开
@@ -957,43 +1637,43 @@ export class Session {
         .filter(Boolean);
     }
     const agentText = result.join("\n");
-    // ★ 保存要贪婪（docs/feature-image-memory.md §10）：人类几乎存下一切，难的是回想。
-    //   回复后异步补记"共同时刻"——她话里的共同经历也值得存（importance 压到低档，
-    //   自然衰减）。失败静默，绝不阻塞回复；她没说话（沉默/空回复）就不抽。
-    if (agentText.trim()) {
-      void this.extractor
-        .extract(userText, agentText)
-        .then((shared) => {
-          if (shared.facts.length === 0) return;
-          this.memory.addFacts(
-            shared.facts.map((f) => ({
-              ...f,
-              importance: Math.min(0.35, f.importance ?? 0.4),
-            })),
-          );
-          this.save();
-          traceEvent("shared-saved", { n: shared.facts.length });
-        })
-        .catch(() => traceEvent("shared-extract-failed", {}));
+    // 去标点后也可能只剩空白；没有真正的输出就不强化、不抽取回复。
+    if (!agentText.trim()) {
+      this.trackEphemeral(this.updateChatStateAfterTurn({
+        userText,
+        assistantText: "",
+        userAt,
+        agentAt: null,
+        memorySelection,
+        thoughts: offeredThoughts,
+        now,
+      }));
+      return [];
     }
-    // ★ 上下文里存她**实际发出去的内容**（含拼在前面的溢出句、去标点后的样子），
-    //   不能是生成前的原文 —— 否则她看到的自己和人看到的不一样。
-    this.messages[this.messages.length - 1] = { role: "assistant", content: agentText };
-    this.memory.appendTurn({
-      role: "agent",
-      content: agentText,
-      at: new Date().toISOString(),
-    });
-    this.memory.saveHistory();
-    this.affect = applyAgentTurn(this.affect, new Date());
-    this.save();
+    // 长度重试只复用同一份 selection / turnId，最终非空回复才提交一次。
+    await this.activateMemory(memorySelection, turnId, now, scopeId);
+
+    // Replies may still be cancelled/partially delivered. Only logAgentMessage adds
+    // actual assistant utterances to the chatlog, context and generated episodic memory.
 
     // 余念生成放到后台（只产出"资料"，绝不强制发送）
     this.scheduleAfterthought(userText, agentText);
 
-    // 网页版不会"退出"结束会话，所以定期重算自我描述
-    if (this.userTurns % NARRATIVE_EVERY_TURNS === 0) {
-      void this.refreshNarrative().catch(() => {});
+    // 聊天状态更新也放后台：它要看到这一轮双方说了什么，下一次回想前 flush 会等它。
+    this.trackEphemeral(this.updateChatStateAfterTurn({
+      userText,
+      assistantText: agentText,
+      userAt,
+      agentAt: now,
+      memorySelection,
+      thoughts: offeredThoughts,
+      now,
+    }));
+
+    // 网页版不会"退出"结束会话，所以定期重算自我描述。
+    // 自我描述是整个像的全局材料，只允许 host 会话刷新；guest 的事实不能写进去。
+    if (this.contactRole === "host" && this.userTurns % NARRATIVE_EVERY_TURNS === 0) {
+      void this.refreshNarrative().catch((error: unknown) => logError("session/refreshNarrative", error));
     }
 
     return result;
@@ -1009,8 +1689,11 @@ export class Session {
   /** 重算她的自我描述（由记忆涌现） */
   async refreshNarrative(): Promise<string | null> {
     const narrative = await generateSelfNarrative(this.llm, {
+      now: this.clock(),
       personaText: this.persona.personaText,
-      facts: this.memory.topByImportance(10).map((f) => f.text),
+      facts: this.scopedTopFacts(10).map((f) =>
+        f.binding ? `[${f.binding.epistemic}；主体${f.binding.subjectIds.length ? "已绑定" : "未确认"}] ${f.text}` : f.text,
+      ),
       affectText: [
         `情绪 ${this.affect.mood.toFixed(2)}（基线 ${this.affect.moodBaseline.toFixed(2)}）`,
         `亲密度 ${this.affect.intimacy.toFixed(2)}`,
@@ -1030,15 +1713,11 @@ export class Session {
 
   async shutdown(): Promise<void> {
     this.markIgnoredOutreach();
+    // 远端 SurrealDB 现在独立运行；退出时等待在途写回，避免进程先退出而丢记忆。
+    // 不再在退出时重新生成 self narrative（那是一次没有超时的 LLM 调用）。
     await this.flush();
-    try {
-      await this.refreshNarrative();
-    } catch {
-      /* 失败不阻塞退出 */
-    }
     this.save();
-    this.memory.saveHistory();
-    // 退出前把在途的向量补算落地（云端 embedder 是异步的）
-    await this.memory.flushEmbeddings();
+    this.saveMindCache();
+    await this.flush();
   }
 }

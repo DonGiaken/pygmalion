@@ -19,9 +19,12 @@ import { dirname, join } from "node:path";
 
 import { ChatLog } from "../src/chatlog/index.ts";
 import { chatlogPath } from "../src/paths.ts";
+import { resolveDefaultPersonaId } from "../src/registry.ts";
 
 
 const DEFAULT_CONV = "main";
+/** 机器人参与者 = 当前活跃人格（人格是数据，不写死 id） */
+const BOT_HANDLE = () => resolveDefaultPersonaId() ?? "virgo";
 
 function dbPath(): string {
   return chatlogPath();
@@ -35,7 +38,7 @@ function open(): ChatLog {
 /** 确保有默认会话和两个常用参与者 */
 function ensureSeed(log: ChatLog): void {
   log.upsertParticipant({ handle: "chen", displayName: "你", kind: "human" });
-  log.upsertParticipant({ handle: "virgo", displayName: "Virgo", kind: "bot" });
+  log.upsertParticipant({ handle: BOT_HANDLE(), displayName: BOT_HANDLE(), kind: "bot" });
   const convs = log.listConversations();
   if (!convs.some((c) => c.id === DEFAULT_CONV)) {
     log.createConversation({ id: DEFAULT_CONV, title: "默认会话", members: [] });
@@ -78,7 +81,7 @@ function main(): void {
       const limit = limitArg ? Number(limitArg.split("=")[1]) : 20;
       const msgs = log.listMessages({ conversationId: DEFAULT_CONV, limit });
       const names = new Map<string, string>();
-      for (const h of ["chen", "virgo"]) {
+      for (const h of ["chen", BOT_HANDLE()]) {
         const p = log.upsertParticipant({ handle: h });
         names.set(p.id, p.displayName ?? h);
       }

@@ -8,6 +8,7 @@
  * ★ 生成图不是原图，是"她的记忆"（细节衰减后会自动变简单/失真）。
  */
 
+import { logWarn } from "./log.ts";
 import { traceEvent } from "./llm.ts";
 
 // ---------------------------------------------------------------- 类型与配置
@@ -85,7 +86,7 @@ export async function generateImage(
     });
 
     if (!response.ok) {
-      const errBody = await response.text().catch(() => "");
+      const errBody = await response.text().catch((error) => { logWarn("gen/errorBody", error); return ""; });
       traceEvent("gen-err", {
         status: response.status,
         detail: errBody.slice(0, 300),

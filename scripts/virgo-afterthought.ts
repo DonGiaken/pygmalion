@@ -16,8 +16,10 @@
  *   node --env-file=.env --experimental-strip-types scripts/virgo-afterthought.ts [--turns=6]
  */
 
-import { join } from "node:path";
-import { cpSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { basename, dirname, join, resolve } from "node:path";
+import { logWarn } from "../src/log.ts";
+import { cpSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { assertNotRealData, personaDir, personasRoot } from "../src/paths.ts";
 
 import type { Mind } from "../src/mind.ts";
 
@@ -30,7 +32,7 @@ const TURNS = [
   "最近总在想，如果当初没走这条路会不会不一样",
 ];
 
-const DIR = "/Users/chenjiaqing/work/agent/pygmalion/_atest";
+let DIR: string;
 
 function forceDue(): void {
   const path = `${DIR}/memory/mind.json`;
@@ -42,7 +44,8 @@ function forceDue(): void {
     const now = new Date(base - 1000).toISOString();
     for (const t of mind.thoughts) t.dueAt = now;
     writeFileSync(path, JSON.stringify(mind, null, 2), "utf8");
-  } catch {
+  } catch (error) {
+          logWarn("virgo-afterthought", error);
     /* 还没有 mind.json */
   }
 }
@@ -50,8 +53,45 @@ function forceDue(): void {
 function readThoughts(): Mind["thoughts"] {
   try {
     return (JSON.parse(readFileSync(`${DIR}/memory/mind.json`, "utf8")) as Mind).thoughts;
-  } catch {
+  } catch (error) {
+          logWarn("virgo-afterthought", error);
     return [];
+  }
+}
+
+// 演示只借用源人格文件；记忆使用进程内 test repository，绝不接触远端 owner。
+let temporaryDir: string | undefined;
+let session: import("../src/session.ts").Session | undefined;
+function createTestPersona(): string {
+  const source = personaDir("virgo");
+  process.env["PYGMALION_TEST"] = "1";
+  process.env["PYGMALION_NO_CHATLOG"] = "1";
+  mkdirSync(personasRoot(), { recursive: true });
+  const root = realpathSync(personasRoot());
+  const dir = mkdtempSync(join(root, "_atest-"));
+  temporaryDir = dir;
+  assertNotRealData(dir);
+  for (const file of ["config.json", "persona.md", "behavior.json"]) cpSync(join(source, file), join(dir, file));
+  return dir;
+}
+async function cleanup(): Promise<void> {
+  try {
+    if (session) {
+      await session.flush();
+      await session.memory.flushEmbeddings();
+    }
+  } finally {
+    if (temporaryDir) {
+      const target = resolve(temporaryDir);
+      const root = realpathSync(personasRoot());
+      assertNotRealData(target);
+      if (dirname(target) !== root || !basename(target).startsWith("_atest-")
+        || lstatSync(target).isSymbolicLink() || realpathSync(target) !== target) {
+        throw new Error(`拒绝删除未验证的测试目录：${target}`);
+      }
+      rmSync(target, { recursive: true });
+      temporaryDir = undefined;
+    }
   }
 }
 
@@ -59,8 +99,7 @@ async function main(): Promise<void> {
   const tArg = process.argv.find((a) => a.startsWith("--turns="));
   const n = tArg ? Number(tArg.split("=")[1]) : 6;
 
-  rmSync(DIR, { recursive: true, force: true });
-  mkdirSync(DIR, { recursive: true });
+  DIR = createTestPersona();
 
   // ★ LLM_TRACE 必须在 import llm.ts 之前设置（模块顶层读取开关）。
   process.env["LLM_TRACE"] = "1";
@@ -68,14 +107,10 @@ async function main(): Promise<void> {
   process.env["PYGMALION_NOW"] ??= "2026-11-24T15:00:00";
 
   const { readLlmConfig } = await import("../src/llm.ts");
-  const { personaDir } = await import("../src/paths.ts");
   const { Session } = await import("../src/session.ts");
 
-  for (const f of ["config.json", "persona.md", "behavior.json"]) {
-    cpSync(join(personaDir("virgo"), f), `${DIR}/${f}`);
-  }
-
-  const session = new Session("_atest", readLlmConfig());
+  session = new Session(basename(DIR), readLlmConfig());
+  await session.ready();
   let created = 0;
   let offered = 0;
   let dueRounds = 0;
@@ -93,7 +128,7 @@ async function main(): Promise<void> {
 
     const before = readThoughts().length;
     const out = await session.respond(prompt);
-    await new Promise((r) => setTimeout(r, 5000));
+    await session.flush();
     const after = readThoughts();
 
     // 本轮被提供的念头 = 开始时到期、结束时已不在（被消费进资料块）
@@ -170,11 +205,9 @@ async function main(): Promise<void> {
     console.log(`  引文属实 ${ok}/${thoughts.length}`);
   }
 
-  rmSync(DIR, { recursive: true, force: true });
 }
 
-main().catch((e) => {
+main().finally(cleanup).catch((e) => {
   console.error(`[错误] ${(e as Error).message}`);
   process.exitCode = 1;
-  rmSync(DIR, { recursive: true, force: true });
 });

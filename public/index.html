@@ -3,21 +3,26 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, maximum-scale=1">
-<meta name="color-scheme" content="dark">
+<meta name="color-scheme" content="light">
 <meta name="apple-mobile-web-app-capable" content="yes">
-<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
 <title>virgo</title>
 <style>
   :root {
-    --bg: #0d0d0f;
-    --bg-soft: #17171a;
-    --bubble: #232327;
-    --bubble-proactive: #2a2530;
-    --text: #e8e6e3;
-    --text-dim: #8a8781;
-    --line: #2a2a2e;
-    --accent: #8b7fa8;
-    --danger: #b4635f;
+    /* ── 蓝白主题：浅色模式 ── */
+    --bg: #f7faff;           /* 页面底：极浅蓝 */
+    --bg-soft: #ffffff;      /* 面板/输入框底：纯白 */
+    --bubble: #e8f0ff;       /* 对方气泡：浅蓝 */
+    --bubble-proactive: #eef4ff;
+    --bubble-user: #2563eb;  /* 自己气泡：饱和蓝 */
+    --bubble-user-text: #ffffff;
+    --text: #0f172a;         /* 主文字：深蓝黑 */
+    --text-dim: #64748b;     /* 次要文字：蓝灰 */
+    --line: #e2e8f0;         /* 分隔线：浅蓝灰 */
+    --accent: #2563eb;       /* 主色：蓝 */
+    --accent-soft: #eff4ff;
+    --danger: #dc2626;
+    --shadow: 0 1px 2px rgba(15,23,42,.04), 0 4px 12px rgba(15,23,42,.05);
   }
 
   * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
@@ -45,16 +50,17 @@
     gap: 10px;
     padding: max(10px, env(safe-area-inset-top)) 14px 10px;
     border-bottom: 1px solid var(--line);
-    background: rgba(13,13,15,.9);
+    background: rgba(255,255,255,.88);
     backdrop-filter: blur(12px);
     position: sticky;
     top: 0;
     z-index: 5;
   }
-  header .name { font-size: 15px; letter-spacing: .04em; }
+  header .name { font-size: 16px; font-weight: 600; letter-spacing: .02em; color: var(--text); }
   header .dot {
-    width: 6px; height: 6px; border-radius: 50%;
+    width: 8px; height: 8px; border-radius: 50%;
     background: var(--accent); flex: 0 0 auto;
+    box-shadow: 0 0 0 3px var(--accent-soft);
   }
   header .meta {
     margin-left: auto;
@@ -65,20 +71,49 @@
     line-height: 1.35;
   }
   header button {
-    background: none; border: 1px solid var(--line); color: var(--text-dim);
-    border-radius: 6px; padding: 4px 8px; font-size: 11px; cursor: pointer;
+    background: var(--bg-soft); border: 1px solid var(--line); color: var(--text);
+    border-radius: 10px; padding: 6px 10px; font-size: 12px; cursor: pointer;
+    box-shadow: var(--shadow);
   }
-  header button:active { background: var(--bg-soft); }
+  header button:active { background: var(--accent-soft); border-color: #bfd4ff; }
+  /* ── 像下拉 ── */
+  #avatarSel {
+    background: var(--bg-soft);
+    border: 1px solid var(--line);
+    color: var(--text);
+    border-radius: 10px;
+    padding: 5px 8px;
+    font-size: 12px;
+    max-width: 38vw;
+    outline: none;
+    box-shadow: var(--shadow);
+  }
+  #avatarSel optgroup { font-size: 11px; color: var(--text-dim); font-style: normal; }
+  #newAvatar { font-size: 13px; padding: 3px 7px; }
 
   /* ── 消息区 ── */
   #log {
     flex: 1 1 auto;
     overflow-y: auto;
     -webkit-overflow-scrolling: touch;
-    padding: 16px 14px 8px;
+    padding: 18px 14px 12px;
     display: flex;
     flex-direction: column;
-    gap: 6px;
+    gap: 8px;
+    background:
+      radial-gradient(1200px 600px at 110% 100%, rgba(37,99,235,.06), transparent 60%),
+      var(--bg);
+  }
+  /* ★ 聊天背景头像（设置页上传）：整张铺进消息区、按比例缩放不拉伸
+     （cover 裁切不变形）；图之外/图后面用纯色 var(--bg) 填满 */
+  #log.has-avatar {
+    background-color: var(--bg);
+    background-image:
+      linear-gradient(rgba(247,250,255,.5), rgba(247,250,255,.5)),
+      var(--chat-avatar);
+    background-size: cover;
+    background-position: center;
+    background-repeat: no-repeat;
   }
 
   .row { display: flex; }
@@ -87,19 +122,21 @@
 
   .bubble {
     max-width: 78%;
-    padding: 8px 12px;
-    border-radius: 16px;
+    padding: 10px 14px;
+    border-radius: 18px;
     word-break: break-word;
     white-space: pre-wrap;
     animation: pop .18s ease-out;
+    font-size: 15px;
+    line-height: 1.55;
   }
   @keyframes pop {
     from { opacity: 0; transform: translateY(4px) scale(.98); }
     to   { opacity: 1; transform: none; }
   }
-  .agent .bubble { background: var(--bubble); border-bottom-left-radius: 5px; }
-  .agent .bubble.proactive { background: var(--bubble-proactive); border: 1px solid var(--line); }
-  .user  .bubble { background: #33383f; border-bottom-right-radius: 5px; }
+  .agent .bubble { background: var(--bubble); color: var(--text); border-bottom-left-radius: 6px; }
+  .agent .bubble.proactive { background: var(--bubble-proactive); border: 1px solid #d6e2ff; }
+  .user  .bubble { background: var(--bubble-user); color: var(--bubble-user-text); border-bottom-right-radius: 6px; }
 
   .sys {
     align-self: center;
@@ -109,6 +146,40 @@
     text-align: center;
   }
   .sys.error { color: var(--danger); }
+
+  /* 语音等即时提示：不依赖聊天区滚动位置 */
+  .toast {
+    display: none; position: fixed; left: 50%; bottom: calc(80px + env(safe-area-inset-bottom));
+    transform: translateX(-50%); z-index: 50; max-width: min(90vw, 420px);
+    padding: 10px 14px; border-radius: 12px; border: 1px solid #bfd4ff;
+    background: rgba(255,255,255,.96); color: var(--text); font-size: 13px;
+    box-shadow: 0 8px 24px rgba(15,23,42,.18); text-align: center;
+  }
+  .toast.on { display: block; }
+
+  /* 人格与语音设置已搬到 /settings；旧控件保留在 DOM 里兼容现有脚本，但聊天页不再展示。 */
+  #avatarSel, #personaBtn, #personaPanel { display: none !important; }
+  #voiceToggle.voice-on { color: var(--accent); border-color: #bfd4ff; background: var(--accent-soft); }
+
+  /* ── 单条消息的小菜单 ── */
+  .bubble-menu-wrap { position: relative; flex: 0 0 auto; margin-top: 2px; }
+  .bubble-more {
+    width: 26px; height: 26px; border-radius: 50%;
+    background: var(--bg-soft); border: 1px solid var(--line); color: var(--text-dim);
+    font-size: 14px; line-height: 1; cursor: pointer; box-shadow: var(--shadow);
+  }
+  .bubble-more:active { background: var(--accent-soft); }
+  .bubble-menu {
+    display: none; position: absolute; left: 0; top: 30px; z-index: 10;
+    padding: 4px; background: var(--bg-soft); border: 1px solid var(--line);
+    border-radius: 10px; box-shadow: var(--shadow); white-space: nowrap;
+  }
+  .bubble-menu.on { display: block; }
+  .bubble-menu button {
+    display: block; width: 100%; border: none; background: none; color: var(--text);
+    text-align: left; padding: 6px 10px; font-size: 12px; cursor: pointer; border-radius: 6px;
+  }
+  .bubble-menu button:active { background: var(--accent-soft); }
 
   /* ── 正在输入 ── */
   #typing {
@@ -120,7 +191,7 @@
   #typing.on { display: flex; }
   #typing i {
     width: 5px; height: 5px; border-radius: 50%;
-    background: var(--text-dim);
+    background: var(--accent);
     animation: blink 1.2s infinite;
   }
   #typing i:nth-child(2) { animation-delay: .2s; }
@@ -132,7 +203,7 @@
     flex: 0 0 auto;
     padding: 8px 12px max(8px, env(safe-area-inset-bottom));
     border-top: 1px solid var(--line);
-    background: rgba(13,13,15,.94);
+    background: rgba(255,255,255,.92);
     backdrop-filter: blur(12px);
     display: flex;
     gap: 8px;
@@ -143,7 +214,8 @@
     resize: none;
     background: var(--bg-soft);
     border: 1px solid var(--line);
-    border-radius: 18px;
+    border-radius: 22px;
+    box-shadow: var(--shadow);
     color: var(--text);
     padding: 9px 14px;
     font: inherit;
@@ -153,19 +225,20 @@
     max-height: 132px;
     outline: none;
   }
-  textarea:focus { border-color: #3a3a40; }
+  textarea:focus { border-color: #93b4ff; }
   #send {
     flex: 0 0 auto;
     width: 38px; height: 38px;
     border-radius: 50%;
     border: none;
     background: var(--accent);
-    color: #14121a;
+    color: #ffffff;
     font-size: 18px;
     font-weight: 700;
     cursor: pointer;
     display: grid;
     place-items: center;
+    box-shadow: 0 4px 12px rgba(37,99,235,.35);
   }
   #pic {
     flex: 0 0 auto;
@@ -173,13 +246,14 @@
     border-radius: 50%;
     border: 1px solid var(--line);
     background: var(--bg-soft);
-    color: var(--text);
+    color: var(--accent);
     font-size: 16px;
     cursor: pointer;
     display: grid;
     place-items: center;
+    box-shadow: var(--shadow);
   }
-  #pic:active { background: #2b2b30; }
+  #pic:active { background: var(--accent-soft); }
 
   /* ── 图片消息 ── */
   .img-bubble {
@@ -189,7 +263,7 @@
     display: block;
     animation: pop .18s ease-out;
   }
-  /* 你发的图可以点：让她回想（重绘 + 还原度） */
+  /* 你发的图可以点：让她回想（重绘 + 语义相似度） */
   .row.user .img-bubble { cursor: pointer; }
   .recall {
     display: flex;
@@ -215,6 +289,7 @@
     border-bottom: 1px solid var(--line);
     background: var(--bg-soft);
     font-size: 13px;
+    box-shadow: var(--shadow);
   }
   #panel.on { display: block; }
   #panel h3 {
@@ -225,7 +300,7 @@
   #panel li { margin-bottom: 4px; }
   #panel li.mem {
     display: flex; align-items: flex-start; gap: 8px;
-    padding: 3px 0; border-bottom: 1px solid #232326;
+    padding: 3px 0; border-bottom: 1px solid var(--line);
   }
   #panel li.mem span { flex: 1 1 auto; }
   #panel li.mem button {
@@ -236,6 +311,67 @@
   #panel li.mem button:active { color: var(--danger); }
   #panel .kv { display: flex; justify-content: space-between; padding: 2px 0; }
   #panel .kv span:last-child { color: var(--text-dim); font-variant-numeric: tabular-nums; }
+
+  /* ── 人设面板 ── */
+  #personaPanel {
+    display: none;
+    flex: 0 0 auto;
+    max-height: 55dvh;
+    overflow-y: auto;
+    padding: 12px 14px;
+    border-bottom: 1px solid var(--line);
+    background: var(--bg-soft);
+    font-size: 13px;
+  }
+  #personaPanel.on { display: block; }
+  #personaPanel h3 {
+    margin: 0 0 8px; font-size: 11px; font-weight: 600;
+    color: var(--text-dim); text-transform: uppercase; letter-spacing: .08em;
+  }
+  #personaPanel .actions { display: flex; gap: 8px; margin-top: 10px; }
+  #personaPanel .actions button {
+    flex: 1 1 auto;
+    background: var(--bg-soft); border: 1px solid #c7d7fe; color: var(--accent);
+    border-radius: 10px; padding: 9px 6px; font-size: 12px; cursor: pointer;
+    font-weight: 600;
+  }
+  #personaPanel .actions button:active { background: var(--accent-soft); }
+  .persona-row {
+    display: flex; align-items: center; gap: 8px;
+    padding: 7px 4px; border-bottom: 1px solid var(--line);
+  }
+  .persona-row.cur { background: var(--accent-soft); border-radius: 8px; }
+  .persona-row .persona-main { flex: 1 1 auto; min-width: 0; }
+  .persona-row .persona-sub { font-size: 11px; color: var(--text-dim); margin-top: 2px; }
+  .persona-row button {
+    flex: 0 0 auto;
+    background: var(--bg-soft); border: 1px solid var(--line); color: var(--text);
+    border-radius: 8px; padding: 5px 10px; font-size: 12px; cursor: pointer;
+    box-shadow: var(--shadow);
+  }
+  .persona-row button:active { background: var(--accent-soft); }
+  .persona-row .cur-tag { color: var(--accent); font-size: 11px; }
+
+  /* ── 自定义人设表单 ── */
+  #customForm { margin-top: 12px; border-top: 1px solid var(--line); padding-top: 10px; }
+  #customForm .form-row { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
+  #customForm .form-row label { flex: 0 0 64px; font-size: 12px; color: var(--text-dim); }
+  #customForm input[type="text"], #customForm input:not([type]), #customForm select, #customForm textarea {
+    flex: 1 1 auto; min-width: 0;
+    background: var(--bg-soft); border: 1px solid var(--line); color: var(--text);
+    border-radius: 8px; padding: 7px 9px; font-size: 13px; outline: none;
+  }
+  #customForm input[type="range"] { flex: 1 1 auto; }
+  #customForm .v { flex: 0 0 34px; font-size: 11px; color: var(--text-dim); font-variant-numeric: tabular-nums; text-align: right; }
+  #customForm textarea { resize: vertical; font: inherit; }
+  /* ── MBTI 四字母开关（与大五滑杆联动）── */
+  .mbti-toggles { display: flex; gap: 6px; flex: 1 1 auto; }
+  .mbti-toggles .pair { display: flex; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; }
+  .mbti-toggles .pair button {
+    background: var(--bg-soft); border: none; color: var(--text);
+    padding: 5px 9px; font-size: 12px; cursor: pointer;
+  }
+  .mbti-toggles .pair button.on { background: var(--accent); color: #ffffff; font-weight: 700; }
 </style>
 </head>
 <body>
@@ -243,9 +379,81 @@
 <header>
   <i class="dot"></i>
   <span class="name" id="name">…</span>
+  <select id="avatarSel" title="像：记忆容器；像内可切换人格（记忆连贯）"></select>
+  <button id="personaBtn" title="人设：看/换/建人格与像">人设</button>
   <span class="meta" id="meta"></span>
+  <button id="voiceToggle" title="是否把她的回复自动转成语音" aria-pressed="false">语音：关</button>
+  <button id="settingsBtn" title="人格与语音设置">设置</button>
   <button id="toggle">状态</button>
+  <button id="logoutBtn" title="退出当前账号">退出</button>
 </header>
+
+<div id="personaPanel">
+  <h3>当前像 · <span id="personaAvatarName">…</span></h3>
+  <div id="personaList"></div>
+  <div class="actions">
+    <button id="newPersonaBtn">＋ 随机人格（本像内，记忆保持）</button>
+    <button id="openCustomBtn">＋ 自定义人格…</button>
+    <button id="newAvatarBtn">＋ 新像（独立人格与记忆）</button>
+  </div>
+
+  <div id="customForm" style="display:none">
+    <h3>自定义人设</h3>
+    <div class="form-row">
+      <label>名字</label>
+      <input id="cfName" placeholder="她的名字" maxlength="32">
+    </div>
+    <div class="form-row">
+      <label>类型标签</label>
+      <input id="cfType" placeholder="留空 = 用 MBTI 四字母" maxlength="16">
+    </div>
+    <div class="form-row">
+      <label>MBTI</label>
+      <div class="mbti-toggles">
+        <div class="pair"><button data-k="extraversion" data-l="E">E</button><button data-k="extraversion" data-l="I">I</button></div>
+        <div class="pair"><button data-k="openness" data-l="N">N</button><button data-k="openness" data-l="S">S</button></div>
+        <div class="pair"><button data-k="agreeableness" data-l="F">F</button><button data-k="agreeableness" data-l="T">T</button></div>
+        <div class="pair"><button data-k="conscientiousness" data-l="J">J</button><button data-k="conscientiousness" data-l="P">P</button></div>
+      </div>
+    </div>
+    <div class="form-row">
+      <label>作息</label>
+      <select id="cfChrono">
+        <option value="morning">晨型</option>
+        <option value="night">夜型</option>
+      </select>
+    </div>
+    <div class="form-row">
+      <label>外向</label>
+      <input type="range" id="cfEx" min="0" max="100" value="50"><span class="v" id="cfExV">50</span>
+    </div>
+    <div class="form-row">
+      <label>开放</label>
+      <input type="range" id="cfOpen" min="0" max="100" value="50"><span class="v" id="cfOpenV">50</span>
+    </div>
+    <div class="form-row">
+      <label>宜人</label>
+      <input type="range" id="cfAgr" min="0" max="100" value="50"><span class="v" id="cfAgrV">50</span>
+    </div>
+    <div class="form-row">
+      <label>尽责</label>
+      <input type="range" id="cfCon" min="0" max="100" value="50"><span class="v" id="cfConV">50</span>
+    </div>
+    <div class="form-row">
+      <label>情绪基线</label>
+      <input type="range" id="cfMood" min="-100" max="100" value="10"><span class="v" id="cfMoodV">0.10</span>
+    </div>
+    <div class="form-row">
+      <label>人设描述</label>
+      <textarea id="cfDesc" rows="12" placeholder="当前 persona.md 显示在这里，可直接修改；清空则按上面的设定自动重新生成"></textarea>
+    </div>
+    <div class="actions">
+      <button id="cfSave">保存并切换（本像内，记忆保持）</button>
+      <button id="cfSaveAsAvatar">存为新像（独立记忆）</button>
+      <button id="cfCancel">取消</button>
+    </div>
+  </div>
+</div>
 
 <div id="panel">
   <h3>当前状态</h3>
@@ -263,6 +471,7 @@
   <textarea id="input" rows="1" placeholder="说点什么" enterkeyhint="send"></textarea>
   <button id="send" aria-label="发送">↑</button>
 </footer>
+<div id="toast" class="toast" role="status" aria-live="polite"></div>
 
 <script>
 (() => {
@@ -275,6 +484,10 @@
   const stateEl = document.getElementById("state");
   const nameEl = document.getElementById("name");
   const memoryEl = document.getElementById("memory");
+  let voiceEnabled = false;
+  let voiceReady = false;
+  let voiceProviderConfigured = false;
+  let voiceGender = "female";
 
   const atBottom = () =>
     log.scrollHeight - log.scrollTop - log.clientHeight < 80;
@@ -285,7 +498,7 @@
     }
   }
 
-  function addBubble(text, role, proactive, mira) {
+  function addBubble(text, role, proactive, mira, messageId) {
     const row = document.createElement("div");
     row.className = "row " + role;
     const bubble = document.createElement("div");
@@ -298,6 +511,7 @@
     }
     bubble.textContent = text;
     row.appendChild(bubble);
+    if (role === "agent" && messageId) attachBubbleMenu(row, messageId);
     log.appendChild(row);
     scroll();
     return row;
@@ -311,12 +525,136 @@
     scroll();
   }
 
+  let toastTimer = null;
+  function showToast(text) {
+    const el = document.getElementById("toast");
+    if (!el) return;
+    el.textContent = text;
+    el.classList.add("on");
+    if (toastTimer) clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => el.classList.remove("on"), 4500);
+  }
+
+  function voiceUnavailableMessage() {
+    return voiceProviderConfigured
+      ? "当前人格还没有绑定音色，请到「设置 → 语音」创建或选择。"
+      : "MiniMax 语音服务未配置（MINIMAX_API_KEY）；请检查 .env 后重启服务。";
+  }
+
+  // ── 单条朗读 / 自动朗读 ─────────────────────────────────────
+  // 音频不落库：每次由服务端按消息 id 合成，前端按 id 缓存，避免点两次重复计费。
+  const speechCache = new Map();
+  const speechQueue = [];
+  let speechPlayingId = null;
+  let speechAudio = null;
+
+  function closeBubbleMenus() {
+    for (const menu of document.querySelectorAll(".bubble-menu.on")) {
+      menu.classList.remove("on");
+    }
+  }
+  document.addEventListener("click", closeBubbleMenus);
+
+  function attachBubbleMenu(row, messageId) {
+    const wrap = document.createElement("div");
+    wrap.className = "bubble-menu-wrap";
+    const more = document.createElement("button");
+    more.className = "bubble-more";
+    more.title = "更多";
+    more.textContent = "⋯";
+    const menu = document.createElement("div");
+    menu.className = "bubble-menu";
+    const speak = document.createElement("button");
+    speak.textContent = "语音";
+    speak.addEventListener("click", (event) => {
+      event.stopPropagation();
+      menu.classList.remove("on");
+      if (!voiceReady) {
+        showToast(voiceUnavailableMessage());
+        return;
+      }
+      showToast("正在生成语音…");
+      void enqueueSpeech(messageId);
+    });
+    more.addEventListener("click", (event) => {
+      event.stopPropagation();
+      const wasOpen = menu.classList.contains("on");
+      closeBubbleMenus();
+      if (!wasOpen) menu.classList.add("on");
+    });
+    menu.appendChild(speak);
+    wrap.appendChild(more);
+    wrap.appendChild(menu);
+    row.appendChild(wrap);
+  }
+
+  async function fetchSpeechAudio(messageId) {
+    if (speechCache.has(messageId)) return speechCache.get(messageId);
+    const res = await fetch("api/voice/message", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ messageId }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || ("语音生成失败 " + res.status));
+    if (!data.audio) throw new Error("语音服务没有返回音频");
+    speechCache.set(messageId, data.audio);
+    return data.audio;
+  }
+
+  function getSpeechAudio() {
+    if (!speechAudio && typeof Audio !== "undefined") speechAudio = new Audio();
+    return speechAudio;
+  }
+
+  function playSpeechAudio(url) {
+    const audio = getSpeechAudio();
+    if (!audio) return Promise.resolve();
+    return new Promise((resolve, reject) => {
+      audio.onended = () => resolve();
+      audio.onerror = () => reject(new Error("音频播放失败"));
+      audio.src = url;
+      const played = audio.play();
+      if (played && typeof played.catch === "function") {
+        played.catch((error) => reject(error));
+      }
+    });
+  }
+
+  async function drainSpeechQueue() {
+    if (speechPlayingId || speechQueue.length === 0) return;
+    const id = speechQueue.shift();
+    speechPlayingId = id;
+    try {
+      const audio = await fetchSpeechAudio(id);
+      await playSpeechAudio(audio);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      addSys("语音失败：" + message, true);
+      showToast("语音失败：" + message);
+    } finally {
+      speechPlayingId = null;
+      if (speechQueue.length > 0) void drainSpeechQueue();
+    }
+  }
+
+  function enqueueSpeech(messageId) {
+    if (!messageId) return;
+    if (!voiceReady) {
+      showToast(voiceUnavailableMessage());
+      return;
+    }
+    if (speechQueue.includes(messageId) || speechPlayingId === messageId) return;
+    speechQueue.push(messageId);
+    void drainSpeechQueue();
+  }
+
   /**
    * 图片气泡。
    *
    * ★ 两种来源：本地刚选的图（dataURL 直接显示）；
    *   历史/别的设备发来的图（src 是服务端的 "uploads/<name>" 路径）。
-   * ★ 你发的图可以点：让她回想（服务端从抽象记忆重绘 + 还原度打分）。
+   * ★ 你发的图可以点：让她回想（服务端从抽象记忆重绘 + 语义相似度打分）。
    */
   function addImageBubble(src, role, messageId) {
     const row = document.createElement("div");
@@ -335,7 +673,7 @@
     return row;
   }
 
-  /** 让她回想一张图：命中 → 重绘 + 还原度；没有 → 如实提示 */
+  /** 让她回想一张图：命中 → 重绘 + 语义相似度；没有 → 如实提示 */
   async function recallImage(messageId, row, img) {
     if (img.dataset.recalling) return;
     img.dataset.recalling = "1";
@@ -362,7 +700,7 @@
       }
       const note = document.createElement("div");
       note.className = "recall-note";
-      const fidelity = d.fidelity === null ? "" : ` · 还原度 ${d.fidelity}`;
+      const fidelity = d.fidelity === null ? "" : ` · 语义相似度 ${d.fidelity}`;
       const forgot = d.details && d.details.length
         ? ""
         : "（细节已经想不起来了）";
@@ -513,14 +851,15 @@
   function renderMemory(list) {
     memoryEl.innerHTML = "";
     if (!list || !list.length) {
-      memoryEl.innerHTML = "<li style='color:#8a8781'>她还不记得什么</li>";
+      memoryEl.innerHTML = "<li style='color:#64748b'>她还不记得什么</li>";
       return;
     }
     for (const f of list) {
       const li = document.createElement("li");
       li.className = "mem";
       const span = document.createElement("span");
-      span.textContent = f.text;
+      // 浏览见闻单独标注（source=browse：低置信度的外部记忆）
+      span.textContent = (f.source === "browse" ? "浏览 · " : "") + f.text;
       const del = document.createElement("button");
       del.textContent = "×";
       del.title = "删掉这条";
@@ -558,8 +897,8 @@ async function maybeMirror() {
       log.appendChild(el);
       scroll();
     }
-  } catch {
-    /* 照见失败不影响对话 */
+  } catch (error) {
+    console.error("照见失败（不影响对话）", error);
   } finally {
     mirrorBusy = false;
   }
@@ -621,7 +960,7 @@ async function poll() {
     const r = await fetch(
       "api/since?after=" + lastSeenAt +
       "&afterSeq=" + lastSeenSeq +
-      "&conv=" + (mode === "mira" ? "mirror" : "main"),
+      (mode === "mira" ? "&conv=mirror" : ""),   // 主会话由服务端按当前像取
     );
     const d = await r.json();
     for (const m of d.messages || []) {
@@ -632,11 +971,12 @@ async function poll() {
       seen.add(m.id);
 
       if (m.type === "image") addImageBubble(m.text, m.self ? "agent" : "user", m.id);
-      else addBubble(m.text, m.self ? "agent" : "user");
+      else addBubble(m.text, m.self ? "agent" : "user", false, false, m.id);
       // 照见（镜子式提醒）只在她的房间出现
       if (m.self && mode === "virgo") {
         turnCount++;
         void maybeMirror();
+        if (voiceEnabled && voiceReady && m.id) void enqueueSpeech(m.id);
       }
     }
     // ★ 服务端的 typing 是唯一真相，但它只驱动"正在输入"的小点点。
@@ -644,8 +984,8 @@ async function poll() {
     if (typeof d.typing === "boolean") {
       typing.classList.toggle("on", d.typing);
     }
-  } catch {
-    /* 网络抖动就下一轮再说 */
+  } catch (error) {
+    console.error("轮询失败（下一轮再试）", error);
   } finally {
     polling = false;
   }
@@ -662,17 +1002,93 @@ setInterval(poll, 1000);
    *   现在状态和消息都走轮询，任何代理都能过。
    */
   async function connect() {
+    // 登录账号角色：guest 只能聊天和看自己的状态，不能改人格/像设置。
+    let me = null;
+    try {
+      const r = await fetch("api/me");
+      if (r.ok) me = await r.json();
+    } catch (error) {
+      console.error("读取账号角色失败（由后续请求的错误提示兜底）", error);
+    }
+    document.body.dataset.role = me?.role || "host";
+    const logoutBtn = document.getElementById("logoutBtn");
+    if (!me || me.auth === "off") logoutBtn.style.display = "none";
+    logoutBtn.addEventListener("click", async () => {
+      await fetch("api/logout", { method: "POST" }).catch(() => null);
+      location.reload();
+    });
+    const settingsBtn = document.getElementById("settingsBtn");
+    const voiceToggle = document.getElementById("voiceToggle");
+    settingsBtn.addEventListener("click", () => { location.href = "settings"; });
+    voiceToggle.addEventListener("click", () => {
+      if (!voiceReady) {
+        showToast(voiceUnavailableMessage());
+        return;
+      }
+      voiceEnabled = !voiceEnabled;
+      localStorage.setItem("pyg-voice-enabled", voiceEnabled ? "1" : "0");
+      renderVoiceToggle();
+      if (voiceEnabled) {
+        const pronoun = voiceGender === "male" ? "他" : voiceGender === "neutral" ? "TA" : "她";
+        showToast(pronoun + "现在会给你发送语音信息");
+      }
+    });
+    if (me && me.role !== "host") {
+      if (mode === "mira") { location.replace("./"); return; }
+      document.getElementById("avatarSel").style.display = "none";
+      document.getElementById("personaBtn").style.display = "none";
+      document.getElementById("personaPanel").style.display = "none";
+      settingsBtn.style.display = "none";
+    }
+
+    function renderVoiceToggle() {
+      if (!voiceReady) {
+        voiceToggle.textContent = "语音：未配置";
+        voiceToggle.title = voiceProviderConfigured
+          ? "当前人格还没有绑定音色，请到设置里配置"
+          : "MiniMax 语音服务未配置（MINIMAX_API_KEY）";
+      } else {
+        voiceToggle.textContent = voiceEnabled ? "语音：开" : "语音：关";
+        voiceToggle.title = "是否把她的回复自动转成语音";
+      }
+      voiceToggle.setAttribute("aria-pressed", voiceEnabled ? "true" : "false");
+      voiceToggle.classList.toggle("voice-on", voiceEnabled);
+    }
+
+    async function initVoice() {
+      try {
+        const r = await fetch("api/voice/current");
+        if (r.ok) {
+          const d = await r.json();
+          voiceProviderConfigured = Boolean(d.providerConfigured);
+          voiceGender = d.voiceGender === "male" || d.voiceGender === "neutral" ? d.voiceGender : "female";
+          voiceReady = Boolean(d.available && d.providerConfigured);
+        }
+      } catch (error) {
+        console.warn("语音状态读取失败：", error);
+      }
+      let saved = false;
+      try {
+        saved = localStorage.getItem("pyg-voice-enabled") === "1";
+      } catch (error) {
+        console.warn("语音开关读取失败：", error);
+      }
+      voiceEnabled = voiceReady && saved;
+      renderVoiceToggle();
+    }
+
     async function pullState() {
       try {
         const r = await fetch("api/state");
         const d = await r.json();
         if (d && d.state) renderState(d.state);
-      } catch {
-        /* 下一轮再试 */
+      } catch (error) {
+        console.error("拉取状态失败（下一轮再试）", error);
       }
     }
 
     await pullState();
+    await initVoice();
     await loadHistory();
 
     // 状态（精力、情绪）不用每秒拉，10 秒够了
@@ -686,7 +1102,314 @@ setInterval(poll, 1000);
       meta.innerHTML = "";
       document.getElementById("toggle").style.display = "none";
       picBtn.style.display = "none";   // 镜子还看不了图片
+      voiceToggle.style.display = "none";
+      settingsBtn.style.display = "none";
       addSys("这里是镜子：她用你的方式说话。");
+    }
+
+    // ── 像（Avatar）：记忆容器 + 人格选择 ──
+    //   一个像 = 一份连贯记忆；像内切换人格，记忆/记录都还在，
+    //   只是"她是谁"换了。镜子房间没有像的概念。
+    const avatarSel = document.getElementById("avatarSel");
+    const personaPanel = document.getElementById("personaPanel");
+    const personaList = document.getElementById("personaList");
+    const personaAvatarName = document.getElementById("personaAvatarName");
+
+    /** 顶栏下拉：每个像一组，组内是它的每个人格 */
+    async function loadAvatars() {
+      try {
+        const r = await fetch("api/avatars");
+        const d = await r.json();
+        if (!d || !Array.isArray(d.avatars)) return;
+        avatarSel.innerHTML = "";
+        for (const av of d.avatars) {
+          const og = document.createElement("optgroup");
+          og.label = "像 · " + av.name;
+          for (const p of av.personas) {
+            const opt = document.createElement("option");
+            opt.value = av.id + "/" + p.id;
+            opt.textContent = p.displayName + (av.currentPersona === p.id ? "（当前）" : "");
+            if (d.current && av.id === d.current.avatarId && p.id === d.current.personaId) {
+              opt.selected = true;
+            }
+            og.appendChild(opt);
+          }
+          avatarSel.appendChild(og);
+        }
+        renderPersonaPanel(d);
+        renderChatAvatar(d.current?.chatAvatar ?? null);
+      } catch (error) {
+        console.error("读取像/头像失败", error);
+      }
+    }
+
+    /** 聊天背景头像：有就铺到消息区（cover、不拉伸），没有就用纯色 */
+    function renderChatAvatar(url) {
+      const logEl = document.getElementById("log");
+      if (!logEl) return;
+      if (url) {
+        document.documentElement.style.setProperty("--chat-avatar", `url("${url}")`);
+        logEl.classList.add("has-avatar");
+      } else {
+        logEl.classList.remove("has-avatar");
+      }
+    }
+
+    /** 人设面板：当前像的每个人格都能看到设定，一键切换，还能改设定 */
+    function renderPersonaPanel(d) {
+      const av = (d.avatars || []).find((a) => d.current && a.id === d.current.avatarId);
+      if (!av) return;
+      personaAvatarName.textContent = av.name;
+      personaList.innerHTML = "";
+      for (const p of av.personas) {
+        const row = document.createElement("div");
+        row.className = "persona-row" + (p.id === av.currentPersona ? " cur" : "");
+        const main = document.createElement("div");
+        main.className = "persona-main";
+        main.textContent =
+          p.displayName + " · " + (p.typeLabel || "?") + " · " + (p.chronotype || "?");
+        const sub = document.createElement("div");
+        sub.className = "persona-sub";
+        sub.textContent =
+          "外向 " + (p.traits?.extraversion ?? "?") +
+          " · 开放 " + (p.traits?.openness ?? "?") +
+          " · 宜人 " + (p.traits?.agreeableness ?? "?") +
+          " · 尽责 " + (p.traits?.conscientiousness ?? "?") +
+          (p.moodBaseline !== null && p.moodBaseline !== undefined
+            ? " · 情绪基线 " + p.moodBaseline : "");
+        row.appendChild(main);
+        row.appendChild(sub);
+        if (p.id === av.currentPersona) {
+          const tag = document.createElement("span");
+          tag.className = "cur-tag";
+          tag.textContent = "当前";
+          row.appendChild(tag);
+        } else {
+          const btn = document.createElement("button");
+          btn.textContent = "切换";
+          btn.addEventListener("click", async () => {
+            const res = await fetch("api/avatars/switch", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ personaId: p.id }),
+            }).catch(() => null);
+            if (res && res.ok) location.reload();
+            else {
+              const b = res ? await res.json().catch(() => ({})) : {};
+              addSys(b.error || "切换失败", true);
+            }
+          });
+          row.appendChild(btn);
+        }
+        // ★ 每个人格都能改设定（当前人格也能）
+        const edit = document.createElement("button");
+        edit.textContent = "设定";
+        edit.addEventListener("click", () => openCustomForm(p));
+        row.appendChild(edit);
+        personaList.appendChild(row);
+      }
+    }
+
+    // ── 自定义人设表单 ──
+    const customForm = document.getElementById("customForm");
+    const cf = (id) => document.getElementById(id);
+    let editingId = null;   // null = 新建；有值 = 改这个人格
+    let mbtiTouched = false; // 用户点过字母 → mbti 作为权威；否则只按滑杆
+
+    // MBTI 四字母 ↔ 大五滑杆联动：
+    //   E/I=外向 N/S=开放 F/T=宜人 J/P=尽责；字母给典型分（高 67 / 低 33），
+    //   滑杆动则字母按 50 分界线跟着变 —— 两者不可能打架。
+    const DIMS = [
+      { key: "extraversion", high: "E", low: "I", el: "cfEx", vel: "cfExV" },
+      { key: "openness", high: "N", low: "S", el: "cfOpen", vel: "cfOpenV" },
+      { key: "agreeableness", high: "F", low: "T", el: "cfAgr", vel: "cfAgrV" },
+      { key: "conscientiousness", high: "J", low: "P", el: "cfCon", vel: "cfConV" },
+    ];
+
+    function refreshMbtiLetters() {
+      for (const d of DIMS) {
+        const score = Number(cf(d.el).value);
+        const letter = score >= 50 ? d.high : d.low;
+        for (const btn of document.querySelectorAll(`.mbti-toggles button[data-k="${d.key}"]`)) {
+          btn.classList.toggle("on", btn.dataset.l === letter);
+        }
+      }
+    }
+
+    function setDim(key, score) {
+      const d = DIMS.find((x) => x.key === key);
+      if (!d) return;
+      cf(d.el).value = score;
+      cf(d.vel).textContent = score;
+      refreshMbtiLetters();
+    }
+
+    for (const btn of document.querySelectorAll(".mbti-toggles button")) {
+      btn.addEventListener("click", () => {
+        // 点字母 = 选 MBTI：该维度滑杆落到典型分（高 67 / 低 33）
+        const d = DIMS.find((x) => x.key === btn.dataset.k);
+        if (!d) return;
+        mbtiTouched = true;
+        setDim(d.key, btn.dataset.l === d.high ? 67 : 33);
+      });
+    }
+
+    function openCustomForm(p) {
+      editingId = p ? p.id : null;
+      mbtiTouched = false;
+      cf("cfName").value = p ? p.displayName : "";
+      // 类型标签：有现成四字母就用它，否则留空（保存时按滑杆重推）
+      const label = p ? (p.typeLabel || "") : "";
+      cf("cfType").value = /^[EINSTFJP]{4}$/.test(label.trim()) ? "" : label;
+      cf("cfChrono").value = p && p.chronotype === "夜型" ? "night" : "morning";
+      const setRange = (rid, vid, v) => {
+        cf(rid).value = v ?? 50;
+        cf(vid).textContent = v ?? 50;
+      };
+      setRange("cfEx", "cfExV", p?.traits?.extraversion);
+      setRange("cfOpen", "cfOpenV", p?.traits?.openness);
+      setRange("cfAgr", "cfAgrV", p?.traits?.agreeableness);
+      setRange("cfCon", "cfConV", p?.traits?.conscientiousness);
+      const mood = p && p.moodBaseline !== null && p.moodBaseline !== undefined
+        ? Math.round(p.moodBaseline * 100) : 10;
+      cf("cfMood").value = mood;
+      cf("cfMoodV").textContent = (mood / 100).toFixed(2);
+      // ★ 显示当前 persona.md 并可修改：编辑模式预填原文，
+      //   新建模式留空（保存时按设定自动生成）
+      cf("cfDesc").value = p && typeof p.personaMd === "string" ? p.personaMd : "";
+      cf("cfSaveAsAvatar").style.display = editingId ? "none" : "";
+      customForm.style.display = "block";
+      refreshMbtiLetters();
+    }
+
+    for (const [rid, vid, scale] of [
+      ["cfEx", "cfExV", 1],
+      ["cfOpen", "cfOpenV", 1],
+      ["cfAgr", "cfAgrV", 1],
+      ["cfCon", "cfConV", 1],
+      ["cfMood", "cfMoodV", 0.01],
+    ]) {
+      cf(rid).addEventListener("input", () => {
+        cf(vid).textContent = scale === 0.01
+          ? (Number(cf(rid).value) / 100).toFixed(2)
+          : String(cf(rid).value);
+        refreshMbtiLetters();
+      });
+    }
+
+    function collectForm() {
+      const letters = DIMS.map((d) =>
+        Number(cf(d.el).value) >= 50 ? d.high : d.low,
+      ).join("");
+      const data = {
+        name: cf("cfName").value.trim(),
+        typeLabel: cf("cfType").value.trim(),
+        chronotype: cf("cfChrono").value === "night" ? "night" : "morning",
+        traits: {
+          extraversion: Number(cf("cfEx").value),
+          openness: Number(cf("cfOpen").value),
+          agreeableness: Number(cf("cfAgr").value),
+          conscientiousness: Number(cf("cfCon").value),
+        },
+        moodBaseline: Number(cf("cfMood").value) / 100,
+        description: cf("cfDesc").value.trim(),
+      };
+      // ★ 只有用户明确点过字母才把 mbti 当权威提交；
+      //   否则只交滑杆分数，由服务端按同一分界线推字母。
+      if (mbtiTouched) data.mbti = letters;
+      return data;
+    }
+
+    async function saveCustom(asAvatar) {
+      const data = collectForm();
+      if (!data.name) {
+        addSys("名字不能为空", true);
+        return;
+      }
+      const res = await fetch(
+        editingId ? "api/personas/update" : "api/personas/custom",
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(editingId ? { id: editingId, ...data } : { ...data, asAvatar }),
+        },
+      ).catch(() => null);
+      if (res && res.ok) location.reload();
+      else {
+        const b = res ? await res.json().catch(() => ({})) : {};
+        addSys(b.error || "保存失败", true);
+      }
+    }
+
+    document.getElementById("openCustomBtn").addEventListener("click", () => openCustomForm(null));
+    document.getElementById("cfSave").addEventListener("click", () => void saveCustom(false));
+    document.getElementById("cfSaveAsAvatar").addEventListener("click", () => void saveCustom(true));
+    document.getElementById("cfCancel").addEventListener("click", () => {
+      customForm.style.display = "none";
+      editingId = null;
+    });
+
+    document.getElementById("personaBtn").addEventListener("click", () => {
+      personaPanel.classList.toggle("on");
+      void loadAvatars();   // 每次打开都刷新
+    });
+
+    avatarSel.addEventListener("change", async () => {
+      const parts = String(avatarSel.value || "").split("/");
+      const avatarId = parts[0] ?? "";
+      const personaId = parts[1] ?? "";
+      if (!avatarId || !personaId) return;
+      const res = await fetch("api/avatars/switch", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ avatarId, personaId }),
+      }).catch(() => null);
+      if (res && res.ok) {
+        location.reload();   // 换人/换像：整页重来，历史按新像重取
+      } else {
+        const b = res ? await res.json().catch(() => ({})) : {};
+        addSys(b.error || "切换失败", true);
+      }
+    });
+
+    /** 本像内新增人格：随机生成人设，记忆保持连贯 */
+    document.getElementById("newPersonaBtn").addEventListener("click", async () => {
+      const name = prompt("新人设的名字（留空则随机）：") || "";
+      const res = await fetch("api/personas/create", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name: name.trim() }),
+      }).catch(() => null);
+      if (res && res.ok) {
+        location.reload();
+      } else {
+        const b = res ? await res.json().catch(() => ({})) : {};
+        addSys(b.error || "创建失败", true);
+      }
+    });
+
+    /** 另建全新像：独立人格 + 独立记忆 */
+    document.getElementById("newAvatarBtn").addEventListener("click", async () => {
+      const name = prompt("新像的名字：");
+      if (!name || !name.trim()) return;
+      const res = await fetch("api/avatars/create", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name: name.trim() }),
+      }).catch(() => null);
+      if (res && res.ok) {
+        location.reload();
+      } else {
+        const b = res ? await res.json().catch(() => ({})) : {};
+        addSys(b.error || "创建失败", true);
+      }
+    });
+
+    if (mode === "mira") {
+      avatarSel.style.display = "none";
+      document.getElementById("personaBtn").style.display = "none";
+    } else {
+      void loadAvatars();
     }
 
     // ★ 界面显示全部历史；她只看到窗口内的那些（这是两件事）
@@ -697,7 +1420,7 @@ setInterval(poll, 1000);
         q += (q ? "&" : "?") + "beforeSeq=" + beforeSeq;
       }
       q += (q ? "&" : "?") + "limit=50";
-      q += "&conv=" + (mode === "mira" ? "mirror" : "main");
+      q += mode === "mira" ? "&conv=mirror" : "";   // 主会话由服务端按当前像取
       let d;
       try {
         const r = await fetch("api/history" + q);
@@ -736,6 +1459,7 @@ setInterval(poll, 1000);
         b.className = "bubble";
         b.textContent = m.text;
         row.appendChild(b);
+        if (m.self && m.id) attachBubbleMenu(row, m.id);
         frag.appendChild(row);
       }
       log.insertBefore(frag, log.firstChild);

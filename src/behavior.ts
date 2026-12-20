@@ -10,11 +10,14 @@
  *   每人一份 behavior.json。采样器复用 expression.ts 的启发式与 verbosity 漂移。
  */
 
+import { logWarn } from "./log.ts";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { driftVerbosity, looksLikeQuestion, looksNegative } from "./expression.ts";
-import type { Affect, PersonaConfig } from "./types.ts";
+import { personaDir } from "./paths.ts";
+import { loadBehaviorFromRegistry } from "./registry.ts";
+import type { Affect } from "./types.ts";
 
 // ---------------------------------------------------------------- 类型
 
@@ -105,6 +108,27 @@ export interface BehaviorContext {
   memoryTopics?: ReadonlySet<string>;
 }
 
+/**
+ * 模型选择"这一轮不回"时只输出这个标记。
+ *
+ * ★ 回不回由模型判断，不是代码掷骰子（人类作者批注：
+ *   「应当由 LLM 判定，该句是否可以『不回答』。某些话语是期待回应的。」）。
+ *   代码只做两件事：把"可以不回"写进提示，以及认出这个标记。
+ */
+export const SILENCE_REPLY = "[[不回]]";
+
+/** 识别模型输出的"不回"标记；容忍代码块、首尾空白与句末标点 */
+export function isSilenceReply(raw: string): boolean {
+  const t = raw
+    .trim()
+    .replace(/^```[a-zA-Z]*\s*/, "")
+    .replace(/```$/, "")
+    .trim()
+    .replace(/[。.!！?？]+$/u, "");
+  // 模型偶尔会换一种括号写法；只在整条内容就是这几个标记时才算不回
+  return t === SILENCE_REPLY || t === "【不回】" || t === "（不回）" || t === "<不回>";
+}
+
 export interface TurnSample {
   /** 本轮触发的行为 */
   acts: Record<ActName, boolean>;
@@ -175,10 +199,21 @@ export function loadBehavior(personaDir: string): BehaviorSpec {
   if (!existsSync(path)) return defaultBehavior();
   try {
     return JSON.parse(readFileSync(path, "utf8")) as BehaviorSpec;
-  } catch {
+  } catch (error) {
+    logWarn("behavior/loadBehavior", error);
     // 文件坏了也不该让人格无法启动
     return defaultBehavior();
   }
+}
+
+/**
+ * 按人格 id 加载行为模型 —— **注册表（数据库）优先，文件兜底**。
+ * 与 loadPersona 同一原则：行为也是数据，运行时以库为准。
+ */
+export function loadBehaviorForPersona(personaId: string): BehaviorSpec {
+  const fromDb = loadBehaviorFromRegistry(personaId);
+  if (fromDb) return fromDb;
+  return loadBehavior(personaDir(personaId));
 }
 
 // ---------------------------------------------------------------- 情境判定
@@ -315,9 +350,11 @@ export function sampleTurn(
     acts[act] = rng() < p;
   }
 
-  // --- 沉默：一旦命中，本轮不发任何消息 ---
-  // 测试钩子：强制沉默，用来验证"沉默时也不能丢抽取"
-  if (acts.silence || process.env["PYGMALION_FORCE_SILENCE"] === "1") {
+  // --- 沉默：只作为给模型的倾向，不再由代码直接吞掉整轮 ---
+  // ★ 人类作者批注：回不回应当由 LLM 判断（某些话语是期待回应的）。
+  //   代码这里只保留环境变量钩子，用来验证"沉默时也不能丢抽取"。
+  //   acts.silence 仍按状态采样，renderDirective 会把它当成"此刻不太想接"的提示。
+  if (process.env["PYGMALION_FORCE_SILENCE"] === "1") {
     return {
       acts,
       probabilities,
@@ -416,50 +453,34 @@ function pct(p: number): string {
  *   真人写 60 字是"三个短句放在同一条里"，不是"一个 60 字的句子"。
  *   所以这里要同时给出**总长度**和**句子数**。
  */
-function sentenceGuide(
-  chars: number,
-  lo: number,
-  hi: number,
-  messageCount: number,
-): string {
+function sentenceGuide(chars: number, messageCount: number): string {
   const multi = messageCount > 1;
   const suffix = multi
     ? `（${messageCount} 条里至少有一条是这个长度，其余可以短）`
     : "（写在同一条里，不要拆成多条发）";
 
-  // ★ 长消息给骨架，不给数字。
-  //   实测只给"目标 96 字"时，模型写到 42 就停 —— 它不知道能长在哪。
-  //   给出三层结构，等于告诉它"长在这三件事上"。
-  // ★ 真人的长消息常常不是"一条长消息"，而是"先应一声，再展开一段"。
-  //   所以多条的时候不要让她每条都长 —— 第一条短，第二条才是展开。
   if (chars >= 45 && messageCount > 1) {
     const sentences = Math.max(3, Math.round(chars / 20));
     return [
-      `发 ${messageCount} 条：**第一条只要几个字**（应一声："嗯"/"行"/"这样"），`,
-      `**第二条约 ${chars} 字**（${lo}–${hi} 字），由 ${sentences} 句组成，把话说完。`,
-      `这是真人最自然的样子：先应一声，再展开。`,
+      `发 ${messageCount} 条：第一条只要几个字（应一声），第二条写 ${chars} 字，`,
+      `由 ${sentences} 句组成，把话说完。`,
     ].join("\n");
   }
 
   if (chars >= 45) {
     const sentences = Math.max(3, Math.round(chars / 20));
     return [
-      `最长那条约 ${chars} 字（${lo}–${hi} 字），分三层说，写成 ${sentences} 句左右的连续段落：`,
-      `① 一句判断 —— 你怎么看这件事。不要复述他说的话。`,
-      `② 一个具体观察 —— 从他刚说的话里抓一个细节，说出他没说的那半句。`,
-      `③ 一句收口 —— 可以是断言、也可以是问题。不要总结，不要安慰。`,
-      `三层连在一起写在同一条里，不要加序号，不要分段发。${suffix}`,
+      `这一条写 ${chars} 字，由 ${sentences} 句组成：`,
+      `① 一句判断 ② 一个具体观察 ③ 一句收口`,
+      `三层连在一起写，不要加序号。${suffix}`,
     ].join("\n");
   }
 
   if (chars <= 20) {
-    return `最长那条约 ${chars} 字（${lo}–${hi} 字），一两句话${suffix}。`;
+    return `这一条写 ${chars} 字，一两句话${suffix}。`;
   }
   const sentences = Math.max(2, Math.round(chars / 20));
-  return (
-    `最长那条约 ${chars} 字（${lo}–${hi} 字），` +
-    `由 ${sentences} 句左右的短句组成${suffix}。`
-  );
+  return `这一条写 ${chars} 字，由 ${sentences} 句组成${suffix}。`;
 }
 
 /**
@@ -471,14 +492,12 @@ function sentenceGuide(
  */
 export function renderDirective(sample: TurnSample, spec?: BehaviorSpec): string {
   const chars = sample.sentenceChars;
-  const lo = Math.max(3, Math.round(chars * 0.6));
-  const hi = Math.round(chars * 1.3);
 
   const lines = [
     "## 这一轮",
     "",
     `条数：${sample.messageCount} 条`,
-    sentenceGuide(chars, lo, hi, sample.messageCount),
+    sentenceGuide(chars, sample.messageCount),
   ];
 
   const on: string[] = [];
@@ -498,11 +517,26 @@ export function renderDirective(sample: TurnSample, spec?: BehaviorSpec): string
   };
 
   for (const [name, value] of Object.entries(sample.acts)) {
+    // 沉默不再由代码决定，也不写进"本轮不必" —— 否则会变成"必须回"。
+    if (name === "silence") continue;
     (value ? on : off).push(label[name as ActName]);
   }
 
   if (on.length > 0) lines.push(`本轮倾向：${on.join("；")}`);
   if (off.length > 0) lines.push(`本轮不必：${off.join("；")}`);
+
+  lines.push(
+    "",
+    "## 回不回",
+    "",
+    "回不回由你判断，不是必须回。",
+    "他提问、求助、说自己在难受，或者明显在等你回应的时候，必须回。",
+    "如果他只是「嗯」「哦」「好」这类语气词、或者像在自言自语，你可以不回。",
+    `如果决定这一轮不回：只输出 ${SILENCE_REPLY}，不要写别的话，也不要解释。`,
+  );
+  if (sample.acts.silence) {
+    lines.push("（你此刻也不太想接，但这条该不该回，还是由你看完他的话来定。）");
+  }
 
   if ((spec?.lexicon?.length ?? 0) > 0) {
     lines.push(

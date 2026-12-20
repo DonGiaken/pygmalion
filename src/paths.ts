@@ -74,9 +74,36 @@ export function personaMemoryDir(personaId: string): string {
   return join(personaDir(personaId), "memory");
 }
 
+/** 音色样本：上传的原始音频只落在数据目录，不随代码/备份脚本外泄。 */
+export function voiceSamplesRoot(): string {
+  return join(dataRoot(), "voices", "samples");
+}
+
 /** 聊天记录库的位置（独立组件，和人格数据同级但分开） */
+/** 运行日志目录：与 data 分开，默认 <项目根>/logs。 */
+export function logsDir(): string {
+  if (isTestMode()) return join(tmpdir(), "pygmalion-test-logs");
+  return join(PROJECT_ROOT, "logs");
+}
+
 export function chatlogPath(): string {
   const override = process.env["CHATLOG_DB"];
   if (override) return resolve(override);
   return join(dataRoot(), "chatlogs", "chat.sqlite3");
+}
+
+/**
+ * 人格注册表的位置（src/registry.ts）。
+ *
+ * ★ 人格/行为/记忆都是数据：注册表存所有人格的 id、active 标记与
+ *   配置全文，运行时以它为源；data/personas/<id>/ 下的文件是磁盘副本
+ *   （工具链与备份直接读文件）。
+ */
+export function registryPath(): string {
+  return join(dataRoot(), "registry.sqlite3");
+}
+
+/** 联系人（host / guest）、账号、像↔联系人会话映射与关系状态。 */
+export function contactsPath(): string {
+  return join(dataRoot(), "contacts.sqlite3");
 }

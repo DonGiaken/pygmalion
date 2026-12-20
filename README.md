@@ -2,7 +2,13 @@
 
 > *eburnea virgo* — 象牙少女
 
-情感陪伴型机器人。**长期关系型**，单用户，数据本地。
+情感陪伴型机器人。**长期关系型**，部署内有一个 host 主人账号和若干 guest 访客联系人（各自独立聊天/关系状态）。记忆主库为**独立 SurrealDB 4.1.0 服务**，Compose 管理，数据显式绑定到 `data/memory-surreal/`，应用通过官方 SDK 连接；可用 SurrealQL/Surrealist 手动访问线上数据库；聊天记录/人格注册表/联系人/网页账号仍使用 SQLite。
+
+> **记忆存储已切换**：已有记忆从聊天记录重新生成，不再要求导入旧记忆 SQLite。每条聊天消息先保存，模型只评定初始 `strength`，不决定是否记住；提炼出的事实排在**回想之后**写入，带 `validFrom` / `validTo` 现实有效期（「我过去是程序员」不等于现在也是）。原 Qwen embedding 配置继续使用。见[部署与聊天重建指南](<docs/memory-surreal-migration.md>)与[事实提炼与时间有效性](<docs/feature-fact-extraction.md>)。开发测试不读取真实聊天或调用真实模型。
+
+> **当前聊天状态是缓存**：话题线、未说完的线索、短期语气/长度保存在 `memory/chats/` 与 `memory/virgo-state.json`，不是长期记忆；24 小时不聊会回基准。上下文窗口已从 12 轮扩到 24 轮。见[当前聊天状态](<docs/feature-chat-state.md>)。
+
+> **多账号与 QQ**：`.env` 的 `PYGMALION_USER/PASSWORD` 只在首次启动、数据库还没有 host 网页账号时引导一次；之后登录以数据库为准，不开放公开注册。host 用 `pnpm account` 创建 guest（聊天界面不提供新增用户入口）；切换账号时点右上角「退出」再用另一个账号登录。guest 只能聊天/看自己的状态，不能改人格、像、账号设置。QQ 官方机器人（WebSocket）通过 `QQ_BOT_APP_ID/QQ_BOT_APP_SECRET` 接入，QQ OpenID 映射到联系人；群聊默认只回 @，`QQ_BOT_GROUP_REPLY=all` 需先在平台开启接收所有群消息。
 
 > 想先看现状？读 [docs/STATUS.md](docs/STATUS.md) —— 一页读完，数字、边界、已知缺陷。
 > 想知道卡在哪？读 [docs/DECISIONS.md](docs/DECISIONS.md) —— 需要你拍板的事。
@@ -29,15 +35,83 @@
 
 ## 快速开始
 
+推荐沿用本机 Docker 部署（已有 nginx 共享网络）：
+
 ```bash
-pnpm install
-cp .env.example .env     # 填写 LLM_BASE_URL / LLM_API_KEY / LLM_MODEL
-pnpm web                 # 网页版 → http://127.0.0.1:8787
+cp .env.example .env     # 首次配置；已有 .env 不要覆盖。填写 LLM、首次 host 引导和 NGINX_NETWORK
+sh deploy/init-memory.sh # 生成/校验数据库凭据并准备 data/memory-surreal
+# 已有聊天记录先按下面指南停写、备份并重建记忆；不需要找旧记忆 SQLite
+# 全新部署，或完成聊天重建后：
+docker compose up -d --build
+# 手动查数据库：docker compose exec surrealdb /surreal sql --endpoint http://127.0.0.1:8000 --ns pygmalion --db memory
+# 网页版 → http://127.0.0.1:8791（nginx 仍反代 pygmalion:8787）
+# host 账号登录后，guest 由宿主机 CLI 创建（聊天界面不提供新增用户入口）：
+# pnpm account create-guest --username=alice --password=... --display-name=Alice
 ```
 
-命令行版：`pnpm chat`
+[完整部署](<docs/deploy.md>) · [已有聊天记录的一组重建命令](<docs/memory-surreal-migration.md#4-历史重建>)。记忆是独立 SurrealDB 服务，数据在宿主机 `data/memory-surreal/`，随 `data/` 一并备份；端口只发布到 `127.0.0.1:8000`，手动查询方法见[数据库手动访问](<docs/memory-surreal-migration.md#2-手动访问线上数据库>)。
+
+自行部署数据库时配置 `PYGMALION_MEMORY_SURREAL_URL/NS/DB/USER/PASSWORD`，再使用 `pnpm install && pnpm web` 或命令行版 `pnpm chat`。它不会自动连接未发布端口的 Compose 数据库。
+
+### 接入 QQ 官方机器人（可选）
+
+1. 在 [QQ 开放平台](https://bot.q.qq.com/open) 创建机器人，拿到 AppID / AppSecret；按平台要求配置 IP 白名单。
+2. `.env` 填 `QQ_BOT_APP_ID`、`QQ_BOT_APP_SECRET`；群聊默认 `QQ_BOT_GROUP_REPLY=at`（只回 @机器人）。
+   如果要回群里所有消息，先在平台/群设置里让机器人接收所有消息，再设 `QQ_BOT_GROUP_REPLY=all`。
+3. 重启服务。QQ 用户的 OpenID 第一次出现时会自动成为一个 guest 联系人；同一 OpenID 以后都回到同一个人。
+   guest 由 `pnpm account create-guest` 创建（聊天界面没有新增用户入口）；给已有联系人（包括 QQ 自动识别出的 guest）开网页登录，用 `pnpm account contacts` 查看联系人，再执行 `pnpm account create-guest --contact-id=...`；`pnpm account bind-qq` 可把 QQ OpenID 绑定到已有联系人。
+4. 群聊消息会进入同一份群会话，按发言人显示姓名；群成员各自仍是独立联系人。
+
 
 任何 **OpenAI 兼容**接口都可以：DeepSeek / OpenAI / Moonshot / 本地 vLLM 等。
+
+### 让她说话（MiniMax TTS，可选）
+
+在 `.env` 填 `MINIMAX_API_KEY`，重启服务。host 登录后打开 `/settings` →「语音」：可以文字描述创建音色、上传样音并克隆、试听、对音色做参数微调，并绑定到当前人格。
+
+聊天页顶栏有「语音：开/关/未配置」开关；关闭时也可以点她气泡旁的「⋯」→「语音」。文字仍然是主数据，音频不写记忆。设置页里编辑当前音色会覆盖原记录，只有点「＋ 新加音色」才会新增；MiniMax 余额不足（1008）会明确提示。音色快速复刻需要 MiniMax 账号完成实名认证；设计/复刻出的音色 7 天内没用于合成会被平台删除。实现细节与边界见 [语音功能](docs/feature-voice.md)。
+
+### 抓包：实时看她每次发给模型的请求
+
+`.env` 里加两行，然后重启（不用重建）：
+
+```bash
+# .env
+LLM_TRACE=1
+LLM_TRACE_LOG=/app/logs/llm.log
+
+mkdir -p logs
+docker compose restart pygmalion
+
+# 发一句话给她，然后宿主机上看
+tail -f logs/llm.log
+```
+
+- `LLM_TRACE_LOG` 不写的话默认落在 `data/llm.trace.log`。
+- 运行错误日志默认写 `logs/errors.log`（可用 `PYGMALION_ERROR_LOG` 覆盖），由 `src/log.ts` 自动创建目录和文件。
+- 日志文件在**第一次 LLM 调用后才出现**，先发一句话再 tail。
+- 关掉：把 `LLM_TRACE` 删掉或改成 `0`，再 `docker compose restart`。
+
+每个请求 / 响应各一行，`event` 是 `req`（发出去）/ `res`（模型原文）/ `err`（报错）；
+`kind` 标明用途：`chat-main` 主对话、`extract` 记忆评分（兼容旧抽取）、`afterthought` 余念、
+`narrative` 自我描述重算。
+
+- **永远不含 `Authorization`**——API key 不会落盘。
+- 想常开（重启也在）：`.env` 里设 `LLM_TRACE=1`。
+- 路径可改：`LLM_TRACE_LOG` / `LLM_TRACE_FLAG`。
+
+### 她能查时间、能联网搜索
+
+她的工具（需要时她自己调用，不用就不用）：
+
+| 工具 | 干什么 | 成本 |
+|---|---|---|
+| `get_time` | 查现在的日期时间，答「今天几号」「几点了」 | 免费 |
+| `search_web` | 搜新的事实（新闻/天气/最新进展） | 5 元 / 千次 |
+| `recall` | 语义检索更早的聊天记忆（不是 SQLite 关键词搜索） | 免费（embedding 复用现有配置） |
+
+搜索走 DeepSeek 的 Search API；`PYGMALION_SEARCH=0` 可单独关掉。
+（官方服务端"联网工具"不能和她的其它 function tools 并存，所以不用那个。）
 
 ### 从手机访问
 
@@ -60,18 +134,14 @@ PYGMALION_PORT=8788 pnpm web
 
 ### 测试与真实记忆是隔离的
 
-```
-virgo/memory/      ← 你的真实记忆。任何测试都不碰
-_smoke/            ← 冒烟测试自己生成的人格，跑完即删
+```bash
+pnpm typecheck
+pnpm test:memory                # 隔离套件，无真实凭证/服务，含全消息记忆与聊天重建
 ```
 
-`scripts/smoke-test.sh` 会：
-1. 用 `new-persona` 现生成一个 `_smoke` 人格（**完全不读 `virgo` 的任何文件**）
-2. 跑完全部检查
-3. 校验 `virgo/memory` 的指纹没变（第 10 节），不符就报错
+普通测试在临时目录运行，清空继承的 API 凭证，使用隔离仓储替身，不打开真实记忆库。真实数据库的持久化、owner 隔离和查询直接用 `surreal sql` 验证，见[手动访问](<docs/memory-surreal-migration.md#2-手动访问线上数据库>)。
 
-> 历史上出过一次事故：测试把「是产品经理」「最近经常失眠」写进了真实记忆，
-> 而那是我 mock 里的测试语料。第 10 节那个指纹校验就是为此加的。
+[旧 smoke 入口](<scripts/smoke-test.sh>) 现在只包装类型检查与隔离回归，**不再代表旧版整套 HTTP E2E/跨进程持久性测试**。历史直接 SQL 操作记忆库的检查已退役，不能通过给生产添加 SQLite 回退来维持它们。
 
 ### 纠正她记错的东西
 
@@ -82,11 +152,20 @@ _smoke/            ← 冒烟测试自己生成的人格，跑完即删
 
 ```bash
 pnpm new-persona <id> [--seed=N] [--force]   # 生成一个新的她
-bash scripts/smoke-test.sh                    # 26 项端到端检查
+pnpm account list                            # 查看网页账号
+pnpm account create-host --username=chen --password=...   # 首次创建 host；已存在时重置密码
+pnpm account create-guest --username=alice --password=... --display-name=Alice
+pnpm account check-password --username=alice --password=...   # 只查账号库，不改服务
+printf '%s' '密码' | pnpm account set-password --username=alice --password-stdin
+pnpm account contacts                        # 查看联系人与渠道账号
+pnpm account bind-qq --contact-id=guest-... --openid=...
+bash scripts/smoke-test.sh                 # 类型检查 + 隔离记忆回归（非完整 HTTP E2E）
+pnpm mira voicetest                        # 语音层 mock 测试（不联网）
+pnpm mira pagetest                         # 网页脚本（聊天页）
 node --experimental-strip-types scripts/check-expression.ts   # 采样回归
 ```
 
-没有 API key 也能验证整条链路：
+没有 LLM API key 时可手动使用 mock；以下仍是正常 Web 运行，**会写入 SurrealDB 记忆库**。验证请使用独立测试数据根和测试库，不能指向真实数据：
 
 ```bash
 node scripts/mock-llm.mjs &              # 冒充接口
@@ -124,34 +203,42 @@ docs/                          设计文档（讨论结论的封存）
   spec-expression-baseline.md  表达层基线（L1 通用 + L3 硬约束）
   feature-personality-init.md  人格初始化与大五问卷匹配
   feature-social-browsing.md   社交浏览与外部接触（未实现）
+  feature-voice.md             语音（MiniMax TTS / 音色管理）与边界
 
 prompts/                       提示词（数据，不是代码）
   expression.md                表达基准：频率规格 + 硬约束
-  extract.md                   记忆抽取器
+  extract.md                   消息记忆初始强度评分器
   self-narrative.md            自我描述
 
 public/
   index.html                   网页界面（单页，无构建步骤，内联 CSS/JS）
+  settings.html                人格与语音设置（独立页面）
 
-virgo/                         默认人格
-  config.json                  四维分数、分档、作息、情绪基线
-  persona.md                   行为化的人格描述（由生成器产出，勿手改）
-  memory/                      ★ 她的记忆（已 gitignore，私人数据）
-    facts.jsonl                关于用户的事实
-    facts.archive.jsonl        被遗忘（归档）的事实
-    affect.json                情绪与关系状态
-    history.jsonl              对话历史
-    self_narrative.md          她的自我描述
+data/                          ★ 真实数据（已 gitignore，私人数据）
+  personas/virgo/
+    config.json  persona.md  behavior.json
+    memory/                    状态与短期缓存文件
+  memory-surreal/              长期记忆主库（SurrealDB，按 scope 隔离）
+  chatlogs/chat.sqlite3        聊天原文与搜索索引
+  registry.sqlite3             人格 / 像 / 音色注册表
+  voices/samples/              上传的复刻样音（仅服务端读取）
+  contacts.sqlite3             host/guest 联系人、网页账号、渠道账号、关系状态与会话映射
+seed/personas/virgo/           人格 seed 模板（进 git）
 
 scripts/
   mock-llm.mjs                 开发用 mock 接口（无需 API key）
-  smoke-test.sh                端到端冒烟测试（26 项）
+  smoke-test.sh                类型检查 + 隔离记忆回归兼容入口
   check-expression.ts          采样分布回归（防止退化成常数）
+  test-voice.ts                语音层 mock 测试（不联网）
 
 src/
   session.ts                   ★ 会话层：CLI 与网页共用，避免两份实现漂移
   index.ts                     CLI 入口
-  server.ts                    网页版入口（HTTP + SSE，零依赖）
+  server.ts                    网页版入口（HTTP + 轮询，零依赖）
+  voice.ts                     MiniMax TTS / 音色设计 / 音色复刻
+  web-accounts.ts              网页账号开通（host 引导 / guest）
+  qq-bridge.ts                 QQ 官方机器人 WebSocket 协议层
+  auth.ts                      scrypt 密码摘要 + 多账号会话
   prompt.ts                    prompt 组装
   llm.ts                       OpenAI 兼容客户端
   state.ts                     精力曲线
@@ -159,7 +246,11 @@ src/
   expression.ts                ★ 表达层模糊控制（每轮概率采样）
   memory.ts                    记忆存储、检索、去重、遗忘
   extract.ts                   记忆写回管线
-  persona-gen.ts               L2 人格生成器
+  persona/                     ★ 人格模块（独立：类型 / 内容 / 生成 / 渲染）
+    types.ts                   人格领域类型（src/types.ts 从这里 re-export）
+    content.ts                 分数区间与人格底色固定文案（内容层）
+    core.ts                    生成与渲染逻辑、共享公式（bandsOf / moodBaselineOf）
+    index.ts                   公共出口
   new-persona.ts               生成人格的 CLI
   rng.ts                       可复现随机
   types.ts                     共享类型
@@ -215,10 +306,11 @@ src/
 - [x] 情绪与关系状态（惯性、衰减、修复期）
 - [x] 退缩机制与主动性（三次没回就不再主动）
 - [x] **记忆层**：抽取、检索、去重、冲突检测、遗忘、持久化
-- [x] **L2 人格生成器**（16 型 × 分档随机 → 行为化描述）
+- [x] **人格生成器**（独立模块 `src/persona/`：16 型 × 分档随机 → 固定人格底色描述）
 - [x] **表达层模糊控制**：概率采样 + 情境调节 + 防连珠炮
 - [x] **长度漂移模型**：会话级话量潜变量 + 长尾（单句 p50=12，偶发 40–90 字）
-- [x] **网页界面**（HTTP + SSE，零依赖，手机可用）
+- [x] **网页界面**（HTTP + 轮询，零依赖，手机可用）
+- [x] **语音**（MiniMax TTS：host 管理音色、聊天语音开关、单条朗读；不做全双工）
 - [x] CLI 对话链路 + 端到端冒烟测试（26 项全通过）
 - [ ] 守卫层（一致性检查）
 - [ ] L2 生成器接入大五问卷（目前是纯随机）
@@ -229,11 +321,14 @@ src/
 
 - **印象层（impressions）只有 schema，没有生产者** —— 它来自社交互动，社交未实现
 - **大五问卷未接入** —— 目前人格是纯随机生成，`docs/feature-personality-init.md` 的匹配流程还没做
-- **没有向量检索** —— 用字符二元组 + 时间衰减 + 重要性加权。事实多了以后需要升级
+- **记忆全量快照检索** —— 已有同模型/同维数的向量检索与字面降级，SurrealDB 服务为权威存储；暂未实现远端 ANN、分页加载或大规模性能验证
 - **守卫层未实现** —— 没有"她今天不像她"的检测
 - **情绪只有效价，没有唤醒度**
-- **网页版没有鉴权** —— 绑定 `0.0.0.0` 时同网络任何人都能打开；要在不可信网络用，需要 SSH 转发
-- **单会话** —— 网页版同时只服务一个对话流，多标签页会共享同一份状态
+- **公开注册未实现，也不开放** —— host 创建 guest 账号；第一个 host 仍由 `.env` 一次性引导或 `pnpm account create-host`
+- **host 不自动看到 guest 的聊天** —— 每个联系人只看自己的会话；host 目前也没有跨 guest 的浏览界面（数据在库里，需后续做管理视图）
+- **QQ 群聊的默认回复范围是 @机器人** —— 群全量消息需要平台/群主授权，且可能产生大量模型调用
+- **群聊/多渠道绑定仍在初始阶段** —— 网页账号、QQ OpenID、群成员都映射到联系人，但「把两个已存在的账号合并成一个」还没有确认流程
+- **语音只支持网页端** —— QQ 语音消息未接；语音开关是浏览器本地偏好；不是全双工语音对话
 
 ---
 
@@ -263,6 +358,20 @@ pnpm mira test            # 38 项端到端冒烟，不需要 key ✓
 **单元测试和冒烟测试都不需要 `.env`** —— 它们用内置的 mock 接口。
 只有真正聊天才需要 API key。
 
+### 人格是数据（多个人格并存）
+
+人格、行为、记忆都是数据，存 `data/personas/<id>/` 并登记在注册表
+`data/registry.sqlite3`（见 docs/persona-registry.md）。默认人格来自注册表：
+
+```bash
+pnpm new-persona 小满        # 随机生成一个新人格（或 mira build 从语料长一个）
+curl localhost:8787/api/personas            # 人格列表与 active
+curl -X POST localhost:8787/api/personas/active -d '{"id":"小满"}'   # 切换
+```
+
+服务端按请求的 `persona` 字段路由到对应人格（每人独立的记忆/状态/对话），
+`PYGMALION_PERSONA` 环境变量仍是显式覆盖。
+
 ### 聊天
 
 ```bash
@@ -282,7 +391,13 @@ pnpm chat     # 命令行
 pnpm mira                       # 列出所有命令
 pnpm mira facets mira/corpus.jsonl   # 你有哪些说话切面
 pnpm mira chat   mira/corpus.jsonl --half=all --facet=emotional
+pnpm mira build  mira/corpus.jsonl   # 语料 → 完整 persona（与 virgo 同构）
+pnpm mira build  mira/corpus.jsonl --yes --id=mira  # 真跑，写 data/personas/mira/
 ```
+
+`build` 把语料反推成一个人：config（五维分数）+ behavior（实测风格映射）+
+persona.md（附真实原句）+ 记忆（事实、对话史、自我叙事），
+丢进 `data/personas/<id>/` 就能被引擎原样运行。默认 dry-run，不花钱。
 
 ### 一次典型的测量流程
 

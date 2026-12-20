@@ -9,11 +9,13 @@
  *   重测问卷只改变"推荐"，不改变她。
  */
 
+import { logWarn } from "./log.ts";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
-import { generatePersona } from "./persona-gen.ts";
+import { generatePersona } from "./persona/index.ts";
 import { PROJECT_ROOT, personaDir } from "./paths.ts";
+import { syncPersonaFromDisk } from "./registry.ts";
 import type { PersonaConfig } from "./types.ts";
 
 function main(): void {
@@ -54,7 +56,8 @@ function main(): void {
         config.createdAt = previous.createdAt;
         console.log(`（保留原出生时间 ${previous.createdAt}）`);
       }
-    } catch {
+    } catch (error) {
+      logWarn("new-persona/previous-config", error);
       /* 旧文件坏了就忽略 */
     }
   }
@@ -62,6 +65,9 @@ function main(): void {
   mkdirSync(dir, { recursive: true });
   writeFileSync(configPath, JSON.stringify(config, null, 2) + "\n", "utf8");
   writeFileSync(personaPath, markdown, "utf8");
+
+  // ★ 人格是数据：写盘后同步进注册表（数据库），运行时以库为准。
+  syncPersonaFromDisk(id);
 
   console.log(`已生成 ${id}`);
   console.log(`  类型标签：${config.typeLabel}`);

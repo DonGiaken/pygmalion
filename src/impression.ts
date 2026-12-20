@@ -16,6 +16,7 @@
  *   所以这个模块的产出只喂给 affect，不碰记忆库里的事实。
  */
 
+import { logWarn } from "./log.ts";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
@@ -68,7 +69,8 @@ export function loadImpressions(dir: string): Impression[] {
       const raw = JSON.parse(line) as Impression;
       // 防御：任何实现都不该让 detail 有值
       out.push({ ...raw, detail: null });
-    } catch {
+    } catch (error) {
+      logWarn("impression/load", error);
       /* 跳过坏行 */
     }
   }

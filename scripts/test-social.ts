@@ -110,6 +110,28 @@ console.log("\n── 生活时刻：印象归一化与节律守卫 ──");
   rmSync(dir, { recursive: true, force: true });
 }
 
+console.log("\n── 生活时刻：浏览记忆归一化（2026-12 用户拍板：浏览也要有记忆）──");
+{
+  const { coerceBrowseMemories } = await import("../src/life.ts");
+
+  eq(
+    "记忆输出归一化（confidence/importance 夹进低档）",
+    coerceBrowseMemories([
+      { text: "最近有款新游戏PV大家都在讨论", confidence: 0.5, importance: 0.4 },
+      { text: "越界的置信度被夹住", confidence: 0.99, importance: 0.9 },
+      { text: "没有数值的用默认低档", confidence: "x", importance: undefined },
+      { text: "", confidence: 0.5, importance: 0.4 },
+      "垃圾行",
+    ]),
+    [
+      { text: "最近有款新游戏PV大家都在讨论", confidence: 0.5, importance: 0.4 },
+      { text: "越界的置信度被夹住", confidence: 0.6, importance: 0.5 },
+      { text: "没有数值的用默认低档", confidence: 0.5, importance: 0.3 },
+    ],
+  );
+  eq("非数组输出 → 空", coerceBrowseMemories({ text: "x" }), []);
+}
+
 console.log(`\n════════════════════════════`);
 console.log(`  通过 ${pass} · 失败 ${fail}`);
 if (fail > 0) process.exitCode = 1;

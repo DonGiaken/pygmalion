@@ -43,7 +43,11 @@ export interface LlmConfig {
 // ---------------------------------------------------------------- 请求抓包
 
 /**
- * 抓包开关：LLM_TRACE=1 时，把发往 LLM 的请求与响应**逐行追加**到一个日志文件。
+ * 抓包开关。两种开启方式：
+ *
+ *   1) 启动时 `LLM_TRACE=1`（常开）
+ *   2) **运行时**创建一个标志文件（见 TRACE_FLAG_PATH），
+ *      存在就抓、删掉就停 —— 不用重启服务。
  *
  * 一行一个 JSON 事件，可以直接 `tail -f` 实时看：
  *   {"t":时间,"event":"req", "kind":"chat-main", "url":…, "model":…, "messages":[…完整对话…]}
@@ -59,20 +63,77 @@ export interface LlmConfig {
  *
  * ★ 日志永远不含 Authorization（API key 不落盘）。
  */
-import { appendFileSync, mkdirSync } from "node:fs";
-import { dirname } from "node:path";
+import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 
-const traceEnabled = ["1", "on", "true"].includes(
-  (process.env["LLM_TRACE"] ?? "").toLowerCase(),
-);
-/** 日志文件位置；默认 /tmp/pygmalion-llm.log，可用 LLM_TRACE_LOG 改 */
+import { dataRoot } from "./paths.ts";
+import { logWarn } from "./log.ts";
+
+/**
+ * 解析 .env 文件（KEY=VALUE，去掉注释和引号）。
+ *
+ * ★ 为什么要读文件而不是只读 process.env：
+ *   环境变量是容器**创建时**注入的，改 .env 还要重建容器。
+ *   .env 已经以只读方式挂进容器（/app/.env），启动时直接读它，
+ *   改 LLM_TRACE / LLM_TRACE_LOG 只要 docker compose restart，不用 rebuild。
+ */
+function readEnvFile(path: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  try {
+    if (!existsSync(path)) return out;
+    for (const line of readFileSync(path, "utf8").split("\n")) {
+      const t = line.trim();
+      if (!t || t.startsWith("#")) continue;
+      const eq = t.indexOf("=");
+      if (eq <= 0) continue;
+      let v = t.slice(eq + 1).trim();
+      if ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) {
+        v = v.slice(1, -1);
+      }
+      out[t.slice(0, eq).trim()] = v;
+    }
+  } catch (error) {
+    logWarn("llm/readEnvFile", error);
+    /* 读不到就算了 */
+  }
+  return out;
+}
+
+/** 挂载的 .env（PYGMALION_ENV_FILE 可指到别处） */
+const ENV_FILE = process.env["PYGMALION_ENV_FILE"] ?? "/app/.env";
+const fileEnv = readEnvFile(ENV_FILE);
+
+function pickEnv(key: string): string {
+  return process.env[key] ?? fileEnv[key] ?? "";
+}
+
+/** 启动时就看一眼的常开开关：优先进程环境，其次挂载的 .env */
+const traceByEnv = ["1", "on", "true"].includes(pickEnv("LLM_TRACE").toLowerCase());
+
+/**
+ * 日志路径：LLM_TRACE_LOG（进程环境 > .env）> 默认 data/llm.trace.log。
+ */
 export const TRACE_LOG_PATH =
-  process.env["LLM_TRACE_LOG"] ?? "/tmp/pygmalion-llm.log";
+  pickEnv("LLM_TRACE_LOG") || join(dataRoot(), "llm.trace.log");
+export const TRACE_FLAG_PATH =
+  pickEnv("LLM_TRACE_FLAG") || join(dataRoot(), "llm.trace.flag");
+
 let traceSeq = 0;
 let traceWarned = false;
 
+/** 每次都现查：标志文件存在就算开，删掉就停（不用重启） */
+function traceOn(): boolean {
+  if (traceByEnv) return true;
+  try {
+    return existsSync(TRACE_FLAG_PATH);
+  } catch (error) {
+    logWarn("llm/traceFlag", error);
+    return false;
+  }
+}
+
 function traceLine(entry: Record<string, unknown>): void {
-  if (!traceEnabled) return;
+  if (!traceOn()) return;
   try {
     // ★ 目录不存在就建：否则 appendFileSync 抛错会被吞掉，
     //   表现是"开了开关但一直没有日志文件"（服务器上实际踩过）。
@@ -106,7 +167,7 @@ function classifyTrace(messages: ChatMessage[]): string {
     .filter((m) => m.role === "system")
     .map((m) => m.content)
     .join("\n");
-  if (system.includes("记忆抽取器")) return "extract";
+  if (system.includes("记忆抽取器") || system.includes("对话记忆初始强度评分")) return "extract";
   if (system.includes("你在回忆刚才的对话")) return "afterthought";
   if (system.includes("你在外面看了一圈")) return "browse";
   if (system.includes("自我描述")) return "narrative";
@@ -178,7 +239,7 @@ export async function chat(
   });
 
   if (!response.ok) {
-    const errBody = await response.text().catch(() => "");
+    const errBody = await response.text().catch((error) => { logWarn("llm/errorBody", error); return ""; });
     traceLine({
       event: "err",
       seq,
@@ -259,7 +320,7 @@ export async function chatWithTools(
   });
 
   if (!response.ok) {
-    const errBody = await response.text().catch(() => "");
+    const errBody = await response.text().catch((error) => { logWarn("llm/errorBody", error); return ""; });
     traceLine({
       event: "err",
       seq,
@@ -339,7 +400,7 @@ export async function chatVision(config: LlmConfig, dataUrl: string): Promise<st
   });
 
   if (!response.ok) {
-    const errBody = await response.text().catch(() => "");
+    const errBody = await response.text().catch((error) => { logWarn("llm/errorBody", error); return ""; });
     traceLine({
       event: "err",
       seq,

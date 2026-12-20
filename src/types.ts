@@ -7,54 +7,17 @@
  */
 
 /**
- * 四维分数（0-100）。
- *
- * ★ 字段名用**高分那一极**命名，避免歧义：
- *   extraversion 高 = E，低 = I
- *   openness     高 = N，低 = S
- *   agreeableness 高 = F，低 = T
- *   conscientiousness 高 = J，低 = P
- *
- * 底层由大五映射而来，见 docs/feature-personality-init.md §1.3
+ * 人格领域类型已迁入独立模块 src/persona/，这里只做 re-export 保持旧引用可用。
  */
-export interface Traits {
-  extraversion: number;
-  openness: number;
-  agreeableness: number;
-  conscientiousness: number;
-}
-
-export type TraitKey = keyof Traits;
-
-/** 每个维度的典型程度分档。见 docs/feature-personality-init.md §4.2 */
-export type Band = "mild" | "moderate" | "strong";
-
-export type TraitBands = Record<TraitKey, Band>;
-
-export type Chronotype = "morning" | "night";
-
-export interface PersonaConfig {
-  id: string;
-  displayName: string;
-  /** 生成用：大五原始分 0-100 */
-  bigFive?: {
-    openness: number;
-    conscientiousness: number;
-    extraversion: number;
-    agreeableness: number;
-    neuroticism: number;
-  };
-  traits: Traits;
-  bands?: TraitBands;
-  /** 由 traits 推出的四字母标签，仅用于展示与调试 */
-  typeLabel?: string;
-  chronotype: Chronotype;
-  chronotypeDrift: number;
-  /** 情绪基线，由神经质维度决定：神经质高 → 基线偏低 */
-  moodBaseline?: number;
-  createdAt?: string;
-  generatedBy?: string;
-}
+export type {
+  Band,
+  BigFive,
+  Chronotype,
+  PersonaConfig,
+  TraitBands,
+  TraitKey,
+  Traits,
+} from "./persona/types.ts";
 
 /**
  * 关于用户的事实。
@@ -62,6 +25,10 @@ export interface PersonaConfig {
  * ★ 这是"快变量"，可自动写回。见 docs/spec-subject.md §1.4
  */
 export interface Fact {
+  /** 可变半衰期（天），回忆稳定性不等于真实性。 */
+  stability?: number;
+  /** 有明确来源的新记录；旧记录缺失，不伪造身份或证据。 */
+  binding?: import("./memory/model.ts").MemoryBinding;
   id: string;
   /** 记忆种类：fact 文字事实 / image 图像主行 / image-detail 概念 / image-element 要素 */
   kind?: string;
@@ -71,9 +38,27 @@ export interface Fact {
   /** 重要性 0-1，影响遗忘速度 */
   importance: number;
   keywords: string[];
-  source: "user" | "inference";
+  /**
+   * 来源：
+   *   user      —— 用户说过的（高权重，补「他」主语渲染）
+   *   inference —— 从用户的话推出的
+   *   browse    —— 她在外面浏览看到的（见闻类，低置信度上限 0.6，
+   *                独立分组渲染，**不补主语、不混进"关于他的事"**）
+   */
+  source: "user" | "inference" | "browse";
   createdAt: string;
   updatedAt: string;
+  /**
+   * 事实在现实中开始成立的时间（ISO）；null/缺省表示未知。
+   *
+   * ★ 和 createdAt 不是一回事：createdAt 是"她什么时候知道的"，
+   *   validFrom/validTo 是"这件事在现实里什么时候成立"。
+   *   例：今天说「我过去是程序员」——createdAt 是今天，
+   *   validTo 是今天（或更早），validFrom 未知。
+   */
+  validFrom?: string | null;
+  /** 事实不再成立的时间（ISO）；null/缺省表示未知，可能仍然成立。 */
+  validTo?: string | null;
   /** 若被更新的事实取代，记录取代者的 id */
   supersededBy?: string;
   /** 被取代的次数，用于观察"她改口"的频率 */
@@ -114,16 +99,22 @@ export interface Impression {
 }
 
 /**
- * 情绪与关系状态。
- *
- * 见 docs/spec-subject.md §2.4 —— 必须是代码，不能交给模型。
- * 关键性质：惯性、衰减、差异化衰减。
+ * 全局情绪状态：整个像共用一份，不属于任何联系人。
+ * 见 docs/plan-multi-contact.md §4.1。
  */
-export interface Affect {
+export interface GlobalAffect {
   /** 当前情绪 -1..1 */
   mood: number;
   /** 情绪基线：她会往这里回落 */
   moodBaseline: number;
+  updatedAt: string;
+}
+
+/**
+ * 一段关系（一个像 × 一个联系人）的状态。
+ * 每个联系人有自己的一份，互不影响。
+ */
+export interface RelationState {
   /** 亲密度 0..1 */
   intimacy: number;
   /**
@@ -133,9 +124,9 @@ export interface Affect {
    * 0 = 正常，1 = 已经不再主动找用户。
    */
   withdrawal: number;
-  /** 用户上次说话的时间 */
+  /** 这个用户上次说话的时间 */
   lastUserAt: string | null;
-  /** 她上次说话的时间（含主动发起） */
+  /** 她上次和这个人说话的时间（含主动发起） */
   lastAgentAt: string | null;
   /** 连续多少次主动搭话没有得到回应 */
   unansweredOutreach: number;
@@ -151,6 +142,12 @@ export interface Affect {
   cares?: Array<{ topic: string; weight: number }>;
   updatedAt: string;
 }
+
+/**
+ * 运行时组合视图：全局状态 + 当前关系。
+ * 方便现有行为/提示词代码继续读取单一对象；持久化时必须拆回 GlobalAffect / RelationState。
+ */
+export interface Affect extends GlobalAffect, RelationState {}
 
 export interface Episode {
   id: string;

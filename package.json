@@ -8,20 +8,28 @@
     "chat": "node --env-file=.env --experimental-strip-types src/index.ts",
     "new-persona": "node --experimental-strip-types src/new-persona.ts",
     "typecheck": "tsc --noEmit",
+    "test:memory": "node --no-warnings --experimental-strip-types scripts/test-memory-suite.ts",
     "web": "node --env-file=.env --experimental-strip-types src/server.ts",
+    "account": "node --no-warnings --env-file-if-exists=.env --experimental-strip-types scripts/account.ts",
     "mira": "node --experimental-strip-types scripts/mira.ts",
     "chatlog": "node --no-warnings --experimental-strip-types scripts/chatlog.ts",
-    "memorycheck": "node --no-warnings --experimental-strip-types scripts/check-memory.ts",
-    "vectorcheck": "node --no-warnings --experimental-strip-types scripts/check-vector.ts",
-    "vectors": "node --no-warnings --experimental-strip-types scripts/mem-vectors.ts",
-    "calibrate": "node --no-warnings --experimental-strip-types scripts/calibrate-thresholds.ts"
+    "memorycheck": "node --no-warnings --env-file-if-exists=.env --experimental-strip-types scripts/check-memory.ts",
+    "memory:inspect": "node --no-warnings --experimental-strip-types scripts/memory-inspect.ts",
+    "vectorcheck": "node --no-warnings --env-file-if-exists=.env --experimental-strip-types scripts/check-vector.ts",
+    "vectors": "node --no-warnings --env-file-if-exists=.env --experimental-strip-types scripts/mem-vectors.ts",
+    "calibrate": "node --no-warnings --env-file-if-exists=.env --experimental-strip-types scripts/calibrate-thresholds.ts",
+    "data:backup": "node --no-warnings --env-file-if-exists=.env --experimental-strip-types scripts/data-backup.ts",
+    "data:audit": "node --no-warnings --env-file-if-exists=.env --experimental-strip-types scripts/data-audit.ts",
+    "data:rebuild": "node --no-warnings --experimental-strip-types scripts/data-rebuild.ts"
   },
   "devDependencies": {
     "@types/node": "^22.10.2",
     "typescript": "^5.7.2"
   },
   "dependencies": {
-    "sharp": "^0.35.6"
+    "qq-official-bot": "1.3.5",
+    "sharp": "^0.35.6",
+    "surrealdb": "^2.2.2"
   },
   "packageManager": "pnpm@11.8.0"
 }

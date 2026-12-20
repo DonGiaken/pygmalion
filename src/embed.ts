@@ -13,6 +13,7 @@
  *   检索时只对同模型向量做点积，其余回退到文本相似度（见 src/memory.ts）。
  */
 
+import { logWarn } from "./log.ts";
 import { isTestMode } from "./paths.ts";
 
 /** 兜底模型的标识；云模型的标识用配置里的 EMBED_MODEL 原名 */
@@ -44,9 +45,11 @@ export function normalize(vec: Float32Array): Float32Array {
   return vec;
 }
 
-/** 两个**已归一化**向量的余弦相似度（= 点积）。维度不同按短的截断。 */
+/** 两个已归一化向量的点积；禁止把不同维度静默当成同一向量空间。 */
 export function cosine(a: Float32Array, b: Float32Array): number {
-  const n = Math.min(a.length, b.length);
+  if (a.length !== b.length || a.length === 0) throw new Error("Incompatible embedding dimensions");
+  if (!a.every(Number.isFinite) || !b.every(Number.isFinite)) throw new Error("Non-finite embedding");
+  const n = a.length;
   let sum = 0;
   for (let i = 0; i < n; i++) sum += a[i]! * b[i]!;
   return sum;
@@ -156,7 +159,7 @@ function cloudEmbedder(cfg: EmbedConfig): Embedder {
     });
 
     if (!response.ok) {
-      const body = await response.text().catch(() => "");
+      const body = await response.text().catch((error) => { logWarn("embed/errorBody", error); return ""; });
       throw new Error(
         `Embedding 请求失败 ${response.status} ${response.statusText}\n${body.slice(0, 500)}`,
       );
@@ -212,7 +215,7 @@ function warnOnce(message: string): void {
 /**
  * 生产环境没配 key 时的 embedder：**不生成任何向量**。
  *
- * ★ 2026-12 用户拍板：本地兜底向量与云端向量不同空间，写进库就是脏数据。
+ * ★ 本地兜底向量与云端向量不同空间，不能以同一模型标识混写。
  *   生产缺配置 → 行保持 NULL（诚实的不存在），检索退化为字面匹配；
  *   配好 key 后 reindex 自动补算。本地兜底只留给测试模式（PYGMALION_TEST=1）。
  */

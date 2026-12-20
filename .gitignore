@@ -1,11 +1,16 @@
 node_modules/
 .env
+# 本机 SurrealDB 随机凭据（由 deploy/init-memory.sh 生成）
+.local-memory/
 *.log
 
 # 她的记忆是私人数据 —— 不要提交，也不要推送到任何地方。
 # 见 docs/spec-subject.md：数据本地。
 virgo/memory/
 */memory/
+# Memory implementation is code, not persona data.
+!src/memory/
+!src/memory/**
 _smoke/
 mira/corpus.jsonl
 

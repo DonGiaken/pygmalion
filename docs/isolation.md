@@ -14,12 +14,15 @@ pygmalion/
       virgo/
         config.json  persona.md  behavior.json
         memory/
-          memories.sqlite3              长期记忆（语义向量版，含向量 BLOB）
-          history.jsonl                 对话窗口（工作记忆）
-          affect.json  mind.json
+          affect.json  virgo-state.json  状态（affect.json 只保留全局 mood）
+          chats/                          每个会话的短期话题缓存
+          minds/                          每个会话的余念
           impressions.jsonl  self_narrative.md
+    memory-surreal/                    长期记忆主库（SurrealDB 服务；scope 隔离）
     chatlogs/
-      chat.sqlite3                     聊天记录（独立组件）
+      chat.sqlite3                     聊天记录 + 搜索索引
+    registry.sqlite3                   人格 / 像注册表
+    contacts.sqlite3                   host/guest、账号、关系状态、会话映射
 ```
 
 **备份就是把 `data/` 整个拷走。**

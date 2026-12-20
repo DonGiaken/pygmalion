@@ -14,52 +14,52 @@
  *   pnpm calibrate --pairs=500
  */
 
-import { DatabaseSync } from "node:sqlite";
-import { join } from "node:path";
+import { createMemoryRepository } from "../src/memory/surreal.ts";
 
 import { cosine } from "../src/embed.ts";
 import { personaMemoryDir } from "../src/paths.ts";
+import { resolveDefaultPersonaId } from "../src/registry.ts";
 
 const pairsArg = process.argv.find((a) => a.startsWith("--pairs="));
 const PAIRS = pairsArg ? Number(pairsArg.split("=")[1]) : 300;
-const persona = process.env["PYGMALION_PERSONA"] ?? "virgo";
-const dbPath = join(personaMemoryDir(persona), "memories.sqlite3");
-
-const db = new DatabaseSync(dbPath, { readOnly: true });
+if (!Number.isSafeInteger(PAIRS) || PAIRS < 1) throw new Error("--pairs 必须是正整数");
+const persona = process.argv.find((a) => a.startsWith("--persona="))?.slice("--persona=".length)
+  ?? resolveDefaultPersonaId() ?? "virgo";
+if (!/^[A-Za-z0-9_-]+$/.test(persona)) throw new Error("--persona 必须是合法的人格 id");
+const repository = createMemoryRepository(personaMemoryDir(persona));
+const snapshot = await repository.load();
 interface Row {
   id: string;
   kind: string;
   text: string;
-  embedding: Uint8Array | null;
-  embedding_model: string | null;
+  embedding: number[] | null;
+  embeddingModel: string | null;
+  archivedAt: number | null;
+  supersededBy: string | null;
 }
-
-const rows = db
-  .prepare(
-    "SELECT id, kind, text, embedding, embedding_model FROM memories " +
-      "WHERE archived_at IS NULL AND superseded_by IS NULL AND embedding IS NOT NULL",
-  )
-  .all() as unknown as Row[];
-db.close();
+// 只读原始快照：不调用 MemoryStore.load/flushEmbeddings，不自动补算。
+const rows = snapshot.records.filter((r) => r.table === "memory_trace")
+  .map((r) => ({ ...r.data, id: r.id }) as unknown as Row)
+  .filter((r) => r.archivedAt == null && r.supersededBy == null && r.embedding != null);
 
 function vec(row: Row): Float32Array {
-  const bytes = row.embedding!;
-  const out = new Float32Array(bytes.byteLength / 4);
-  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  for (let i = 0; i < out.length; i++) out[i] = view.getFloat32(i * 4, true);
-  return out;
+  if (!Array.isArray(row.embedding) || row.embedding.length === 0 || row.embedding.some((v) => !Number.isFinite(v))) {
+    throw new Error(`记忆 ${row.id} 的向量无效；请先运行 vectorcheck。本工具不补算。`);
+  }
+  return Float32Array.from(row.embedding);
 }
 
 // 按空间分组：不同模型的向量不可比（那是两个语义空间）
 const byModel = new Map<string, Array<{ row: Row; vec: Float32Array }>>();
 for (const row of rows) {
-  const key = row.embedding_model ?? "(null)";
+  const vector = vec(row);
+  const key = `${row.embeddingModel ?? "(null)"} / ${vector.length}D`;
   const list = byModel.get(key) ?? [];
-  list.push({ row, vec: vec(row) });
+  list.push({ row, vec: vector });
   byModel.set(key, list);
 }
 
-console.log(`\n相似度标定：${persona}\n`);
+console.log(`\n相似度标定：${persona}\n  SurrealDB owner=${repository.storeId} revision=${snapshot.revision}\n`);
 console.log("  按向量空间分组：");
 for (const [model, list] of byModel) {
   console.log(`    ${model}  ${list.length} 条`);
@@ -69,7 +69,7 @@ for (const [model, list] of byModel) {
 let seed = 42;
 function rand(): number {
   seed = (seed * 1664525 + 1013904223) >>> 0;
-  return seed / 0xffffffff;
+  return seed / 0x100000000;
 }
 
 for (const [model, list] of byModel) {
@@ -112,5 +112,5 @@ console.log(`
   怎么用：
     merge 阈值（≥ 合并）    ≈ 最高那批"确实重复"的对的下沿
     conflict 阈值（≥ 标记） ≈ "相关但不同"的对的上沿
-  改 src/memory.ts 的 SIM_MERGE / SIM_CONFLICT 后跑 pnpm mira 回归。
+  改 src/memory.ts 的 SIM_MERGE / SIM_CONFLICT 后跑 pnpm test:memory 隔离回归。
 `);

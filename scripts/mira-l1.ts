@@ -8,11 +8,11 @@
  */
 
 import { readFileSync } from "node:fs";
+import { logWarn } from "../src/log.ts";
 
 import {
   FEATURE_NAMES,
   applyStandardizer,
-  auc,
   crossValidate,
   fitStandardizer,
   messageFeatures,
@@ -28,7 +28,7 @@ function load(path: string): { user: string[]; agent: string[] } {
   for (const line of readFileSync(path, "utf8").split("\n")) {
     if (!line.trim()) continue;
     let obj: Json;
-    try { obj = JSON.parse(line) as Json; } catch { continue; }
+    try { obj = JSON.parse(line) as Json; } catch (error) { logWarn("mira-l1", error); continue; }
     const data = obj["data"] as Json | undefined;
     if (obj["type"] === "user/message") {
       const c = data?.["content"];

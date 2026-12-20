@@ -75,6 +75,30 @@ function boot(search = "") {
     typing: new El("div"),
     pic: new El("button"),
     picInput: new El("input"),
+    voiceToggle: new El("button"),
+    settingsBtn: new El("button"),
+    toast: new El("div"),
+    avatarSel: new El("select"),
+    personaBtn: new El("button"),
+    personaPanel: new El("div"),
+    personaList: new El("div"),
+    personaAvatarName: new El("span"),
+    newPersonaBtn: new El("button"),
+    newAvatarBtn: new El("button"),
+    openCustomBtn: new El("button"),
+    customForm: new El("div"),
+    cfName: new El("input"),
+    cfType: new El("input"),
+    cfChrono: new El("select"),
+    cfEx: new El("input"),
+    cfOpen: new El("input"),
+    cfAgr: new El("input"),
+    cfCon: new El("input"),
+    cfMood: new El("input"),
+    cfDesc: new El("textarea"),
+    cfSave: new El("button"),
+    cfSaveAsAvatar: new El("button"),
+    cfCancel: new El("button"),
   };
   for (const [k, v] of Object.entries(inputs)) els.set(k, v);
 
@@ -97,12 +121,31 @@ function boot(search = "") {
     },
     createDocumentFragment: () => new El("fragment"),
     querySelector: () => new El("div"),
+    // 按 data-k 属性过滤，模拟真实 DOM 的选择器行为
+    querySelectorAll: (sel) => {
+      const m = /data-k="([^"]+)"/.exec(String(sel));
+      const k = m ? m[1] : null;
+      return (state.qsa ?? []).filter((el) => !k || el.dataset?.k === k);
+    },
     body: new El("body"),
+    documentElement: (() => {
+      const el = new El("html");
+      el.style = { setProperty(k, v) { (state.cssVars ??= new Map()).set(k, v); } };
+      return el;
+    })(),
     addEventListener() {},
   };
 
   // 服务器返回什么，由测试控制
-  const state = { history: [], since: { messages: [], typing: false, problem: null }, urls: [], created };
+  const state = {
+    history: [],
+    since: { messages: [], typing: false, problem: null },
+    urls: [],
+    created,
+    qsa: [],
+    avatars: { current: null, avatars: [] },
+    voiceCurrent: { available: false, providerConfigured: true },
+  };
   const posts = [];
 
   // 选图用的 FileReader 桩子：readAsDataURL 立刻回填结果并触发 onload
@@ -121,11 +164,24 @@ function boot(search = "") {
       posts.push(JSON.parse(opts.body || "{}"));
       return { ok: true, status: 202, clone: () => ({ json: async () => ({ ok: true }) }), json: async () => ({ ok: true }) };
     }
+    if (u.startsWith("api/avatars/switch") || u.startsWith("api/avatars/create") || u.startsWith("api/avatars/add-persona") || u.startsWith("api/personas/create") || u.startsWith("api/personas/custom") || u.startsWith("api/personas/update")) {
+      posts.push({ __avatarPost: u, ...JSON.parse(opts.body || "{}") });
+      return { ok: true, json: async () => ({ ok: true }) };
+    }
+    if (u.startsWith("api/avatars")) {
+      return { ok: true, json: async () => state.avatars };
+    }
     if (u.startsWith("api/history")) {
       return { ok: true, json: async () => ({ messages: state.history }) };
     }
     if (u.startsWith("api/state")) {
       return { ok: true, json: async () => ({ state: {} }) };
+    }
+    if (u.startsWith("api/me")) {
+      return { ok: true, json: async () => ({ role: "host", username: "host", displayName: "你" }) };
+    }
+    if (u.startsWith("api/voice/current")) {
+      return { ok: true, json: async () => state.voiceCurrent };
     }
     if (u.startsWith("api/since")) {
       return { ok: true, json: async () => state.since };
@@ -138,8 +194,9 @@ function boot(search = "") {
 
   globalThis.document = doc;
   globalThis.window = globalThis;
-  globalThis.location = { href: "http://x/", search };
+  globalThis.location = { href: "http://x/", search, reload() {}, replace() {} };
   globalThis.localStorage = { getItem: () => null, setItem() {} };
+  globalThis.prompt = () => "测试人格";
   globalThis.EventSource = class { addEventListener() {} close() {} };
   globalThis.fetch = fetchStub;
   globalThis.__intervals = [];
@@ -339,7 +396,37 @@ console.log("\n── 镜子和她是两间房（URL 决定，无切换按钮）
   else bad("历史也取镜子的会话", JSON.stringify(historyUrl));
 }
 
-console.log("\n── 她的房间默认取主会话 ──");
+console.log("\n── 没绑定音色时要明确提示 ──");
+{
+  const b = boot();
+  new Function(b.js)();
+  await new Promise((r) => setTimeout(r, 50));
+  if (b.inputs.voiceToggle.textContent === "语音：未配置") ok("顶栏语音显示未配置");
+  else bad("顶栏语音显示未配置", b.inputs.voiceToggle.textContent);
+  for (const fn of b.inputs.voiceToggle.handlers["click"] || []) await fn();
+  if (b.inputs.toast.textContent.includes("还没有绑定音色")) ok("点击未配置语音有即时提示");
+  else bad("点击未配置语音的提示", JSON.stringify(b.inputs.toast.textContent));
+}
+
+console.log("\n── 开启语音的提示按音色性别 ──");
+{
+  const b = boot();
+  b.state.voiceCurrent = {
+    available: true,
+    providerConfigured: true,
+    voiceGender: "male",
+  };
+  new Function(b.js)();
+  await new Promise((r) => setTimeout(r, 50));
+  for (const fn of b.inputs.voiceToggle.handlers["click"] || []) await fn();
+  if (b.inputs.toast.textContent === "他现在会给你发送语音信息") {
+    ok("男声音色提示用「他」");
+  } else {
+    bad("男声音色提示", JSON.stringify(b.inputs.toast.textContent));
+  }
+}
+
+console.log("\n── 她的房间默认取当前像的会话 ──");
 {
   const b = boot();
   new Function(b.js)();
@@ -351,8 +438,218 @@ console.log("\n── 她的房间默认取主会话 ──");
   if (sent && sent.mode === "virgo") ok("默认房间发出的消息带 mode=virgo");
   else bad("默认房间发出的消息带 mode=virgo", JSON.stringify(sent));
   const sinceUrl = b.state.urls.find((u) => u.startsWith("api/since"));
-  if (sinceUrl && sinceUrl.includes("conv=main")) ok("轮询取主会话（conv=main）");
-  else bad("轮询取主会话", JSON.stringify(sinceUrl));
+  if (sinceUrl && !sinceUrl.includes("conv=mirror")) ok("轮询不带 conv（服务端按当前像取主会话）");
+  else bad("轮询不带 conv", JSON.stringify(sinceUrl));
+}
+
+console.log("\n── 像：下拉展示与切换 ──");
+{
+  const b = boot();
+  b.state.avatars = {
+    current: { avatarId: "virgo", name: "她", personaId: "virgo" },
+    avatars: [
+      {
+        id: "virgo",
+        name: "她",
+        currentPersona: "virgo",
+        personas: [
+          { id: "virgo", displayName: "Virgo", kind: "persona" },
+          { id: "cool", displayName: "冷面版", kind: "persona" },
+        ],
+      },
+      { id: "x", name: "另一个", currentPersona: "x", personas: [{ id: "x", displayName: "X", kind: "persona" }] },
+    ],
+  };
+  new Function(b.js)();
+  await new Promise((r) => setTimeout(r, 50));
+
+  const sel = b.inputs.avatarSel;
+  if (!sel) bad("页面有像下拉框", "没找到");
+  else {
+    const opts = sel.children.flatMap((g) => (g.children ?? []).map((o) => o.value));
+    if (opts.includes("virgo/cool") && opts.includes("x/x")) ok("下拉列出每个像下的人格");
+    else bad("下拉列出每个像下的人格", JSON.stringify(opts));
+
+    // 切换人格 → POST avatars/switch
+    sel.value = "virgo/cool";
+    for (const fn of sel.handlers["change"] || []) await fn();
+    await new Promise((r) => setTimeout(r, 20));
+    const sw = b.posts.find((p) => p.__avatarPost === "api/avatars/switch");
+    if (sw && sw.avatarId === "virgo" && sw.personaId === "cool") ok("切换发到 avatars/switch");
+    else bad("切换发到 avatars/switch", JSON.stringify(b.posts));
+  }
+}
+
+console.log("\n── 人设面板：看设定、切换、新增 ──");
+{
+  const b = boot();
+  b.state.avatars = {
+    current: { avatarId: "virgo", name: "她", personaId: "virgo" },
+    avatars: [
+      {
+        id: "virgo",
+        name: "她",
+        currentPersona: "virgo",
+        personas: [
+          {
+            id: "virgo", displayName: "Virgo", typeLabel: "细腻型", chronotype: "夜型",
+            moodBaseline: 0.1,
+            personaMd: "# Virgo\n测试人格。",
+            traits: { extraversion: 40, openness: 70, agreeableness: 80, conscientiousness: 60 },
+          },
+          {
+            id: "cool", displayName: "冷面版", typeLabel: "理智型", chronotype: "晨型",
+            moodBaseline: 0.0,
+            traits: { extraversion: 20, openness: 50, agreeableness: 30, conscientiousness: 90 },
+          },
+        ],
+      },
+    ],
+  };
+  new Function(b.js)();
+  await new Promise((r) => setTimeout(r, 50));
+
+  const rows = b.inputs.personaList.children;
+  if (rows.length === 2) ok("人设面板列出当前像的每个人格");
+  else bad("人设面板列出当前像的每个人格", String(rows.length));
+
+  const cool = rows.find((r) => String(r.children[0]?.textContent || "").includes("冷面版"));
+  if (cool && String(cool.children[1]?.textContent || "").includes("外向 20")) ok("人格设定可见（性格分/类型/作息）");
+  else bad("人格设定可见", JSON.stringify((cool?.children ?? []).map((c) => c.textContent)));
+
+  const switchBtn = cool?.children.find((c) => c.tag === "button");
+  if (!switchBtn) bad("非当前人格有切换按钮", "没找到");
+  else {
+    for (const fn of switchBtn.handlers["click"] || []) await fn();
+    await new Promise((r) => setTimeout(r, 20));
+    const sw = b.posts.find((p) => p.__avatarPost === "api/avatars/switch");
+    if (sw && sw.personaId === "cool") ok("面板切换发到 avatars/switch");
+    else bad("面板切换发到 avatars/switch", JSON.stringify(b.posts));
+  }
+
+  for (const fn of b.inputs.newPersonaBtn.handlers["click"] || []) await fn();
+  await new Promise((r) => setTimeout(r, 20));
+  const np = b.posts.find((p) => p.__avatarPost === "api/personas/create");
+  if (np && np.name === "测试人格") ok("新增人格发到 personas/create");
+  else bad("新增人格发到 personas/create", JSON.stringify(b.posts));
+}
+
+console.log("\n── 自定义人设：自己选设定并保存 ──");
+{
+  const b = boot();
+  b.state.avatars = {
+    current: { avatarId: "virgo", name: "她", personaId: "virgo" },
+    avatars: [
+      {
+        id: "virgo",
+        name: "她",
+        currentPersona: "virgo",
+        personas: [
+          {
+            id: "virgo", displayName: "Virgo", typeLabel: "细腻型", chronotype: "夜型",
+            moodBaseline: 0.1,
+            personaMd: "# Virgo\n她是一个测试人格。",
+            traits: { extraversion: 40, openness: 70, agreeableness: 80, conscientiousness: 60 },
+          },
+        ],
+      },
+    ],
+  };
+  new Function(b.js)();
+  await new Promise((r) => setTimeout(r, 50));
+
+  // 打开表单，自己填设定
+  for (const fn of b.inputs.openCustomBtn.handlers["click"] || []) await fn();
+  b.inputs.cfName.value = "冷面版";
+  b.inputs.cfType.value = "理智型";
+  b.inputs.cfChrono.value = "night";
+  b.inputs.cfEx.value = 20;
+  b.inputs.cfOpen.value = 50;
+  b.inputs.cfAgr.value = 30;
+  b.inputs.cfCon.value = 90;
+  b.inputs.cfMood.value = 0;
+  for (const fn of b.inputs.cfSave.handlers["click"] || []) await fn();
+  await new Promise((r) => setTimeout(r, 20));
+  const cu = b.posts.find((p) => p.__avatarPost === "api/personas/custom");
+  if (
+    cu && cu.name === "冷面版" && cu.chronotype === "night" &&
+    cu.traits.extraversion === 20 && cu.traits.conscientiousness === 90 && cu.moodBaseline === 0
+  ) ok("自定义设定全部送达（名字/作息/性格分/情绪基线）");
+  else bad("自定义设定全部送达", JSON.stringify(cu));
+
+  // 存为新像 → asAvatar:true
+  for (const fn of b.inputs.cfSaveAsAvatar.handlers["click"] || []) await fn();
+  await new Promise((r) => setTimeout(r, 20));
+  const ca = b.posts.filter((p) => p.__avatarPost === "api/personas/custom").at(-1);
+  if (ca && ca.asAvatar === true) ok("「存为新像」带 asAvatar 标记");
+  else bad("「存为新像」带 asAvatar 标记", JSON.stringify(ca));
+
+  // 改现有人格：点「设定」→ 表单预填（含 persona.md 原文）→ 保存发 update
+  const row = b.inputs.personaList.children[0];
+  const editBtn = row && row.children.find((c) => c.tag === "button" && c._text === "设定");
+  if (!editBtn) bad("人格行有「设定」按钮", "没找到");
+  else {
+    for (const fn of editBtn.handlers["click"] || []) await fn();
+    if (b.inputs.cfName.value === "Virgo") ok("「设定」预填现有人格");
+    else bad("「设定」预填现有人格", String(b.inputs.cfName.value));
+    if (b.inputs.cfDesc.value === "# Virgo\n她是一个测试人格。") ok("「设定」显示当前 persona.md");
+    else bad("「设定」显示当前 persona.md", JSON.stringify(b.inputs.cfDesc.value));
+    b.inputs.cfName.value = "Virgo 2.0";
+    b.inputs.cfDesc.value = "# Virgo\n改过的人设描述。";
+    for (const fn of b.inputs.cfSave.handlers["click"] || []) await fn();
+    await new Promise((r) => setTimeout(r, 20));
+    const up = b.posts.find((p) => p.__avatarPost === "api/personas/update");
+    if (up && up.id === "virgo" && up.name === "Virgo 2.0") ok("改设定发到 personas/update");
+    else bad("改设定发到 personas/update", JSON.stringify(up));
+    if (up && up.description === "# Virgo\n改过的人设描述。") ok("修改后的 persona.md 随保存提交");
+    else bad("修改后的 persona.md 随保存提交", JSON.stringify(up?.description));
+  }
+}
+
+console.log("\n── MBTI 与大五联动 ──");
+{
+  const b = boot();
+  // 8 个字母按钮（4 维 × 2 字母），桩子 querySelectorAll 返回它们
+  const dims = [
+    ["extraversion", "E", "I"],
+    ["openness", "N", "S"],
+    ["agreeableness", "F", "T"],
+    ["conscientiousness", "J", "P"],
+  ];
+  const letterBtns = [];
+  for (const [k, hi, lo] of dims) {
+    for (const l of [hi, lo]) {
+      const btn = new El("button");
+      btn.dataset = { k, l };
+      letterBtns.push(btn);
+    }
+  }
+  b.state.qsa = letterBtns;
+  new Function(b.js)();
+  await new Promise((r) => setTimeout(r, 50));
+
+  for (const fn of b.inputs.openCustomBtn.handlers["click"] || []) await fn();
+
+  // 滑杆拉到 20（外向性几乎为 0）→ 字母必须是 I，不可能是 E
+  b.inputs.cfEx.value = 20;
+  for (const fn of b.inputs.cfEx.handlers["input"] || []) await fn();
+  const eBtn = letterBtns.find((x) => x.dataset.l === "E");
+  const iBtn = letterBtns.find((x) => x.dataset.l === "I");
+  if (iBtn.classList.contains("on") && !eBtn.classList.contains("on")) ok("外向 0 分 → I 人（E 不可能）");
+  else bad("外向 0 分 → I 人", "高亮错了");
+
+  // 点 E → 滑杆落到典型分 67
+  for (const fn of eBtn.handlers["click"] || []) await fn();
+  if (Number(b.inputs.cfEx.value) === 67 && eBtn.classList.contains("on")) ok("选 E → 外向典型分 67");
+  else bad("选 E → 外向典型分 67", `value=${b.inputs.cfEx.value}`);
+
+  // 保存时带 mbti 四字母
+  b.inputs.cfName.value = "联动测试";
+  for (const fn of b.inputs.cfSave.handlers["click"] || []) await fn();
+  await new Promise((r) => setTimeout(r, 20));
+  const cu = b.posts.find((p) => p.__avatarPost === "api/personas/custom");
+  if (cu && cu.mbti && cu.mbti[0] === "E" && cu.traits.extraversion === 67) ok("保存带 mbti 且与分数一致");
+  else bad("保存带 mbti 且与分数一致", JSON.stringify(cu));
 }
 
 console.log("\n── 图片：选图立刻显示并上传 ──");
@@ -398,6 +695,37 @@ console.log("\n── 图片：选图立刻显示并上传 ──");
     if (polled) ok("轮询到的图片消息按 uploads 路径渲染");
     else bad("轮询到的图片消息按 uploads 路径渲染", "没找到");
   }
+}
+
+console.log("\n── 聊天背景头像 ──");
+{
+  const b = boot();
+  b.state.avatars = {
+    current: {
+      avatarId: "virgo",
+      name: "她",
+      personaId: "virgo",
+      chatAvatar: "uploads/avatar-virgo-1.png",
+    },
+    avatars: [
+      {
+        id: "virgo",
+        name: "她",
+        currentPersona: "virgo",
+        personas: [{ id: "virgo", displayName: "Virgo", typeLabel: "细腻型", chronotype: "夜型" }],
+      },
+    ],
+  };
+  new Function(b.js)();
+  await new Promise((r) => setTimeout(r, 50));
+
+  const logEl = b.inputs.log;
+  if (logEl.classList.contains("has-avatar")) ok("有头像时消息区带 has-avatar");
+  else bad("有头像时消息区带 has-avatar", "没有类名");
+
+  const cssVar = b.state.cssVars?.get?.("--chat-avatar") ?? "";
+  if (String(cssVar).includes("uploads/avatar-virgo-1.png")) ok("头像 URL 写进 CSS 变量");
+  else bad("头像 URL 写进 CSS 变量", String(cssVar));
 }
 
 console.log(`\n════════════════════════════`);

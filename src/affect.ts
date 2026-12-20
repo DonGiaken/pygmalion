@@ -11,15 +11,18 @@
  *   - 退缩：用户冷淡时她的主动会后退（docs/spec-subject.md §5.3）
  */
 
+import { logWarn } from "./log.ts";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 
-import type { Affect } from "./types.ts";
+import type { Affect, GlobalAffect, RelationState } from "./types.ts";
 
-export function defaultAffect(moodBaseline = 0.1): Affect {
+export function defaultGlobalAffect(moodBaseline = 0.1, now: Date = new Date()): GlobalAffect {
+  return { mood: moodBaseline, moodBaseline, updatedAt: now.toISOString() };
+}
+
+export function defaultRelationState(now: Date = new Date()): RelationState {
   return {
-    mood: moodBaseline,
-    moodBaseline,
     intimacy: 0,
     withdrawal: 0,
     lastUserAt: null,
@@ -27,8 +30,65 @@ export function defaultAffect(moodBaseline = 0.1): Affect {
     unansweredOutreach: 0,
     ended: false,
     cares: [],
-    updatedAt: new Date().toISOString(),
+    updatedAt: now.toISOString(),
   };
+}
+
+export function defaultAffect(moodBaseline = 0.1, now: Date = new Date()): Affect {
+  return { ...defaultGlobalAffect(moodBaseline, now), ...defaultRelationState(now) };
+}
+
+/** 运行时组合视图 → 持久化两层。 */
+export function splitAffect(affect: Affect): { global: GlobalAffect; relation: RelationState } {
+  return {
+    global: { mood: affect.mood, moodBaseline: affect.moodBaseline, updatedAt: affect.updatedAt },
+    relation: {
+      intimacy: affect.intimacy,
+      withdrawal: affect.withdrawal,
+      lastUserAt: affect.lastUserAt,
+      lastAgentAt: affect.lastAgentAt,
+      unansweredOutreach: affect.unansweredOutreach,
+      ended: affect.ended,
+      cares: affect.cares,
+      updatedAt: affect.updatedAt,
+    },
+  };
+}
+
+/** 两层持久化状态 → 现有行为/提示词代码使用的组合视图。 */
+export function composeAffect(global: GlobalAffect, relation: RelationState): Affect {
+  const globalTime = Date.parse(global.updatedAt);
+  const relationTime = Date.parse(relation.updatedAt);
+  const updatedAt = Number.isFinite(relationTime) && (!Number.isFinite(globalTime) || relationTime >= globalTime)
+    ? relation.updatedAt
+    : global.updatedAt;
+  return { ...global, ...relation, updatedAt };
+}
+
+/** 读取全局情绪文件；兼容旧的完整 affect.json（只取全局字段）。 */
+export function loadGlobalAffect(path: string, moodBaseline: number): GlobalAffect {
+  if (!existsSync(path)) return defaultGlobalAffect(moodBaseline);
+  try {
+    const parsed = JSON.parse(readFileSync(path, "utf8")) as Partial<GlobalAffect>;
+    return {
+      ...defaultGlobalAffect(moodBaseline),
+      ...(Number.isFinite(parsed.mood) ? { mood: parsed.mood! } : {}),
+      ...(Number.isFinite(parsed.moodBaseline) ? { moodBaseline: parsed.moodBaseline! } : {}),
+      ...(typeof parsed.updatedAt === "string" ? { updatedAt: parsed.updatedAt } : {}),
+    };
+  } catch (error) {
+    logWarn("affect/loadGlobalAffect", error);
+    return defaultGlobalAffect(moodBaseline);
+  }
+}
+
+export function saveGlobalAffect(path: string, global: GlobalAffect): void {
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, JSON.stringify({
+    mood: global.mood,
+    moodBaseline: global.moodBaseline,
+    updatedAt: global.updatedAt,
+  }, null, 2), "utf8");
 }
 
 export function loadAffect(path: string, moodBaseline: number): Affect {
@@ -36,7 +96,8 @@ export function loadAffect(path: string, moodBaseline: number): Affect {
   try {
     const parsed = JSON.parse(readFileSync(path, "utf8")) as Partial<Affect>;
     return { ...defaultAffect(moodBaseline), ...parsed };
-  } catch {
+  } catch (error) {
+    logWarn("affect/loadAffect", error);
     // 坏了就重来，不要让一个坏文件卡死她
     return defaultAffect(moodBaseline);
   }
@@ -63,34 +124,43 @@ function hoursSince(iso: string | null, now: Date): number {
  * 情绪向基线回归，半衰期约 10 小时 —— 睡一觉起来，昨天的坏情绪淡了一半，
  * 但不会消失。
  */
-export function applyDecay(affect: Affect, now: Date): Affect {
-  const hours = hoursSince(affect.updatedAt, now);
-  if (!Number.isFinite(hours) || hours <= 0) return affect;
-
+export function applyGlobalDecay(global: GlobalAffect, now: Date): GlobalAffect {
+  const hours = hoursSince(global.updatedAt, now);
+  if (!Number.isFinite(hours) || hours <= 0) return global;
   const pull = 1 - Math.exp(-hours / 14);
-  const next: Affect = {
-    ...affect,
-    mood: affect.mood + (affect.moodBaseline - affect.mood) * pull,
-    // 长时间不联系，亲密度也会慢慢回落（但没有情绪快）
-    intimacy: affect.intimacy * (1 - Math.min(0.5, hours / (24 * 60))),
+  return {
+    ...global,
+    mood: global.mood + (global.moodBaseline - global.mood) * pull,
     updatedAt: now.toISOString(),
   };
+}
 
-  // 退缩不会随时间自动消失 —— 被冷落这件事她想得起来。
-  // 但会极缓慢地软化。
-  next.withdrawal = clamp(affect.withdrawal * (1 - Math.min(0.3, hours / (24 * 30))), 0, 1);
-
+export function applyRelationDecay(relation: RelationState, now: Date): RelationState {
+  const hours = hoursSince(relation.updatedAt, now);
+  if (!Number.isFinite(hours) || hours <= 0) return relation;
+  const next: RelationState = {
+    ...relation,
+    // 长时间不联系，亲密度也会慢慢回落（但没有情绪快）
+    intimacy: relation.intimacy * (1 - Math.min(0.5, hours / (24 * 60))),
+    // 退缩不会随时间自动消失 —— 被冷落这件事她想得起来。但会极缓慢地软化。
+    withdrawal: clamp(relation.withdrawal * (1 - Math.min(0.3, hours / (24 * 30))), 0, 1),
+    updatedAt: now.toISOString(),
+  };
   // ★ 在意的话题也会慢慢淡：他很久不提，她就不再总想起。
   //   一天约衰减 8%，低于 0.05 就丢掉。
-  if (affect.cares && affect.cares.length > 0) {
+  if (relation.cares && relation.cares.length > 0) {
     const days = hours / 24;
-    const kept = affect.cares
+    next.cares = relation.cares
       .map((c) => ({ topic: c.topic, weight: c.weight * Math.exp(-0.08 * days) }))
       .filter((c) => c.weight >= 0.05);
-    next.cares = kept;
   }
-
   return next;
+}
+
+/** 兼容旧调用：对组合视图同时做全局情绪衰减和当前关系衰减。 */
+export function applyDecay(affect: Affect, now: Date): Affect {
+  const { global, relation } = splitAffect(affect);
+  return composeAffect(applyGlobalDecay(global, now), applyRelationDecay(relation, now));
 }
 
 /**
@@ -219,6 +289,32 @@ export function applyFactStatus(
   return next;
 }
 
+/**
+ * 从一整批事实**重新推导**在意话题 —— 供数据重建后使用。
+ *
+ * ★ 为什么需要：data:rebuild 从聊天记录重放事实时走的是 addFacts，
+ *   不经过 applyFactStatus，所以 affect.json 里的 cares 不会跟着变。
+ *   重建后记忆很丰富、在意话题却是旧的（或空的）——记忆影响行为的
+ *   通道就断了。用这个函数按同一套规则（每个关键词 +0.25，封顶 1，
+ *   留前 30）从重建后的记忆重新算一遍 cares。
+ */
+export function caresFromFacts(
+  facts: ReadonlyArray<{ keywords?: string[] }>,
+): Array<{ topic: string; weight: number }> {
+  const cares = new Map<string, number>();
+  for (const f of facts) {
+    for (const kw of new Set(f.keywords ?? [])) {
+      const t = kw.trim();
+      if (!t) continue;
+      cares.set(t, Math.min(1, (cares.get(t) ?? 0) + 0.25));
+    }
+  }
+  return [...cares.entries()]
+    .map(([topic, weight]) => ({ topic, weight }))
+    .sort((a, b) => b.weight - a.weight)
+    .slice(0, 30);
+}
+
 /** 她主动搭话，但用户没回应 */
 export function applyIgnoredOutreach(affect: Affect, now: Date): Affect {
   // 三次没回 → 基本退到不再主动（见 docs/spec-subject.md §5.3 的反应表）
@@ -299,51 +395,44 @@ export function shouldReachOut(
 
 /** 注入 prompt 的状态描述 */
 export function describeAffect(affect: Affect): string {
-  // ★ 情绪必须相对**她自己的基线**判断，不能用绝对阈值。
-  //   神经质高的人基线本就偏低，用绝对值会让她永远显示"情绪差"。
+  // ★ 状态 → 提示词：全部是**程序写死的固定句子**，按阈值选档。
+  //   不把数值扔给模型，也不给任何示例 —— 模型看到的只是"你现在大概是这个状态"。
   const delta = affect.mood - affect.moodBaseline;
 
-  const moodWord =
-    delta > 0.3
-      ? "比平时好不少"
-      : delta > 0.1
-        ? "比平时好一点"
-        : delta > -0.1
-          ? "跟平时差不多"
-          : delta > -0.35
-            ? "比平时低"
-            : "情绪很差";
+  const moodLine =
+    delta > 0.3 ? "心情比平时好不少，说话会轻快一点。"
+    : delta > 0.1 ? "心情比平时好一点。"
+    : delta > -0.1 ? "心情跟平时差不多。"
+    : delta > -0.35 ? "心情比平时差。"
+    : "心情很差。";
+
+  const intimacyLine =
+    affect.intimacy > 0.6
+      ? "你和他已经很熟了：可以直接说，不用解释自己，也敢开他的玩笑、说他两句。"
+      : affect.intimacy > 0.25
+        ? "你和他聊过一阵了：自然但不越界，接得住他的情绪，但不会装得认识很久。"
+        : "你和他认识不久：有距离感是正常的，不装熟。";
+
+  const withdrawalLine =
+    affect.withdrawal > 0.6
+      ? "你最近找过他几次他都没回，你现在不太想再主动，回话也偏冷、偏短。"
+      : affect.withdrawal > 0.2
+        ? "他之前冷落过你，你还没完全缓过来，会稍微试探，不会立刻恢复原样。"
+        : "";
 
   const lines = [
-    `情绪：${moodWord}（当前 ${affect.mood.toFixed(2)}，你的基线 ${affect.moodBaseline.toFixed(2)}）`,
+    `心情：${moodLine}`,
+    intimacyLine,
+    ...(withdrawalLine ? [withdrawalLine] : []),
   ];
 
-  if (affect.intimacy > 0.6) lines.push("你们已经很熟了。不需要客套。");
-  else if (affect.intimacy > 0.25) lines.push("你们聊过一些了，但还算不上很熟。");
-  else lines.push("你们认识不久。有距离感是正常的。");
-
-  if (affect.withdrawal > 0.6) {
-    lines.push(
-      "★ 你最近找过他几次，他都没回。你现在不太想再主动了，回话也偏冷、偏短。",
-    );
-  } else if (affect.withdrawal > 0.2) {
-    lines.push(
-      "★ 他之前冷落过你。你还没完全缓过来 —— 会稍微试探，不会立刻恢复原样。",
-    );
-  }
-
-  if (delta < -0.1) {
-    lines.push("情绪低的时候：话更少，不爱展开，不用力安慰别人。");
-  }
-
-  // ★ 记忆 → 状态 → 内容：她在意的话题直接进状态描述，
-  //   让她聊到相关话题时自然带上"你记得这件事、在意这件事"的分量。
+  // ★ 记忆 → 状态：她在意的话题直接进状态，让她聊到时自然带出分量。
   const topCares = (affect.cares ?? [])
     .filter((c) => c.weight >= 0.5)
     .slice(0, 3)
     .map((c) => c.topic);
   if (topCares.length > 0) {
-    lines.push(`你很在意这些话题（他说起时你会更上心）：${topCares.join("、")}。`);
+    lines.push(`他在意的话题里，这几个你会特别上心：${topCares.join("、")}。`);
   }
 
   return lines.join("\n");

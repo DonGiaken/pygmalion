@@ -14,13 +14,12 @@
  *   node --env-file=.env --experimental-strip-types scripts/together.ts <sessions.jsonl> [--every=6]
  */
 
-import { join } from "node:path";
-import { cpSync, mkdirSync, readFileSync, rmSync } from "node:fs";
+import { basename, dirname, join, resolve } from "node:path";
+import { logWarn } from "../src/log.ts";
+import { cpSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { createInterface } from "node:readline/promises";
 
-import { readLlmConfig } from "../src/llm.ts";
-import { personaDir } from "../src/paths.ts";
-import { Session } from "../src/session.ts";
+import { assertNotRealData, personaDir, personasRoot } from "../src/paths.ts";
 import { mirrorLine, shouldMirror } from "../src/mirror.ts";
 
 type Json = Record<string, unknown>;
@@ -30,13 +29,49 @@ function loadUser(path: string): string[] {
   for (const line of readFileSync(path, "utf8").split("\n")) {
     if (!line.trim()) continue;
     let obj: Json;
-    try { obj = JSON.parse(line) as Json; } catch { continue; }
+    try { obj = JSON.parse(line) as Json; } catch (error) { logWarn("together", error); continue; }
     if (obj["type"] !== "user/message") continue;
     const c = (obj["data"] as Json | undefined)?.["content"];
     const t = Array.isArray(c) ? c.map((p) => String((p as Json)["text"] ?? "")).join("").trim() : "";
     if (t && !t.startsWith("Current runtime context")) out.push(t);
   }
   return out;
+}
+
+// 演示只借用源人格文件；记忆使用进程内 test repository，绝不接触远端 owner。
+let temporaryDir: string | undefined;
+let session: import("../src/session.ts").Session | undefined;
+function createTestPersona(): string {
+  const source = personaDir("virgo");
+  process.env["PYGMALION_TEST"] = "1";
+  process.env["PYGMALION_NO_CHATLOG"] = "1";
+  mkdirSync(personasRoot(), { recursive: true });
+  const root = realpathSync(personasRoot());
+  const dir = mkdtempSync(join(root, "_ttest-"));
+  temporaryDir = dir;
+  assertNotRealData(dir);
+  for (const file of ["config.json", "persona.md", "behavior.json"]) cpSync(join(source, file), join(dir, file));
+  return dir;
+}
+async function cleanup(): Promise<void> {
+  try {
+    if (session) {
+      await session.flush();
+      await session.memory.flushEmbeddings();
+    }
+  } finally {
+    if (temporaryDir) {
+      const target = resolve(temporaryDir);
+      const root = realpathSync(personasRoot());
+      assertNotRealData(target);
+      if (dirname(target) !== root || !basename(target).startsWith("_ttest-")
+        || lstatSync(target).isSymbolicLink() || realpathSync(target) !== target) {
+        throw new Error(`拒绝删除未验证的测试目录：${target}`);
+      }
+      rmSync(target, { recursive: true });
+      temporaryDir = undefined;
+    }
+  }
 }
 
 async function main(): Promise<void> {
@@ -54,12 +89,11 @@ async function main(): Promise<void> {
   const corpus = loadUser(path);
   if (corpus.length < 20) { console.error(`样本不足：${corpus.length}`); process.exitCode = 1; return; }
 
-  const dir = "/Users/chenjiaqing/work/agent/pygmalion/_ttest";
-  rmSync(dir, { recursive: true, force: true });
-  mkdirSync(dir, { recursive: true });
-  for (const f of ["config.json", "persona.md", "behavior.json"]) cpSync(join(personaDir("virgo"), f), `${dir}/${f}`);
-
-  const session = new Session("_ttest", readLlmConfig());
+  const dir = createTestPersona();
+  const { readLlmConfig } = await import("../src/llm.ts");
+  const { Session } = await import("../src/session.ts");
+  session = new Session(basename(dir), readLlmConfig());
+  await session.ready();
   const rl = createInterface({ input: process.stdin, output: process.stdout });
 
   console.log("她在。想说什么都行。输入 /quit 结束。\n");
@@ -71,7 +105,8 @@ async function main(): Promise<void> {
     let line = "";
     try {
       line = (await rl.question("你：")).trim();
-    } catch {
+    } catch (error) {
+          logWarn("together", error);
       break;
     }
     if (line === "/quit") break;
@@ -98,11 +133,9 @@ async function main(): Promise<void> {
   }
 
   rl.close();
-  rmSync(dir, { recursive: true, force: true });
 }
 
-main().catch((e) => {
+main().finally(cleanup).catch((e) => {
   console.error(`[错误] ${(e as Error).message}`);
   process.exitCode = 1;
-  rmSync("/Users/chenjiaqing/work/agent/pygmalion/_ttest", { recursive: true, force: true });
 });

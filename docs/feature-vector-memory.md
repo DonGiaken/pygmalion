@@ -1,4 +1,6 @@
-# 记忆层改造：语义向量（v2）
+# 记忆层改造：语义向量（v2，历史说明）
+
+> **已被部分取代**：当前行为见 [联想式记忆增量实现](feature-associative-memory.md)。本文历史上的“与用户讨论确定”不视作已获认可的决策。相似度合并/自动改口、含置信度的旧检索公式、查询即强化等均不再适用；存储已改为独立 SurrealDB 记忆主库，见[部署与迁移指南](<memory-surreal-migration.md>)；聊天记录/注册表仍为 SQLite，未执行真实数据迁移。
 
 > 状态：**已实现**。取代旧版「JSONL + 二元组 Jaccard 检索」。
 > 决策记录（与用户逐条讨论确定）：云端 embedding、存储本机、
@@ -21,7 +23,7 @@
 | 去重/改口 | Jaccard 阈值 0.85 / 0.5 | 优先余弦（0.92 / 0.65），向量不可用时回退 Jaccard |
 | 遗忘 | 移到 `facts.archive.jsonl` | 行内打 `archived_at` 标记（仍在库里，可查可救） |
 
-- 对话窗口（`history.jsonl`）不变：工作记忆，只做窗口回放。
+- 对话窗口现在由聊天库按 `conversationId` 回放；`history.jsonl` 已停用。
 - 旧 `facts.jsonl` 首次打开时自动迁入 sqlite，成功后原地改名
   `facts.jsonl.migrated` —— 数据不删，只是不再是活的数据源。
 - 印象层（`impressions.jsonl`）暂未迁移：它是「见闻」不是「事实」，

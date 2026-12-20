@@ -1,5 +1,7 @@
 # 对话 → 记忆 → 状态 → 行为
 
+> **记忆部分更新**：当前以 [联想式记忆增量实现](feature-associative-memory.md) 为准。memory 保存有来源与认识边界的表征，不一律是“事实”；候选检索不写回，仅明确激活影响可及性/稳定性，不能提高真值置信度。状态与行为层仍独立，本轮未决定自主反思或情绪巩固策略。
+
 > 三层流水线：每一次对话形成她的 memory，memory 改变她的 status，
 > status（和 memory）再实时影响 behavior —— 但三者**分家**：
 > memory 记事实，status 记状态，behavior 只存基准概率。
