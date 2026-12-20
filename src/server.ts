@@ -12,7 +12,7 @@
  */
 
 import { AsyncLocalStorage } from "node:async_hooks";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
@@ -64,6 +64,8 @@ import { PROJECT_ROOT, dataRoot, personaDir, personaMemoryDir, voiceSamplesRoot 
 import { logError, logWarn } from "./log.ts";
 import {
   getPersonaRecord,
+  getChatAvatar,
+  setChatAvatar,
   listPersonas,
   resolveDefaultPersonaId,
   setActive as setActivePersona,
@@ -2781,11 +2783,13 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
   // ── 像（Avatar）：记忆容器 + 人格选择 ──
   if (req.method === "GET" && url.pathname === "/api/avatars") {
     syncAllFromDisk();
+    const chatAvatar = getChatAvatar(currentAvatar.id);
     json(res, 200, {
       current: {
         avatarId: currentAvatar.id,
         name: currentAvatar.name,
         personaId: currentAvatar.currentPersona,
+        chatAvatar: chatAvatar ? `uploads/${chatAvatar}` : null,
       },
       avatars: listAvatars().map((av) => ({
         id: av.id,
@@ -2797,6 +2801,55 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
           .map((r) => personaDetails(r)),
       })),
     });
+    return;
+  }
+
+  // ★ 聊天背景头像：上传（dataURL）→ 落盘 uploads/ → 记录到 avatar_meta；
+  //   删除头像传 {"clear": true}。
+  if (req.method === "POST" && url.pathname === "/api/avatars/chat-avatar") {
+    if (!requireHost(res)) return;
+    await (async () => {
+      const raw = await readBody(req);
+      let body: Record<string, unknown> = {};
+      try {
+        body = JSON.parse(raw) as Record<string, unknown>;
+      } catch {
+        json(res, 400, { error: "请求体不是合法 JSON" });
+        return;
+      }
+      try {
+        const avatarId = currentAvatar.id;
+        if (body.clear === true) {
+          setChatAvatar(avatarId, null);
+          json(res, 200, { ok: true, chatAvatar: null });
+          return;
+        }
+        const parsed = parseImage(body);
+        if (!parsed) {
+          json(res, 400, { error: "图片无效（支持 JPEG / PNG / GIF / WebP，最大 12MB）" });
+          return;
+        }
+        mkdirSync(UPLOADS_DIR, { recursive: true });
+        const b64 = parsed.dataUrl.slice(parsed.dataUrl.indexOf(";base64,") + 8);
+        const fileName = `avatar-${avatarId}-${randomUUID()}.${IMAGE_EXT[parsed.mime]}`;
+        writeFileSync(join(UPLOADS_DIR, fileName), Buffer.from(b64, "base64"));
+        // 旧头像文件删掉（换新的就不留旧垃圾）
+        const old = getChatAvatar(avatarId);
+        setChatAvatar(avatarId, fileName);
+        if (old && old !== fileName) {
+          try {
+            const oldPath = join(UPLOADS_DIR, old);
+            if (existsSync(oldPath)) rmSync(oldPath);
+          } catch (error) {
+            logError("server/chat-avatar-cleanup", error);
+          }
+        }
+        json(res, 200, { ok: true, chatAvatar: `uploads/${fileName}` });
+      } catch (error) {
+        logError("server/chat-avatar", error);
+        json(res, 400, { error: (error as Error).message });
+      }
+    })();
     return;
   }
 

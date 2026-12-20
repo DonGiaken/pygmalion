@@ -102,6 +102,15 @@
   .range-line .v { flex: 0 0 44px; text-align: right; color: var(--text-dim); font-size: 11px; font-variant-numeric: tabular-nums; }
   .persona-row.cur { background: var(--accent-soft); border-radius: 9px; }
   .persona-row .cur-tag { color: var(--accent); font-size: 11px; }
+
+  /* ── 头像设置 ── */
+  .ca-row { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+  #caPreview {
+    width: 96px; height: 96px; object-fit: contain; border-radius: 12px;
+    background: var(--accent-soft); border: 1px solid var(--line);
+  }
+  .ca-actions { display: flex; flex-direction: column; gap: 8px; flex: 1 1 auto; min-width: 200px; }
+  .ca-actions input[type="file"] { font-size: 12px; color: var(--text-dim); }
   .persona-row button { padding: 6px 9px; }
   .guest-note { padding: 18px; color: var(--text-dim); }
   .mbti-toggles { display: flex; gap: 6px; flex: 1 1 auto; margin-top: 5px; }
@@ -319,6 +328,21 @@
             <button id="cfCancel">取消</button>
           </div>
         </div>
+      </div>
+      <div class="card">
+        <div class="card-head">
+          <h2>头像</h2>
+          <button id="caClear">去掉头像</button>
+        </div>
+        <p class="hint">放在聊天界面背景里的那张图（按原比例显示，不变形；其余部分用纯色填满）。</p>
+        <div class="ca-row">
+          <img id="caPreview" alt="" hidden>
+          <div class="ca-actions">
+            <input id="caFile" type="file" accept="image/png,image/jpeg,image/gif,image/webp">
+            <button id="caUpload" class="primary">上传头像</button>
+          </div>
+        </div>
+        <div id="avatarMsg" class="msg"></div>
       </div>
       <div id="personaMsg" class="msg"></div>
     </section>
@@ -550,7 +574,80 @@
     state.avatars = d;
     state.personaId = d.current?.personaId ?? state.personaId;
     renderPersonaPanel(d);
+    renderChatAvatar(d.current?.chatAvatar ?? null);
   }
+
+  // ── 聊天背景头像 ────────────────────────────────────────────
+  function renderChatAvatar(url) {
+    const preview = $("caPreview");
+    if (url) {
+      preview.src = url;
+      preview.hidden = false;
+      $("caClear").hidden = false;
+    } else {
+      preview.removeAttribute("src");
+      preview.hidden = true;
+      $("caClear").hidden = true;
+    }
+  }
+
+  async function uploadChatAvatar() {
+    const file = $("caFile").files && $("caFile").files[0];
+    if (!file) {
+      setMsg("avatarMsg", "先选一张图", true);
+      return;
+    }
+    if (file.size > 12 * 1024 * 1024) {
+      setMsg("avatarMsg", "图片太大了（最多 12MB）", true);
+      return;
+    }
+    setMsg("avatarMsg", "正在上传…");
+    try {
+      const dataUrl = await new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result));
+        reader.onerror = () => reject(new Error("读取图片失败"));
+        reader.readAsDataURL(file);
+      });
+      const d = await api("api/avatars/chat-avatar", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ dataUrl, name: file.name }),
+      });
+      $("caFile").value = "";
+      renderChatAvatar(d.chatAvatar ?? null);
+      setMsg("avatarMsg", "头像已保存，聊天界面用新的背景了。");
+    } catch (error) {
+      setMsg("avatarMsg", error.message, true);
+    }
+  }
+
+  async function clearChatAvatar() {
+    setMsg("avatarMsg", "正在去掉…");
+    try {
+      await api("api/avatars/chat-avatar", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ clear: true }),
+      });
+      renderChatAvatar(null);
+      setMsg("avatarMsg", "头像已去掉。");
+    } catch (error) {
+      setMsg("avatarMsg", error.message, true);
+    }
+  }
+
+  $("caUpload").addEventListener("click", () => void uploadChatAvatar());
+  $("caClear").addEventListener("click", () => void clearChatAvatar());
+  $("caFile").addEventListener("change", () => {
+    const file = $("caFile").files && $("caFile").files[0];
+    if (!file) return;
+    // 选了就预览（还没上传）
+    const reader = new FileReader();
+    reader.onload = () => renderChatAvatar(String(reader.result));
+    reader.onerror = () => setMsg("avatarMsg", "读取图片失败", true);
+    reader.readAsDataURL(file);
+  });
 
   $("newPersonaBtn").addEventListener("click", async () => {
     const name = prompt("新人设的名字（留空则随机）：") || "";
@@ -714,7 +811,7 @@
       const audio = $("previewAudio");
       audio.src = d.audio;
       audio.hidden = false;
-      await audio.play().catch(() => {});
+      await audio.play().catch((error) => { console.error("试听播放失败", error); });
       setMsg("voiceMsg", "试听已生成。");
     } catch (error) {
       setMsg("voiceMsg", error.message, true);

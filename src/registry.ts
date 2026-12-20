@@ -647,3 +647,29 @@ export function setCurrentAvatarId(id: string): void {
     )
     .run(id);
 }
+
+/**
+ * 聊天背景头像（每个像一份，存 avatar_meta，key = "chat_avatar:<像id>"）：
+ * 值是数据根下 uploads/ 里的文件名；没有就是没设。
+ */
+function chatAvatarKey(avatarId: string): string {
+  return `chat_avatar:${avatarId}`;
+}
+export function getChatAvatar(avatarId: string): string | null {
+  const row = open()
+    .prepare("SELECT value FROM avatar_meta WHERE key = ?")
+    .get(chatAvatarKey(avatarId)) as { value: string } | undefined;
+  return row?.value ?? null;
+}
+export function setChatAvatar(avatarId: string, fileName: string | null): void {
+  const key = chatAvatarKey(avatarId);
+  if (!fileName) {
+    open().prepare("DELETE FROM avatar_meta WHERE key = ?").run(key);
+    return;
+  }
+  open()
+    .prepare(
+      "INSERT INTO avatar_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+    )
+    .run(key, fileName);
+}

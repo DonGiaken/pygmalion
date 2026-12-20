@@ -104,6 +104,17 @@
       radial-gradient(1200px 600px at 110% 100%, rgba(37,99,235,.06), transparent 60%),
       var(--bg);
   }
+  /* ★ 聊天背景头像（设置页上传）：整张铺进消息区、按比例缩放不拉伸
+     （cover 裁切不变形）；图之外/图后面用纯色 var(--bg) 填满 */
+  #log.has-avatar {
+    background-color: var(--bg);
+    background-image:
+      linear-gradient(rgba(247,250,255,.5), rgba(247,250,255,.5)),
+      var(--chat-avatar);
+    background-size: cover;
+    background-position: center;
+    background-repeat: no-repeat;
+  }
 
   .row { display: flex; }
   .row.agent { justify-content: flex-start; }
@@ -886,8 +897,8 @@ async function maybeMirror() {
       log.appendChild(el);
       scroll();
     }
-  } catch {
-    /* 照见失败不影响对话 */
+  } catch (error) {
+    console.error("照见失败（不影响对话）", error);
   } finally {
     mirrorBusy = false;
   }
@@ -973,8 +984,8 @@ async function poll() {
     if (typeof d.typing === "boolean") {
       typing.classList.toggle("on", d.typing);
     }
-  } catch {
-    /* 网络抖动就下一轮再说 */
+  } catch (error) {
+    console.error("轮询失败（下一轮再试）", error);
   } finally {
     polling = false;
   }
@@ -996,8 +1007,8 @@ setInterval(poll, 1000);
     try {
       const r = await fetch("api/me");
       if (r.ok) me = await r.json();
-    } catch {
-      /* 由后续请求的错误提示兜底 */
+    } catch (error) {
+      console.error("读取账号角色失败（由后续请求的错误提示兜底）", error);
     }
     document.body.dataset.role = me?.role || "host";
     const logoutBtn = document.getElementById("logoutBtn");
@@ -1071,8 +1082,8 @@ setInterval(poll, 1000);
         const r = await fetch("api/state");
         const d = await r.json();
         if (d && d.state) renderState(d.state);
-      } catch {
-        /* 下一轮再试 */
+      } catch (error) {
+        console.error("拉取状态失败（下一轮再试）", error);
       }
     }
 
@@ -1126,8 +1137,21 @@ setInterval(poll, 1000);
           avatarSel.appendChild(og);
         }
         renderPersonaPanel(d);
-      } catch {
-        /* 旧服务端没有这个接口就静默 */
+        renderChatAvatar(d.current?.chatAvatar ?? null);
+      } catch (error) {
+        console.error("读取像/头像失败", error);
+      }
+    }
+
+    /** 聊天背景头像：有就铺到消息区（cover、不拉伸），没有就用纯色 */
+    function renderChatAvatar(url) {
+      const logEl = document.getElementById("log");
+      if (!logEl) return;
+      if (url) {
+        document.documentElement.style.setProperty("--chat-avatar", `url("${url}")`);
+        logEl.classList.add("has-avatar");
+      } else {
+        logEl.classList.remove("has-avatar");
       }
     }
 

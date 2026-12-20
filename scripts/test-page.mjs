@@ -128,6 +128,11 @@ function boot(search = "") {
       return (state.qsa ?? []).filter((el) => !k || el.dataset?.k === k);
     },
     body: new El("body"),
+    documentElement: (() => {
+      const el = new El("html");
+      el.style = { setProperty(k, v) { (state.cssVars ??= new Map()).set(k, v); } };
+      return el;
+    })(),
     addEventListener() {},
   };
 
@@ -690,6 +695,37 @@ console.log("\n── 图片：选图立刻显示并上传 ──");
     if (polled) ok("轮询到的图片消息按 uploads 路径渲染");
     else bad("轮询到的图片消息按 uploads 路径渲染", "没找到");
   }
+}
+
+console.log("\n── 聊天背景头像 ──");
+{
+  const b = boot();
+  b.state.avatars = {
+    current: {
+      avatarId: "virgo",
+      name: "她",
+      personaId: "virgo",
+      chatAvatar: "uploads/avatar-virgo-1.png",
+    },
+    avatars: [
+      {
+        id: "virgo",
+        name: "她",
+        currentPersona: "virgo",
+        personas: [{ id: "virgo", displayName: "Virgo", typeLabel: "细腻型", chronotype: "夜型" }],
+      },
+    ],
+  };
+  new Function(b.js)();
+  await new Promise((r) => setTimeout(r, 50));
+
+  const logEl = b.inputs.log;
+  if (logEl.classList.contains("has-avatar")) ok("有头像时消息区带 has-avatar");
+  else bad("有头像时消息区带 has-avatar", "没有类名");
+
+  const cssVar = b.state.cssVars?.get?.("--chat-avatar") ?? "";
+  if (String(cssVar).includes("uploads/avatar-virgo-1.png")) ok("头像 URL 写进 CSS 变量");
+  else bad("头像 URL 写进 CSS 变量", String(cssVar));
 }
 
 console.log(`\n════════════════════════════`);
