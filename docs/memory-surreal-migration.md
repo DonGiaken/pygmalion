@@ -111,13 +111,13 @@ docker compose exec -T pygmalion \
 
 `recall` 工具现在按语义检索 **SurrealDB 里的原始聊天记忆**，不再搜索 SQLite 关键词。
 查询文本会用 `EMBED_MODEL` 生成查询向量，再对当前 scope 下的 `pyg_memory_v1_trace`
-原始消息做余弦检索；`beforeAt` 仍然保证不会翻到当前或未来轮次。没有可用查询向量时才
-退化为文本相似度。`recall` 只读，不会强化记忆或改写数据库。
+原始消息做余弦检索；`beforeAt` 仍然保证不会翻到当前或未来轮次。没有可用查询向量时
+直接报错并写日志，不做文本相似度降级。`recall` 只读，不会强化记忆或改写数据库。
 
 - 当前 `EMBED_MODEL` 必须是 Qwen3-VL-Embedding 才会使用 Qwen3-VL 向量；线上可查
   `docker compose exec -T pygmalion sh -lc 'echo "$EMBED_MODEL"'`。
 - 文本记忆、图像记忆和 `recall` 查询共用同一个 embedding 空间。换模型后旧行的
-  `embeddingModel` 不同，应用会在加载/写入时自动补算；补算完成前旧行退化字面匹配。
+  `embeddingModel` 不同，应用会在加载/写入时自动补算；补算完成前旧行不参与语义检索。
 
 ### 手动向量查询
 

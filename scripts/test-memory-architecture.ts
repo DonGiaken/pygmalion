@@ -8,7 +8,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { after, test, type TestContext } from "node:test";
-import { fallbackEmbedder, type Embedder } from "../src/embed.ts";
+import { bigramVector, testEmbedder, type Embedder } from "../src/embed.ts";
 import type { MemoryEvidence, MemoryWriteContext } from "../src/memory/model.ts";
 
 import { InMemoryMemoryRepository, MemoryConflictError, type MemoryCommit, type MemorySnapshot, type MemoryTable } from "../src/memory/repository.ts";
@@ -21,7 +21,7 @@ globalThis.fetch = async () => {
   networkAttempts++;
   throw new Error("Network access is forbidden in memory architecture tests");
 };
-const { MemoryStore, halfLifeDays, jaccard, tokenize } = await import("../src/memory.ts");
+const { MemoryStore, halfLifeDays } = await import("../src/memory.ts");
 type Store = InstanceType<typeof MemoryStore>;
 
 after(() => {
@@ -81,7 +81,7 @@ class RepositoryDouble extends InMemoryMemoryRepository {
   }
 }
 
-async function fixture(t: TestContext, embedder: Embedder = fallbackEmbedder(), repository = new RepositoryDouble("fixture")) {
+async function fixture(t: TestContext, embedder: Embedder = testEmbedder(), repository = new RepositoryDouble("fixture")) {
   const dir = mkdtempSync(join(tmpdir(), "pyg-memory-architecture-"));
   const target = resolve(dir);
   const stores = new Set<Store>();
@@ -371,7 +371,7 @@ test("half-life means one-half, stability persists and forgetting uses the same 
 
 test("every scoped read rejects other contacts and legacy requires explicit opt-in", async (t) => {
   const { store } = await fixture(t);
-  const vector = new Float32Array([1, 0]);
+  const vector = bigramVector("shared cue");
   await store.addFacts([{ text: "shared cue" }], context("scope-a"));
   await store.addFacts([{ text: "shared cue" }], context("scope-b", { scopeId: "contact:b" }));
   await store.addFacts([{ text: "shared cue" }]);
@@ -427,7 +427,6 @@ test("shared episode edges associate orthogonal meanings without crossing observ
   assert.deepEqual(snapshot(db), beforeRejectedEpisode, "one episode cannot silently mix observers");
   await store.addFacts([{ text: "marigold" }], context("same-cue-other-observer", { observerId: "agent:b" }));
   await store.flushEmbeddings();
-  assert.equal(jaccard(tokenize("marigold"), tokenize("submarine")), 0);
   const id = fact(store, "marigold").id;
   const neighbor = fact(store, "submarine").id;
   const before = snapshot(db);
@@ -452,8 +451,8 @@ test("failed query embeddings retry the same query and successful vectors alone 
   const { store } = await fixture(t, embedder);
   await store.addFacts([{ text: "marigold" }], context("query-retry"));
   await store.flushEmbeddings();
-  await store.prepareQuery("semantic alias");
-  assert.equal(store.retrieve("semantic alias", 5, at(BASE), scope).length, 0, "failed query uses lexical fallback, not fabricated semantic matches");
+  await assert.rejects(() => store.prepareQuery("semantic alias"), /simulated query failure/);
+  assert.throws(() => store.retrieve("semantic alias", 5, at(BASE), scope), /No query embedding/);
   await store.prepareQuery("semantic alias");
   assert.equal(queries, 2);
   assert.equal(store.retrieve("semantic alias", 5, at(BASE), scope)[0]?.text, "marigold");
@@ -467,7 +466,7 @@ test("image replay is idempotent and deleting its parent cascades through childr
   await store.addFacts([{ text: "orange cat" }], context("image-fact", {}, episode));
   const factId = fact(store, "orange cat").id;
   const ctx = context("image-evidence", { modality: "image" }, episode);
-  const input = { caption: "orange cat", concepts: [{ text: "orange fur" }, { text: "window" }], vImage: new Float32Array([1, 0]) };
+  const input = { caption: "orange cat", concepts: [{ text: "orange fur" }, { text: "window" }], vImage: bigramVector("orange cat") };
   const id = await store.addImageMemory(input, ctx);
   assert.equal(await store.addImageMemory(input, ctx), id);
   const element = { label: "cat shape", box: [0, 0, 10, 10] as [number, number, number, number], weight: 0.7, vec: new Float32Array([1, 0]) };
@@ -650,7 +649,7 @@ test("a late uncertain request cannot overwrite a newer reconciled commit", asyn
     }
   }
   const repository = new LateRepository("late-request");
-  const { store } = await fixture(t, fallbackEmbedder(), repository);
+  const { store } = await fixture(t, testEmbedder(), repository);
   await assert.rejects(store.addFacts([{ text: "late old request" }], context("late-old")), /timed out/);
   await assert.rejects(store.addFacts([{ text: "must remain blocked" }]), /unconfirmed/);
   await store.refresh();
@@ -671,7 +670,7 @@ test("refresh and prepareQuery never schedule missing-vector writes", async (t) 
   const before = snapshot(db);
   await store.refresh();
   await store.prepareQuery("missing vector");
-  assert.equal(store.retrieve("missing vector", 5, at(BASE), scope)[0]?.id, id);
+  assert.equal(store.retrieve("missing vector", 5, at(BASE), scope).length, 0, "a row without an embedding is skipped");
   assert.deepEqual(snapshot(db), before);
   assert.equal(fact(store, "missing vector").embeddingModel, null);
 });
@@ -770,7 +769,7 @@ test("durable link metadata and activation rows survive reload and public reads 
   const f = await fixture(t);
   await f.store.addFacts([{ text: "orange cat" }], context("metadata-fact"));
   const id = fact(f.store, "orange cat").id;
-  const vector = new Float32Array([1, 0]);
+  const vector = bigramVector("orange cat");
   const image = await f.store.addImageMemory({ caption: "orange cat", vImage: vector }, context("metadata-image", { modality: "image" }));
   const link = f.db.view.records.find((r) => r.table === "memory_link")!;
   assert.ok(link);
@@ -808,7 +807,7 @@ test("refresh checks the remote revision first and skips the full snapshot when 
   };
   const dir = mkdtempSync(join(tmpdir(), "pyg-memory-revision-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const store = new MemoryStore(dir, fallbackEmbedder(), () => 0, repo);
+  const store = new MemoryStore(dir, testEmbedder(), () => 0, repo);
   await store.load();
   assert.equal(loads, 1);
   await store.refresh();

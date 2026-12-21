@@ -4,7 +4,8 @@
  * SurrealDB is authoritative; repository commits publish isolated domain drafts only after acknowledgement.
  * Retrieval is read-only. Explicit successful-turn activation affects accessibility/stability,
  * never truth confidence. Legacy data remains unbound until an explicit migration is approved.
- * Embeddings are candidate signals: same model AND dimensions, otherwise lexical fallback.
+ * Only embeddings from the same model and dimensions are comparable; missing or failed
+ * embeddings are errors, never a hidden lexical fallback.
  */
 
 import { mkdirSync } from "node:fs";
@@ -15,7 +16,7 @@ import {
   cosine,
   EMBED_BATCH_LIMIT,
   getEmbedder,
-  isSyncEmbedder,
+  isTestEmbedder,
   type Embedder,
 } from "./embed.ts";
 import { rngFromEnv } from "./rng.ts";
@@ -42,8 +43,7 @@ export interface ChatMessageRecallHit {
 
 /**
  * 中文没有空格，用**字符二元组**做轻量分词。
- * 对"猫""面试""妈妈"这类短词的共现判断够用，且不需要引入分词库。
- * 现在只用于：降级检索、改口/冲突判断的兜底相似度。
+ * 只用于生成记忆关键词（行为调制 / 面板展示），不参与任何相似度或检索判断。
  */
 export function tokenize(text: string): string[] {
   const normalized = text
@@ -73,18 +73,6 @@ export function tokenize(text: string): string[] {
   return tokens;
 }
 
-export function jaccard(a: readonly string[], b: readonly string[]): number {
-  if (a.length === 0 || b.length === 0) return 0;
-  const setA = new Set(a);
-  const setB = new Set(b);
-  let intersection = 0;
-  for (const item of setA) {
-    if (setB.has(item)) intersection++;
-  }
-  const union = setA.size + setB.size - intersection;
-  return union === 0 ? 0 : intersection / union;
-}
-
 export function daysSince(iso: string, now: Date): number {
   const then = new Date(iso).getTime();
   if (Number.isNaN(then)) return 0;
@@ -102,8 +90,8 @@ function warnOnce(message: string): void {
 
 /** Engineering defaults for associative candidates; not empirically calibrated truth boundaries. */
 const SIM_ASSOC = 0.65; // Candidate association threshold, not a truth/contradiction boundary.
-/** Lexical association fallback threshold. */
-const LINK_JAC = 0.3;
+/** Minimum same-space cosine for a memory to be a semantic retrieval hit. */
+const RETRIEVAL_MIN_SIM = 0.25;
 /** 每条记忆最多带几条联觉联想（避免资料块膨胀） */
 const LINK_LIMIT = 3;
 
@@ -115,7 +103,7 @@ const RECALL_BOOST = 0.08;
 const ASSOC_BOOST = 0.04;
 /** 扩散一跳的权重衰减 */
 const HOP_DECAY = 0.5;
-/** 扩散阈值（同空间余弦；降级 Jaccard 用 LINK_JAC） */
+/** 扩散阈值（同空间余弦） */
 const SPREAD_THRESHOLD = 0.45;
 /** 扩散总上限与每跳上限（联想是受限的，不能把全库串进 prompt） */
 const SPREAD_MAX = 6;
@@ -251,7 +239,7 @@ export class MemoryStore {
   private lastQueryText = "";
   private lastQueryVec: Float32Array | null = null;
   /** 同轮多个查询（当前消息 + 当前话题）各自的向量；有界缓存。 */
-  private queryVectors = new Map<string, Float32Array | null>();
+  private queryVectors = new Map<string, Float32Array>();
   /** 联觉链接（fact ↔ image），内存镜像，写时同步 */
   private linkRows: MemoryLink[] = [];
   /** 联想扩散的采样随机源（测试注入确定性种子） */
@@ -454,9 +442,9 @@ export class MemoryStore {
     return row;
   }
 
-  /** 兜底 embedder 可以同步给向量；云端只能异步，先返回 null */
+  /** 测试 embedder 可以同步给向量；云端只能异步，先返回 null */
   private syncEmbed(text: string): Float32Array | null {
-    if (isSyncEmbedder(this.embedder)) return bigramVector(text);
+    if (isTestEmbedder(this.embedder)) return bigramVector(text);
     return null;
   }
 
@@ -656,7 +644,7 @@ export class MemoryStore {
    *
    * 与文字事实的差异（见 docs/feature-image-memory.md）：
    *   - 主行 embedding 是**图向量**，在编码时算好、这里一次落库；
-   *     MemoryStore 不保存原始像素；失败以概念文字兜底，不用 caption 冒充图向量。
+   *     MemoryStore 不保存原始像素；没有图向量就不参与语义检索，不用 caption 冒充图向量。
    *   - 概念行是文字，逐行独立 importance（细节先忘），group_id 挂到主行；
    *     回想时只聚合"还活着"的概念 → 生成图自动失真。
    *
@@ -697,7 +685,8 @@ export class MemoryStore {
     }
 
     // Missing image vectors never enter the TEXT queue; raw uploads have a separate retention policy.
-    // Main-image retrieval can still use lexical caption matching.
+    // Vectors are not reconstructed from captions: an image without a vector is simply not
+    // semantically comparable, and failures surface through flushEmbeddings().
 
     for (const concept of input.concepts ?? []) {
       const text = concept.text.trim();
@@ -810,7 +799,7 @@ export class MemoryStore {
    * 想起那张照片又会带出"他住在上海"。链接在写入时自动建立：
    *   - 新图落库 → 找最相关的 3 条事实
    *   - 新事实落库 → 找最相关的 3 张图
-   * 相似度同空间用余弦（阈值 SIM_ASSOC），向量缺失回退 Jaccard（阈值 LINK_JAC）。
+   * 只用同模型同维度的余弦（阈值 SIM_ASSOC）；没有可比向量就不建立语义关联。
    */
 
   private insertLink(factId: string, imageId: string, strength: number): void {
@@ -824,19 +813,14 @@ export class MemoryStore {
     }
   }
 
-  /** 图行 ↔ 事实行的相似度：同空间余弦，否则 Jaccard（与检索同一降级链） */
-  private crossSim(image: Row, fact: Row): number {
-    if (image.embedding && fact.embedding && image.embeddingModel === fact.embeddingModel &&
-        image.embedding.length === fact.embedding.length) {
-      return Math.max(0, cosine(image.embedding, fact.embedding));
+  /** 图行 ↔ 事实行的相似度：只比较同模型同维度的向量；不可比较时返回 null。 */
+  private crossSim(image: Row, fact: Row): number | null {
+    if (!image.embedding || !fact.embedding ||
+        image.embeddingModel !== fact.embeddingModel ||
+        image.embedding.length !== fact.embedding.length) {
+      return null;
     }
-    return jaccard(tokenize(image.text), tokenize(fact.text));
-  }
-
-  private linkMin(image: Row, fact: Row): number {
-    const sameSpace = image.embedding && fact.embedding && image.embeddingModel === fact.embeddingModel &&
-      image.embedding.length === fact.embedding.length;
-    return sameSpace ? SIM_ASSOC : LINK_JAC;
+    return Math.max(0, cosine(image.embedding, fact.embedding));
   }
 
   /** 一张图 → 最相关的事实（最多 LINK_LIMIT 条）。返回建立的链接数 */
@@ -852,7 +836,7 @@ export class MemoryStore {
       if (fact.kind !== "fact" || fact.supersededBy || fact.archivedAt) continue;
       if (!this.sameScope(image.id, fact.id)) continue;
       const sim = this.crossSim(image, fact);
-      if (sim >= this.linkMin(image, fact)) sims.push({ fact, sim });
+      if (sim !== null && sim >= SIM_ASSOC) sims.push({ fact, sim });
     }
     sims.sort((a, b) => b.sim - a.sim);
     let n = 0;
@@ -876,7 +860,7 @@ export class MemoryStore {
       if (image.kind !== "image" || image.archivedAt) continue;
       if (!this.sameScope(image.id, fact.id)) continue;
       const sim = this.crossSim(image, fact);
-      if (sim >= this.linkMin(image, fact)) sims.push({ image, sim });
+      if (sim !== null && sim >= SIM_ASSOC) sims.push({ image, sim });
     }
     sims.sort((a, b) => b.sim - a.sim);
     let n = 0;
@@ -963,7 +947,7 @@ export class MemoryStore {
     if (lastError.includes("失败 4")) {
       warnOnce(
         `[memory] 图向量编码失败：当前 EMBED_MODEL 可能不支持图像输入（需要多模态模型，` +
-          `如 Qwen/Qwen3-VL-Embedding-8B）。\n  图像记忆仍会落库，检索走概念文字兜底。`,
+          `如 Qwen/Qwen3-VL-Embedding-8B）。\n  图像记忆仍会落库，但有图向量前不参与语义检索。`,
       );
     }
     return null;
@@ -1152,7 +1136,7 @@ export class MemoryStore {
    * 联想扩散（1~2 跳，概率采样）。
    *
    * 机制（docs/feature-vector-memory.md 关联方案 A）：
-   *   主记忆当激活源 → 与全库算相似度（同空间余弦 ≥0.45，否则 Jaccard ≥0.3）
+   *   主记忆当激活源 → 与全库算同空间余弦（≥0.45），没有可比向量就不扩散
    *   → 权重 = 相似度 × 0.5^跳数 × 源印象分 × 候选印象分
    *   → 按权重**概率抽样**（印象分越高越容易被联想到，像人）
    *   第 1 跳最多 4 条、第 2 跳最多 3 条、总共最多 6 条。
@@ -1187,9 +1171,8 @@ export class MemoryStore {
           if (row.kind !== "fact" && row.kind !== "image") continue;
           const sameSpace = !!src.embedding && !!row.embedding &&
             src.embeddingModel === row.embeddingModel && src.embedding.length === row.embedding.length;
-          const sim = sameSpace ? Math.max(0, cosine(src.embedding!, row.embedding!))
-            : jaccard(tokenize(src.text), tokenize(row.text));
-          const semantic = sim >= (sameSpace ? SPREAD_THRESHOLD : LINK_JAC) ? sim : 0;
+          const sim = sameSpace ? Math.max(0, cosine(src.embedding!, row.embedding!)) : 0;
+          const semantic = sameSpace && sim >= SPREAD_THRESHOLD ? sim : 0;
           const association = Math.max(semantic, linked.get(row.id) ?? 0);
           if (association <= 0) continue;
           const weight = association * Math.pow(HOP_DECAY, hop) * srcStrength * this.effectiveStrength(row, now);
@@ -1219,7 +1202,7 @@ export class MemoryStore {
    * ★ 必须在 buildSystemPrompt 之前 await：
    *   检索本身保持同步（buildSystemPrompt 是纯函数），
    *   查询向量在这里提前算好并缓存。
-   * 失败或空查询 → 向量置空，retrieve 自动降级到 Jaccard。
+   * 失败直接抛出并记录日志：没有查询向量就不做检索，不用词法相似度伪装成记忆。
    */
   async prepareQuery(query: string): Promise<void> {
     await this.refresh();
@@ -1229,9 +1212,10 @@ export class MemoryStore {
       this.lastQueryVec = null;
       return;
     }
-    if (this.queryVectors.has(text) && this.queryVectors.get(text)) {
+    const cached = this.queryVectors.get(text);
+    if (cached) {
       this.lastQueryText = text;
-      this.lastQueryVec = this.queryVectors.get(text) ?? null;
+      this.lastQueryVec = cached;
       return;
     }
     if (text === this.lastQueryText && this.lastQueryVec) {
@@ -1239,7 +1223,7 @@ export class MemoryStore {
       return;
     }
 
-    const remember = (vec: Float32Array | null) => {
+    const remember = (vec: Float32Array) => {
       this.queryVectors.set(text, vec);
       // 有界：同一会话里不需要无限保留查询向量
       while (this.queryVectors.size > 16) {
@@ -1251,17 +1235,19 @@ export class MemoryStore {
       this.lastQueryVec = vec;
     };
 
-    if (isSyncEmbedder(this.embedder)) {
+    if (isTestEmbedder(this.embedder)) {
       remember(bigramVector(text));
       return;
     }
     try {
       const [vec] = await this.embedder.embed([text]);
-      remember(vec ?? null);
+      if (!vec || vec.length === 0 || !vec.every(Number.isFinite)) {
+        throw new Error("Embedding returned no usable vector");
+      }
+      remember(vec);
     } catch (error) {
-      logWarn("memory/prepareQuery", error);
-      // 云端失败不阻塞聊天：这一轮降级为 Jaccard
-      remember(null);
+      logError("memory/prepareQuery", error);
+      throw error;
     }
   }
 
@@ -1272,7 +1258,8 @@ export class MemoryStore {
    * 而不是只翻库里的前几条）：
    *   score = relevance × (0.55 + 0.30 × accessibility + 0.15 × importance)
    *   Apply a relevance floor first; never fill a blank/unrelated cue with arbitrary facts.
-   * 语义相似 = 与查询向量的余弦（同模型）；向量缺失时回退 Jaccard。
+   * 语义相似 = 与查询向量的余弦（同模型同维度）。缺少查询向量直接报错；
+   * 缺少存储向量或模型不一致的行不参与语义比较，不做词法回退。
    *
    * @param sources 只在这些来源里检索（默认全部）。
    *   prompt 组装用它把"关于他的事"与"她在外面看到的事"分开召回。
@@ -1285,28 +1272,34 @@ export class MemoryStore {
   ): Fact[] {
     this.assertLoaded();
     const queryText = query.trim();
+    if (limit <= 0 || (!queryText && !options.allowUncued)) return [];
     const queryVec = queryText
       ? (this.queryVectors.get(queryText) ??
           (queryText === this.lastQueryText
             ? this.lastQueryVec
-            : (isSyncEmbedder(this.embedder) ? bigramVector(queryText) : null)))
+            : (isTestEmbedder(this.embedder) ? bigramVector(queryText) : null)))
       : null;
-    if (limit <= 0 || (!queryText && !options.allowUncued)) return [];
+    if (queryText && !queryVec) {
+      throw new Error("No query embedding available; prepareQuery() must succeed before retrieve()");
+    }
+    if (queryVec && queryVec.length === 0) {
+      throw new Error("Query embedding is empty; cannot retrieve memories");
+    }
     const scored: Array<{ row: Row; score: number }> = [];
     for (const row of this.rows) {
       // 文字事实与图像主行都参与召回；图像概念行（image-detail）随主行聚合，不单独出池
       if ((row.kind !== "fact" && row.kind !== "image") || row.supersededBy || row.archivedAt) continue;
       if (!this.eligible(row, options)) continue;
-      const vectorMatch = queryVec && row.embedding && row.embeddingModel === this.embedder.model &&
-        queryVec.length === row.embedding.length;
-      const lexical = jaccard(tokenize(queryText), tokenize(row.text));
-      const sim = vectorMatch ? Math.max(0, cosine(queryVec!, row.embedding!)) : lexical;
-      // Conservative engineering defaults, not calibrated neuroscience/model truth thresholds.
-      if (queryText && sim < (vectorMatch ? 0.25 : 0.08) && lexical < 0.08) continue;
+      let relevance = 1;
+      if (queryText) {
+        if (!row.embedding || row.embeddingModel !== this.embedder.model ||
+            queryVec!.length !== row.embedding.length) continue;
+        relevance = Math.max(0, cosine(queryVec!, row.embedding));
+        // Conservative engineering defaults, not calibrated neuroscience/model truth thresholds.
+        if (relevance < RETRIEVAL_MIN_SIM) continue;
+      }
       const accessibility = this.effectiveStrength(row, now);
-      const relevance = Math.max(sim, lexical);
-      const score = (queryText ? relevance : 1) *
-        (0.55 + 0.30 * accessibility + 0.15 * row.importance);
+      const score = relevance * (0.55 + 0.30 * accessibility + 0.15 * row.importance);
       scored.push({ row, score });
     }
 
@@ -1319,8 +1312,8 @@ export class MemoryStore {
 
   /**
    * 语义翻旧消息：只在当前 scope、指定时间之前的原始聊天记忆里做向量检索。
-   * raw messages 的 embedding 与普通事实同一模型空间；没有向量时退回字面匹配。
-   * 归档的原文也允许被主动翻出来，但不会修改它的访问强度。
+   * raw messages 的 embedding 与普通事实同一模型空间；没有可比向量就不命中，
+   * 不做字面匹配。归档的原文也允许被主动翻出来，但不会修改它的访问强度。
    */
   async recallMessages(
     query: string,
@@ -1330,7 +1323,8 @@ export class MemoryStore {
     const text = query.trim();
     if (!text) return [];
     await this.prepareQuery(text);
-    const queryVec = this.queryVectors.get(text) ?? null;
+    const queryVec = this.queryVectors.get(text);
+    if (!queryVec) throw new Error("No query embedding available for recall");
     const beforeSec = options.beforeAt === undefined ? undefined : options.beforeAt / 1000;
     const limit = Math.max(1, Math.min(200, options.limit ?? 12));
     const hits: ChatMessageRecallHit[] = [];
@@ -1348,12 +1342,10 @@ export class MemoryStore {
       const binding = this.graph.binding(row.id);
       if (!binding || binding.scopeId !== options.scopeId) continue;
       if (beforeSec !== undefined && row.createdAt >= beforeSec) continue;
-      const vectorMatch = !!queryVec && !!row.embedding &&
-        row.embeddingModel === this.embedder.model && queryVec.length === row.embedding.length;
-      const lexical = jaccard(tokenize(text), tokenize(rawText));
-      const vectorScore = vectorMatch ? Math.max(0, cosine(queryVec!, row.embedding!)) : 0;
-      const similarity = Math.max(vectorScore, lexical);
-      if (similarity < (vectorMatch ? 0.25 : 0.08) && lexical < 0.08) continue;
+      if (!row.embedding || row.embeddingModel !== this.embedder.model ||
+          queryVec.length !== row.embedding.length) continue;
+      const similarity = Math.max(0, cosine(queryVec, row.embedding));
+      if (similarity < RETRIEVAL_MIN_SIM) continue;
       const role = meta && meta["role"] === "assistant" ? "assistant" : "user";
       hits.push({
         id: row.id,
@@ -1491,7 +1483,7 @@ export class MemoryStore {
     this.embedChain = this.embedChain.then(() => this.embedIds([...ids])).catch((error: unknown) => {
       if (!this.embeddingError) {
         this.embeddingError = error;
-        logWarn("memory/embedChain", error);
+        logError("memory/embedChain", error);
       }
     });
   }
@@ -1503,13 +1495,11 @@ export class MemoryStore {
       (!row.embedding || row.embeddingModel !== this.embedder.model));
     for (let i = 0; i < pending.length; i += EMBED_BATCH_LIMIT) {
       const batch = pending.slice(i, i + EMBED_BATCH_LIMIT).map((row) => ({ id: row.id, text: row.text }));
-      let vectors: Float32Array[];
-      try {
-        vectors = await this.embedder.embed(batch.map((row) => row.text));
-      } catch (error) {
-        logWarn("memory/embedIds", error);
-        // Encoder outages preserve lexical recall. Repository failures below are not swallowed.
-        continue;
+      // Do not swallow encoder failures: a missing vector is a real failure and must
+      // surface through flushEmbeddings() instead of silently degrading retrieval.
+      const vectors = await this.embedder.embed(batch.map((row) => row.text));
+      if (vectors.length !== batch.length) {
+        throw new Error(`Embedding returned ${vectors.length} vectors for ${batch.length} memories`);
       }
       await this.mutate((draft) => {
         for (let k = 0; k < batch.length; k++) {
@@ -1543,7 +1533,7 @@ export class MemoryStore {
     if (missing === 0) return;
     warnOnce(
       `[memory] ${missing} 条图像记忆没有图向量；当前不自动读取原图重算。\n` +
-        "  这些记忆的检索将走概念文字兜底（语义质量降级）。",
+        "  这些图像记忆不会参与语义检索，直到重新计算出图向量（不再使用文字兜底）。",
     );
   }
 

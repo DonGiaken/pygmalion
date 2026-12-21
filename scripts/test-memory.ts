@@ -6,7 +6,7 @@
  *   全是纯本地逻辑，任何一条规则改了都要立刻报警。
  *
  * ★ 全部用临时目录，不碰真实记忆，不需要 API key：
- *   默认走本地兜底 embedder（确定性二元组向量）；
+ *   默认走测试 embedder（确定性向量，只用于离线测试）；
  *   "假云端 embedder"注入用来验证异步补算链路（不联网）。
  */
 
@@ -17,9 +17,9 @@ import { dirname, join, resolve } from "node:path";
 
 import { bigramVector, normalize, type Embedder } from "../src/embed.ts";
 import { makeRng } from "../src/rng.ts";
-import { MemoryStore, halfLifeDays, jaccard, tokenize, type MemoryWriteContext } from "../src/memory.ts";
+import { MemoryStore, halfLifeDays, tokenize, type MemoryWriteContext } from "../src/memory.ts";
 
-// ★ 单元测试走本地兜底 embedder：测试模式（生产里兜底已被禁——不写脏向量）
+// ★ 单元测试走测试 embedder：测试模式（生产里不会写测试向量）
 process.env["PYGMALION_TEST"] = "1";
 
 let pass = 0;
@@ -68,11 +68,9 @@ function stubCloudEmbedder(model: string): Embedder {
 
 // ---------------------------------------------------------------- 文本工具
 
-console.log("\n── 切词与相似度 ──");
+console.log("\n── 关键词切词 ──");
 eq("中文按二元组切", tokenize("睡不着"), ["睡不", "不着"]);
 eq("英文按词切", tokenize("hello world"), ["hello", "world"]);
-eq("完全相同 Jaccard = 1", jaccard(["a", "b"], ["a", "b"]), 1);
-eq("完全不同 Jaccard = 0", jaccard(["a"], ["z"]), 0);
 
 // ---------------------------------------------------------------- 去重
 
@@ -261,6 +259,7 @@ console.log("\n── 云端模式：写后异步补算 + 失败降级 ──");
 
   const reopened = new MemoryStore(dir, cloud);
   await reopened.load();
+  await reopened.prepareQuery("团子");
   const hit = reopened.retrieve("团子", 1, new Date("2026-11-24T15:00:00Z"));
   eq("补算后语义检索生效", hit[0]?.text.includes("团子"), true);
 
@@ -269,6 +268,7 @@ console.log("\n── 云端模式：写后异步补算 + 失败降级 ──");
   const swapped = new MemoryStore(dir, cloud2);
   await swapped.load();
   await swapped.flushEmbeddings();
+  await swapped.prepareQuery("团子");
   const hit2 = swapped.retrieve("团子", 1, new Date("2026-11-24T15:00:00Z"));
   eq("换模型后自动重算并仍可检索", hit2[0]?.text.includes("团子"), true);
   cleanup(dir);
@@ -283,6 +283,7 @@ console.log("\n── 图像记忆：主行 + 概念行、回想聚合、参与�
     caption: "他给我看过一张照片，橘猫蹲在窗台上",
     concepts: [{ text: "橘猫" }, { text: "窗台" }, { text: "夕阳" }],
     meta: { mood: "安静" },
+    vImage: bigramVector("橘猫蹲在窗台"),
   });
 
   const recall = store.recallImage(id);
@@ -318,10 +319,11 @@ console.log("\n── 联觉：文字事实 ↔ 图像记忆自动关联 ──"
   const imgId = await store.addImageMemory({
     caption: "他给我看过一张照片，一只猫蹲在阳台",
     concepts: [{ text: "猫" }, { text: "阳台" }],
+    vImage: bigramVector("一只猫蹲在阳台"),
   });
   eq("没有事实时不产生链接", store.linkCount, 0);
 
-  // 相关事实落库 → 自动链接（降级路径 Jaccard ≥ LINK_JAC）
+  // 相关事实落库 → 自动链接（同空间余弦 ≥ SIM_ASSOC）
   await store.addFacts([{ text: "一只猫蹲在阳台" }, { text: "他喜欢上海外滩的夜景" }]);
   eq("相关事实自动链接到图", store.linkCount, 1);
 
@@ -334,6 +336,7 @@ console.log("\n── 联觉：文字事实 ↔ 图像记忆自动关联 ──"
   const img2 = await store.addImageMemory({
     caption: "他给我看过一张照片，上海外滩的夜景",
     concepts: [{ text: "外滩" }],
+    vImage: bigramVector("他喜欢上海外滩的夜景"),
   });
   const assoc2 = store.associationsOf([img2]).get(img2) ?? [];
   eq("新图自动链到已有事实", assoc2.length, 1);

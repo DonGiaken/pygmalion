@@ -464,10 +464,10 @@ try {
   // 同一存储的另一个会话已提交：响应必须先刷新，再进行本轮预提取写回。
   const { MemoryStore: RealMemoryStore } = await import("../src/memory.ts");
   const { InMemoryMemoryRepository } = await import("../src/memory/repository.ts");
-  const { fallbackEmbedder } = await import("../src/embed.ts");
+  const { testEmbedder } = await import("../src/embed.ts");
   const sharedRepository = new InMemoryMemoryRepository("session-shared-store");
-  const liveMemory = new RealMemoryStore(join(fixtureRoot, "session-shared"), fallbackEmbedder(), () => 0.5, sharedRepository);
-  const siblingMemory = new RealMemoryStore(join(fixtureRoot, "session-shared"), fallbackEmbedder(), () => 0.5, sharedRepository);
+  const liveMemory = new RealMemoryStore(join(fixtureRoot, "session-shared"), testEmbedder(), () => 0.5, sharedRepository);
+  const siblingMemory = new RealMemoryStore(join(fixtureRoot, "session-shared"), testEmbedder(), () => 0.5, sharedRepository);
   await liveMemory.load();
   await siblingMemory.load();
   await siblingMemory.addFacts([{ text: "另一个会话刚记住的事" }], {

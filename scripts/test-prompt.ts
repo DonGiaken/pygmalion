@@ -37,7 +37,7 @@ const eq = (name: string, actual: unknown, expected: unknown) =>
 
 try {
   const { defaultAffect } = await import("../src/affect.ts");
-  const { fallbackEmbedder } = await import("../src/embed.ts");
+  const { testEmbedder } = await import("../src/embed.ts");
   const { MemoryStore } = await import("../src/memory.ts");
   const { buildSystemPrompt, buildIdentityPrompt, buildContextPrompt, buildMemoryBlock } = await import("../src/prompt.ts");
   const { isSilenceReply, renderDirective } = await import("../src/behavior.ts");
@@ -83,7 +83,7 @@ try {
     topicSeeds?: string[];
   } = {}) {
     const dir = join(root, `memory-${fixtureNo++}`);
-    const memory = new MemoryStore(dir, fallbackEmbedder(), () => 0);
+    const memory = new MemoryStore(dir, testEmbedder(), () => 0);
     await memory.load();
     for (const [i, seed] of (opts.seeds ?? []).entries()) {
       const source = seed.source ?? "user";

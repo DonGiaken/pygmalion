@@ -9,7 +9,7 @@
  *
  * 只读 SurrealDB 仓库快照，embedding 是 number[]，不自动补算或迁移。
  * 维度 = 数组长度（bge-m3 = 1024，Qwen3-VL-Embedding 默认维度以实测为准，
- * 本地兜底 local-bigram-v1 = 384）。图像主行存图向量，概念行存文字向量。
+ * 测试 embedder local-bigram-v1 = 384）。图像主行存图向量，概念行存文字向量。
  */
 
 import { personaMemoryDir } from "../src/paths.ts";
@@ -118,7 +118,7 @@ if (cmd === "images") {
     console.log(
       `${img.id}${img.archivedAt ? " [已归档]" : ""}` +
         `\n  caption: ${img.text}` +
-        `\n  图向量: ${vec ? `有 · ${vec.length} 维 · ${img.embeddingModel}` : "无（编码失败或本地兜底）"}` +
+        `\n  图向量: ${vec ? `有 · ${vec.length} 维 · ${img.embeddingModel}` : "无（图向量缺失，不参与语义检索）"}` +
         `\n  重要 ${img.importance.toFixed(2)}  置信 ${img.confidence.toFixed(2)}` +
         `  创建 ${iso(img.createdAt)}` +
         (img.archivedAt ? `  归档 ${iso(img.archivedAt)}` : ""),

@@ -30,11 +30,11 @@ const eq = (name: string, actual: unknown, expected: unknown) =>
 try {
   const { MemoryStore } = await import("../src/memory.ts");
   const { InMemoryMemoryRepository } = await import("../src/memory/repository.ts");
-  const { fallbackEmbedder } = await import("../src/embed.ts");
+  const { testEmbedder } = await import("../src/embed.ts");
   const { conversationMemoryContext } = await import("../src/conversation-memory.ts");
   const { RECALL_TOOL, runRecall } = await import("../src/recall.ts");
   const repository = new InMemoryMemoryRepository("recall-test");
-  const store = new MemoryStore(join(dir, "memory"), fallbackEmbedder(), () => 0.5, repository);
+  const store = new MemoryStore(join(dir, "memory"), testEmbedder(), () => 0.5, repository);
   await store.load();
   const userId = "user-1";
   const botId = "bot-1";
@@ -66,7 +66,7 @@ try {
 
   console.log("\n── 按语义找到原文，且只在本会话 ──");
   {
-    const r = await runRecall(store, scope, "失眠", names, now);
+    const r = await runRecall(store, scope, "老是失眠", names, now);
     check("有命中", r.hits.length > 0);
     check("返回原始消息而不是带 UUID 的存储文本", r.hits.some((h) => h.text === "我最近老是失眠，三点还醒着"));
     check("不返回另一会话", !r.text.includes("另一个会话里的失眠记录"));
@@ -97,7 +97,7 @@ try {
     await add("queue", "user", "上一条说过的失眠药", cutoff - 1);
     await add("queue", "user", "正在回应的失眠消息", cutoff);
     await add("queue", "user", "刚补的失眠消息还没轮到回", cutoff + 5000);
-    const r = await runRecall(store, "virgo:queue", "失眠", names, now, cutoff);
+    const r = await runRecall(store, "virgo:queue", "老是失眠", names, now, cutoff);
     check("只返回严格早于截止时间的消息", r.hits.some((h) => h.text === "上一条说过的失眠药"));
     check("当前消息不进入召回", !r.hits.some((h) => h.text.includes("正在回应的失眠消息")));
     check("未来排队消息不进入召回", !r.text.includes("还没轮到回"));
@@ -105,14 +105,14 @@ try {
 
   console.log("\n── 空会话不串库 ──");
   {
-    const r = await runRecall(store, "virgo:missing", "失眠", names, now);
+    const r = await runRecall(store, "virgo:missing", "老是失眠", names, now);
     eq("不存在的会话零命中", r.hits, []);
   }
 
   console.log("\n── 翻旧记忆不改写数据库 ──");
   {
     const before = await repository.load();
-    await runRecall(store, scope, "失眠", names, now);
+    await runRecall(store, scope, "老是失眠", names, now);
     const after = await repository.load();
     // InMemory repository 的 revision 只由 commit 改变；recall 不应产生提交。
     eq("recall 不改变 revision", after.revision, before.revision);
