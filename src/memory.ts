@@ -241,6 +241,8 @@ export class MemoryStore {
   private rowById = new Map<string, Row>();
   /** prepareRetrieval 的结果：query+scope/source -> 带余弦距离的候选 id。 */
   private querySearchCache = new Map<string, Array<{ id: string; relevance: number }>>();
+  /** Same options mapping; used by spread so it does not fall back to scanning every row. */
+  private searchPools = new Map<string, Set<string>>();
   private embedder: Embedder;
   private embedChain: Promise<void> = Promise.resolve();
   private lastQueryText = "";
@@ -293,6 +295,7 @@ export class MemoryStore {
     this.rows = rows;
     this.rowById = new Map(rows.map((row) => [row.id, row]));
     this.querySearchCache.clear();
+    this.searchPools.clear();
     this.linkRows = links;
     this.graph = graph;
     this.revision = snapshot.revision;
@@ -384,6 +387,7 @@ export class MemoryStore {
       this.rows = draft.rows;
       this.rowById = new Map(draft.rows.map((row) => [row.id, row]));
       this.querySearchCache.clear();
+      this.searchPools.clear();
       this.linkRows = draft.linkRows;
       this.graph = draft.graph;
       this.revision = revision;
@@ -1161,10 +1165,14 @@ export class MemoryStore {
     this.assertLoaded();
     const limit = Math.max(0, Math.min(SPREAD_MAX, options.limit ?? SPREAD_MAX));
     const mains = ids
-      .map((id) => this.rows.find((r) => r.id === id))
+      .map((id) => this.rowById.get(id))
       .filter((r): r is Row => !!r && this.eligible(r, options));
     if (mains.length === 0) return [];
 
+    const pool = this.searchPools.get(this.searchPoolKey(options));
+    const candidateRows = pool
+      ? [...pool].map((id) => this.rowById.get(id)).filter((row): row is Row => !!row)
+      : this.rows;
     const seen = new Set<string>(ids);
     const picked: Row[] = [];
     let sources = mains;
@@ -1179,7 +1187,13 @@ export class MemoryStore {
           if (link.aId === src.id) linked.set(link.bId, link.strength);
           if (link.bId === src.id) linked.set(link.aId, link.strength);
         }
-        for (const row of this.rows) {
+        // 语义扩散只在这一轮 HNSW 候选池里算；图邻居即使不在池里也补进来。
+        const local = new Map(candidateRows.map((row) => [row.id, row]));
+        for (const id of linked.keys()) {
+          const row = this.rowById.get(id);
+          if (row) local.set(row.id, row);
+        }
+        for (const row of local.values()) {
           if (seen.has(row.id) || !this.eligible(row, options) || !this.sameScope(src.id, row.id)) continue;
           // 与召回同一池：文字事实 + 图像主行（概念行随主行聚合）
           if (row.kind !== "fact" && row.kind !== "image") continue;
@@ -1294,6 +1308,21 @@ export class MemoryStore {
       id: hit.id,
       relevance: Math.max(0, 1 - hit.distance),
     })));
+    const poolKey = this.searchPoolKey(options);
+    let pool = this.searchPools.get(poolKey);
+    if (!pool) {
+      pool = new Set();
+      this.searchPools.set(poolKey, pool);
+    }
+    for (const hit of hits) pool.add(hit.id);
+  }
+
+  private searchPoolKey(options: RecallOptions): string {
+    const sources = options.sources ? [...options.sources].sort() : null;
+    return JSON.stringify([
+      options.scopeId ?? null, options.includeLegacy === true, sources,
+      options.createdFrom ?? null, options.createdTo ?? null,
+    ]);
   }
 
   private searchCacheKey(query: string, options: RecallOptions): string {
