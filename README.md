@@ -86,6 +86,8 @@ tail -f logs/trace.log
 ```
 
 - `LLM_TRACE` 是唯一调试开关；打开后所有 LLM、记忆、SurrealDB 事件统一写 `logs/trace.log`。
+- SurrealDB 事件带 `sql`、`params`、`result`；向量只记长度和前 4 个数，长文本会截断。
+- 记忆召回的排序细节看 `event=memory-retrieve`（`ranked`/`returned` 带分数和文本）。
 - 错误日志始终写 `logs/errors.log`，不依赖开关。
 - 日志文件在**第一次事件后出现**，先发一句话再 tail。
 - 关掉：把 `LLM_TRACE` 删掉或改成 `0`，再 `docker compose restart`。

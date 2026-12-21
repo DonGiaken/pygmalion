@@ -218,15 +218,16 @@ pnpm test:memory
 在 `.env` 设 `LLM_TRACE=1` 并重启后，每次 SurrealDB 查询都会追加到 `logs/trace.log` 的 `event=surreal-query`（与 LLM、记忆事件同一个文件、同一个开关）。事件形如：
 
 ```json
-{"event":"surreal-query","data":{"op":"read","stage":"revision","table":"pyg_memory_v1_owner","action":"select","ok":true,"durationMs":5,"rows":1}}
-{"event":"surreal-query","data":{"op":"write","stage":"commit","table":"pyg_memory_v1_trace","sourceId":"...","action":"upsert","index":0,"total":4,"ok":true,"durationMs":2}}
+{"event":"surreal-query","data":{"op":"read","stage":"revision","table":"pyg_memory_v1_owner","action":"select","sql":"SELECT data FROM pyg_memory_v1_owner WHERE storeId = $sid;","params":{"sid":"personas/virgo/memory"},"result":[[{"data":{"revision":2764}}]],"ok":true,"durationMs":5,"rows":1}}
+{"event":"surreal-query","data":{"op":"write","stage":"commit","table":"pyg_memory_v1_trace","sourceId":"...","action":"upsert","index":0,"total":4,"sql":"UPSERT ...","params":{"sid":"...","id":"...","data":{"text":"...","embedding":{"vectorLength":4096,"head":[...]}}},"result":[],"ok":true,"durationMs":2}}
 ```
 
+- `sql` / `params`：实际执行的 SurrealQL 和绑定参数；`result`：返回的全部行。为避免每行几 MB，向量只记长度和前 4 个数，字符串超过 4000 字符截断。
 - `op`：`read` / `write` / `schema`
 - `stage`：`load`（完整快照）/ `revision`（轻量检查）/ `commit` / `schema`
 - 失败时 `ok:false` 带 `error`，同时仍写 `logs/errors.log` 的 `memory/SurrealDB/*`
 - 连接、认证重建分别记 `surreal-connect` / `surreal-connection-reset` / `surreal-auth-retry`
-- 记忆检索结果另外记 `memory-retrieved`；`recall` 工具记 `recall-tool`
+- 记忆召回的候选和排序另外记 `memory-retrieve`（query、candidateCount、returned、ranked 分数与文本）；`recall` 工具记 `memory-recall`；提示词最终注入记 `memory-retrieved`
 
 查看：
 

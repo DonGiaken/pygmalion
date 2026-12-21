@@ -10,7 +10,7 @@
  */
 import { Surreal, createRemoteEngines } from "surrealdb";
 import { isTestMode } from "../paths.ts";
-import { traceEvent } from "../llm.ts";
+import { traceEnabled, traceEvent } from "../llm.ts";
 import { errorSummary, logError, logWarn } from "../log.ts";
 import {
   MEMORY_TABLES, MemoryConflictError, isId, isObject,
@@ -53,6 +53,40 @@ interface SurrealQueryTrace {
   revision?: number;
   /** 写入内容的首段文字，便于调试；不写向量或完整 data 对象。 */
   textPreview?: string;
+  /** 实际执行的 SurrealQL 与绑定参数。 */
+  sql?: string;
+  params?: unknown;
+}
+
+/** 日志里保留内容，但把 1024 维向量压缩成摘要，避免一行几 MB。 */
+function traceSafe(value: unknown): unknown {
+  if (value instanceof Float32Array) {
+    return { vectorLength: value.length, head: Array.from(value.slice(0, 4)) };
+  }
+  if (Array.isArray(value)) {
+    if (value.length > 64 && value.every((v) => typeof v === "number")) {
+      return { vectorLength: value.length, head: value.slice(0, 4) };
+    }
+    return value.map(traceSafe);
+  }
+  if (typeof value === "string") {
+    return value.length > 4000 ? `${value.slice(0, 4000)}…(${value.length} chars)` : value;
+  }
+  if (value && typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [key, child] of Object.entries(value)) {
+      out[key] = itemTraceSafe(key, child);
+    }
+    return out;
+  }
+  return value;
+}
+
+function itemTraceSafe(key: string, value: unknown): unknown {
+  if (key === "embedding" && Array.isArray(value) && value.every((v) => typeof v === "number")) {
+    return { vectorLength: value.length, head: value.slice(0, 4) };
+  }
+  return traceSafe(value);
 }
 
 /** Count rows in the first statement result of a SurrealDB query. */
@@ -73,17 +107,21 @@ async function tracedQuery<T>(
   rowsOf?: (result: T) => number | undefined,
 ): Promise<T> {
   const startedAt = Date.now();
+  const detail = traceEnabled()
+    ? { sql: meta.sql, params: traceSafe(meta.params) }
+    : {};
   try {
     const result = await run();
     const rows = rowsOf ? rowsOf(result) : undefined;
     emitSurreal("surreal-query", {
-      ...meta, ok: true, durationMs: Date.now() - startedAt,
+      ...meta, ...detail, ...(traceEnabled() ? { result: traceSafe(result) } : {}),
+      ok: true, durationMs: Date.now() - startedAt,
       ...(rows === undefined ? {} : { rows }),
     });
     return result;
   } catch (error: unknown) {
     emitSurreal("surreal-query", {
-      ...meta, ok: false, durationMs: Date.now() - startedAt, error: errorSummary(error),
+      ...meta, ...detail, ok: false, durationMs: Date.now() - startedAt, error: errorSummary(error),
     });
     throw error;
   }
@@ -119,20 +157,22 @@ export interface RemoteSurrealOptions {
 }
 
 async function loadSnapshot(db: Surreal, storeId: string): Promise<MemorySnapshot> {
+  const ownerSql = `SELECT data FROM ${MEMORY_PREFIX}owner WHERE storeId = $sid;`;
+  const ownerParams = { sid: storeId };
   const [owners] = await tracedQuery(
-    { op: "read", stage: "load", storeId, table: `${MEMORY_PREFIX}owner`, action: "select" },
-    () => db.query(
-      `SELECT data FROM ${MEMORY_PREFIX}owner WHERE storeId = $sid;`, { sid: storeId }).requestTimeout(QUERY_TIMEOUT_MS).collect(),
+    { op: "read", stage: "load", storeId, table: `${MEMORY_PREFIX}owner`, action: "select", sql: ownerSql, params: ownerParams },
+    () => db.query(ownerSql, ownerParams).requestTimeout(QUERY_TIMEOUT_MS).collect(),
     firstStatementRows,
   );
   const owner = Array.isArray(owners) ? (owners[0] as { data?: unknown } | undefined) : undefined;
   const revision = owner && isObject(owner.data) ? Number((owner.data as Record<string, unknown>).revision ?? 0) : 0;
   const records: MemoryRecord[] = [];
   for (const table of MEMORY_TABLES) {
+    const sql = `SELECT sourceId, data FROM ${memoryPhysicalTable(table)} WHERE storeId = $sid;`;
+    const params = { sid: storeId };
     const [rows] = await tracedQuery(
-      { op: "read", stage: "load", storeId, table: memoryPhysicalTable(table), action: "select" },
-      () => db.query(
-        `SELECT sourceId, data FROM ${memoryPhysicalTable(table)} WHERE storeId = $sid;`, { sid: storeId }).requestTimeout(QUERY_TIMEOUT_MS).collect(),
+      { op: "read", stage: "load", storeId, table: memoryPhysicalTable(table), action: "select", sql, params },
+      () => db.query(sql, params).requestTimeout(QUERY_TIMEOUT_MS).collect(),
       firstStatementRows,
     );
     if (!Array.isArray(rows)) continue;
@@ -145,10 +185,11 @@ async function loadSnapshot(db: Surreal, storeId: string): Promise<MemorySnapsho
 }
 
 async function readRevision(db: Surreal, storeId: string): Promise<number> {
+  const sql = `SELECT data FROM ${MEMORY_PREFIX}owner WHERE storeId = $sid;`;
+  const params = { sid: storeId };
   const [owners] = await tracedQuery(
-    { op: "read", stage: "revision", storeId, table: `${MEMORY_PREFIX}owner`, action: "select" },
-    () => db.query(
-      `SELECT data FROM ${MEMORY_PREFIX}owner WHERE storeId = $sid;`, { sid: storeId }).requestTimeout(QUERY_TIMEOUT_MS).collect(),
+    { op: "read", stage: "revision", storeId, table: `${MEMORY_PREFIX}owner`, action: "select", sql, params },
+    () => db.query(sql, params).requestTimeout(QUERY_TIMEOUT_MS).collect(),
     firstStatementRows,
   );
   const owner = Array.isArray(owners) ? (owners[0] as { data?: unknown } | undefined) : undefined;
@@ -160,29 +201,30 @@ async function commitChanges(db: Surreal, storeId: string, input: MemoryCommit):
   for (const [index, change] of input.changes.entries()) {
     const table = memoryPhysicalTable(change.table);
     if (change.data === null) {
+      const sql = `DELETE ${table} WHERE storeId = $sid AND sourceId = $id;`;
+      const params = { sid: storeId, id: change.id };
       await tracedQuery(
-        { op: "write", stage: "commit", storeId, table, sourceId: change.id, action: "delete", index, total },
-        () => db.query(`DELETE ${table} WHERE storeId = $sid AND sourceId = $id;`,
-          { sid: storeId, id: change.id }).requestTimeout(QUERY_TIMEOUT_MS).collect(),
+        { op: "write", stage: "commit", storeId, table, sourceId: change.id, action: "delete", index, total, sql, params },
+        () => db.query(sql, params).requestTimeout(QUERY_TIMEOUT_MS).collect(),
       );
     } else {
       const textPreview = isObject(change.data) && typeof change.data["text"] === "string"
         ? change.data["text"].slice(0, 120)
         : undefined;
+      const sql = `UPSERT ${table} CONTENT { storeId: $sid, sourceId: $id, data: $data } WHERE storeId = $sid AND sourceId = $id;`;
+      const params = { sid: storeId, id: change.id, data: change.data };
       await tracedQuery(
-        { op: "write", stage: "commit", storeId, table, sourceId: change.id, action: "upsert", index, total,
+        { op: "write", stage: "commit", storeId, table, sourceId: change.id, action: "upsert", index, total, sql, params,
           ...(textPreview === undefined ? {} : { textPreview }) },
-        () => db.query(
-          `UPSERT ${table} CONTENT { storeId: $sid, sourceId: $id, data: $data } WHERE storeId = $sid AND sourceId = $id;`,
-          { sid: storeId, id: change.id, data: change.data }).requestTimeout(QUERY_TIMEOUT_MS).collect(),
+        () => db.query(sql, params).requestTimeout(QUERY_TIMEOUT_MS).collect(),
       );
     }
   }
+  const ownerSql = `UPSERT ${MEMORY_PREFIX}owner CONTENT { storeId: $sid, data: { revision: $rev } } WHERE storeId = $sid;`;
+  const ownerParams = { sid: storeId, rev: input.expectedRevision + 1 };
   await tracedQuery(
-    { op: "write", stage: "commit", storeId, table: `${MEMORY_PREFIX}owner`, action: "upsert", index: total, total, revision: input.expectedRevision + 1 },
-    () => db.query(
-      `UPSERT ${MEMORY_PREFIX}owner CONTENT { storeId: $sid, data: { revision: $rev } } WHERE storeId = $sid;`,
-      { sid: storeId, rev: input.expectedRevision + 1 }).requestTimeout(QUERY_TIMEOUT_MS).collect(),
+    { op: "write", stage: "commit", storeId, table: `${MEMORY_PREFIX}owner`, action: "upsert", index: total, total, revision: input.expectedRevision + 1, sql: ownerSql, params: ownerParams },
+    () => db.query(ownerSql, ownerParams).requestTimeout(QUERY_TIMEOUT_MS).collect(),
   );
   return input.expectedRevision + 1;
 }
@@ -239,14 +281,16 @@ export class SurrealMemoryRepository implements MemoryRepository {
           stage = "schema";
           // Ensure the schema exists on a fresh namespace. Idempotent, once per connection.
           for (const table of MEMORY_TABLES) {
+            const sql = `DEFINE TABLE IF NOT EXISTS ${memoryPhysicalTable(table)} SCHEMALESS;`;
             await tracedQuery(
-              { op: "schema", stage: "schema", storeId: this.storeId, table: memoryPhysicalTable(table), action: "define" },
-              () => db.query(`DEFINE TABLE IF NOT EXISTS ${memoryPhysicalTable(table)} SCHEMALESS;`).requestTimeout(QUERY_TIMEOUT_MS).collect(),
+              { op: "schema", stage: "schema", storeId: this.storeId, table: memoryPhysicalTable(table), action: "define", sql },
+              () => db.query(sql).requestTimeout(QUERY_TIMEOUT_MS).collect(),
             );
           }
+          const ownerSchemaSql = `DEFINE TABLE IF NOT EXISTS ${MEMORY_PREFIX}owner SCHEMALESS;`;
           await tracedQuery(
-            { op: "schema", stage: "schema", storeId: this.storeId, table: `${MEMORY_PREFIX}owner`, action: "define" },
-            () => db.query(`DEFINE TABLE IF NOT EXISTS ${MEMORY_PREFIX}owner SCHEMALESS;`).requestTimeout(QUERY_TIMEOUT_MS).collect(),
+            { op: "schema", stage: "schema", storeId: this.storeId, table: `${MEMORY_PREFIX}owner`, action: "define", sql: ownerSchemaSql },
+            () => db.query(ownerSchemaSql).requestTimeout(QUERY_TIMEOUT_MS).collect(),
           );
           this.#db = db;
           return db;

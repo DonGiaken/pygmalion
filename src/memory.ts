@@ -25,6 +25,7 @@ import type { Fact } from "./types.ts";
 import { MemoryGraph, memoryIdentity } from "./memory/graph.ts";
 import { createMemoryRepository } from "./memory/surreal.ts";
 import { logError, logWarn } from "./log.ts";
+import { traceEnabled, traceEvent } from "./llm.ts";
 import { MemoryConflictError, sameMemoryValue, type MemoryRepository, type MemoryRecord, type MemorySnapshot, type MemoryChange } from "./memory/repository.ts";
 import type { MemoryActivation, MemoryBinding, MemoryLink, MemoryTrace, MemoryWriteContext, RecallOptions } from "./memory/model.ts";
 export type { MemoryWriteContext, RecallOptions } from "./memory/model.ts";
@@ -1306,6 +1307,35 @@ export class MemoryStore {
     scored.sort((a, b) => b.score - a.score);
     const top = scored.slice(0, limit);
 
+    if (traceEnabled()) {
+      traceEvent("memory-retrieve", {
+        query: queryText,
+        scopeId: options.scopeId,
+        sources: options.sources,
+        includeLegacy: options.includeLegacy,
+        limit,
+        queryVectorLength: queryVec?.length,
+        candidateCount: scored.length,
+        returned: top.map(({ row, score }) => ({
+          id: row.id,
+          text: row.text.slice(0, 500),
+          source: row.source,
+          kind: row.kind,
+          representation: this.graph.binding(row.id)?.representation,
+          score: Number(score.toFixed(4)),
+        })),
+        ranked: scored.slice(0, 50).map(({ row, score }, rank) => ({
+          rank,
+          id: row.id,
+          text: row.text.slice(0, 500),
+          source: row.source,
+          kind: row.kind,
+          representation: this.graph.binding(row.id)?.representation,
+          score: Number(score.toFixed(4)),
+        })),
+      });
+    }
+
     return top.map(({ row }) => this.rowToFact(row));
   }
 
@@ -1358,7 +1388,24 @@ export class MemoryStore {
       });
     }
     hits.sort((a, b) => b.score - a.score || b.createdAt - a.createdAt);
-    return hits.slice(0, limit);
+    const top = hits.slice(0, limit);
+    if (traceEnabled()) {
+      traceEvent("memory-recall", {
+        query: text,
+        scopeId: options.scopeId,
+        beforeAt: options.beforeAt,
+        limit,
+        candidateCount: hits.length,
+        returned: top.map((hit) => ({
+          id: hit.id,
+          chatMessageId: hit.chatMessageId,
+          role: hit.role,
+          text: hit.text.slice(0, 500),
+          score: Number(hit.score.toFixed(4)),
+        })),
+      });
+    }
+    return top;
   }
 
   /**

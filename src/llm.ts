@@ -157,6 +157,11 @@ function traceOn(): boolean {
   return traceByEnv;
 }
 
+/** 是否开启调试 trace；供调用方避免在关闭时序列化大数据。 */
+export function traceEnabled(): boolean {
+  return traceByEnv;
+}
+
 function traceLine(entry: Record<string, unknown>): void {
   if (!traceOn()) return;
   try {
