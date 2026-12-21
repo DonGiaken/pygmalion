@@ -36,6 +36,20 @@ function reportMemoryFailure(stage: string, error: unknown): void {
   traceEvent("surreal-memory-error", { stage, error: message });
 }
 
+/**
+ * A session which has quietly lost its credentials answers every RPC as anonymous,
+ * so the query itself fails with NotAllowedError (code -32002) while the transport is
+ * still healthy. Treat it as an auth failure so the caller can discard the connection
+ * and sign in again instead of reusing a dead session forever.
+ */
+export function isAuthenticationFailure(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  const code = (error as { code?: unknown }).code;
+  return error.name === "NotAllowedError" || error.name === "AuthenticationError" ||
+    error.name === "AuthResolverError" || code === -32002 ||
+    /Anonymous access not allowed|not enough permissions|problem with authentication/i.test(error.message);
+}
+
 export function memoryPhysicalTable(table: MemoryTable): string { return MEMORY_PREFIX + table.slice("memory_".length); }
 
 const NS = "pygmalion";
@@ -77,27 +91,21 @@ async function readRevision(db: Surreal, storeId: string): Promise<number> {
 }
 
 async function commitChanges(db: Surreal, storeId: string, input: MemoryCommit): Promise<number> {
-  try {
-    for (const change of input.changes) {
-      const table = memoryPhysicalTable(change.table);
-      if (change.data === null) {
-        await db.query(`DELETE ${table} WHERE storeId = $sid AND sourceId = $id;`,
-          { sid: storeId, id: change.id }).requestTimeout(QUERY_TIMEOUT_MS).collect();
-      } else {
-        await db.query(
-          `UPSERT ${table} CONTENT { storeId: $sid, sourceId: $id, data: $data } WHERE storeId = $sid AND sourceId = $id;`,
-          { sid: storeId, id: change.id, data: change.data }).requestTimeout(QUERY_TIMEOUT_MS).collect();
-      }
+  for (const change of input.changes) {
+    const table = memoryPhysicalTable(change.table);
+    if (change.data === null) {
+      await db.query(`DELETE ${table} WHERE storeId = $sid AND sourceId = $id;`,
+        { sid: storeId, id: change.id }).requestTimeout(QUERY_TIMEOUT_MS).collect();
+    } else {
+      await db.query(
+        `UPSERT ${table} CONTENT { storeId: $sid, sourceId: $id, data: $data } WHERE storeId = $sid AND sourceId = $id;`,
+        { sid: storeId, id: change.id, data: change.data }).requestTimeout(QUERY_TIMEOUT_MS).collect();
     }
-    await db.query(
-      `UPSERT ${MEMORY_PREFIX}owner CONTENT { storeId: $sid, data: { revision: $rev } } WHERE storeId = $sid;`,
-      { sid: storeId, rev: input.expectedRevision + 1 }).requestTimeout(QUERY_TIMEOUT_MS).collect();
-    return input.expectedRevision + 1;
-  } catch (error: unknown) {
-    if (error instanceof MemoryConflictError) throw error;
-    reportMemoryFailure("commit", error);
-    fail("unavailable", "SurrealDB memory commit failed; reload before further writes.");
   }
+  await db.query(
+    `UPSERT ${MEMORY_PREFIX}owner CONTENT { storeId: $sid, data: { revision: $rev } } WHERE storeId = $sid;`,
+    { sid: storeId, rev: input.expectedRevision + 1 }).requestTimeout(QUERY_TIMEOUT_MS).collect();
+  return input.expectedRevision + 1;
 }
 
 export class SurrealMemoryRepository implements MemoryRepository {
@@ -123,18 +131,28 @@ export class SurrealMemoryRepository implements MemoryRepository {
         const db = new Surreal({ engines: createRemoteEngines() });
         let stage = "connect";
         try {
-          // Authenticate through ConnectOptions rather than a one-off signin():
-          // the SDK then renews the session automatically when the JWT expires.
-          // A manual signin() session is not renewed and becomes anonymous later.
+          // Surface SDK-level failures (transport, auth renewal, reconnect) in the log
+          // instead of leaving them only on an unobserved event emitter.
+          db.subscribe("error", (error: unknown) => logWarn("memory/surreal/sdk-error", error));
+          // Resolve the credentials for every request instead of relying on the SDK's
+          // background renewal timer. Production showed a long-lived session silently
+          // degrading to anonymous after a renewal failed; with a request resolver the
+          // next request signs in again and a failed sign-in throws instead of sending
+          // an unauthenticated query.
+          const credentials = {
+            namespace: options.namespace,
+            database: options.database,
+            username: options.username,
+            password: options.password,
+          };
           await db.connect(options.url, {
             namespace: options.namespace,
             database: options.database,
             requestTimeout: QUERY_TIMEOUT_MS,
             authentication: {
-              namespace: options.namespace,
-              database: options.database,
-              username: options.username,
-              password: options.password,
+              resolve: () => credentials,
+              when: "request",
+              cache: "until-expiry",
             },
           });
           stage = "schema";
@@ -155,8 +173,35 @@ export class SurrealMemoryRepository implements MemoryRepository {
     return this.#connecting;
   }
 
+  /**
+   * Drop a connection whose session went anonymous so the next call signs in again.
+   * Only clears the cache when it still points at the failed connection, so a newer
+   * connection created by another caller is not discarded by a late failure.
+   */
+  async #reset(failedDb: Surreal): Promise<void> {
+    if (this.#db !== failedDb) return;
+    this.#db = null;
+    this.#connecting = null;
+    try { await failedDb.close(); } catch (error: unknown) { logWarn("memory/surreal/close", error); }
+  }
+
+  /** Reads may be retried once after an auth failure; no domain work can have been applied. */
+  async #readWithAuthRetry<T>(run: (db: Surreal) => Promise<T>): Promise<T> {
+    for (let attempt = 0; ; attempt++) {
+      const db = await this.#conn();
+      try {
+        return await run(db);
+      } catch (error: unknown) {
+        if (!isAuthenticationFailure(error)) throw error;
+        await this.#reset(db);
+        if (attempt >= 1) throw error;
+        logWarn("memory/SurrealDB/read-auth-retry", error);
+      }
+    }
+  }
+
   async load(): Promise<MemorySnapshot> {
-    try { return await loadSnapshot(await this.#conn(), this.storeId); }
+    try { return await this.#readWithAuthRetry((db) => loadSnapshot(db, this.storeId)); }
     catch (error: unknown) {
       if (error instanceof SurrealMemoryError) throw error;
       reportMemoryFailure("load", error);
@@ -165,7 +210,7 @@ export class SurrealMemoryRepository implements MemoryRepository {
   }
 
   async getRevision(): Promise<number> {
-    try { return await readRevision(await this.#conn(), this.storeId); }
+    try { return await this.#readWithAuthRetry((db) => readRevision(db, this.storeId)); }
     catch (error: unknown) {
       if (error instanceof SurrealMemoryError) throw error;
       reportMemoryFailure("revision", error);
@@ -174,7 +219,22 @@ export class SurrealMemoryRepository implements MemoryRepository {
   }
 
   async commit(input: MemoryCommit): Promise<number> {
-    return commitChanges(await this.#conn(), this.storeId, input);
+    const db = await this.#conn();
+    try {
+      return await commitChanges(db, this.storeId, input);
+    } catch (error: unknown) {
+      // A commit is not retried blindly: it may have been partially applied before the
+      // failure. Dropping the dead connection lets the caller's reload/reconcile path
+      // reconnect, and the caller still treats this commit as unconfirmed.
+      if (isAuthenticationFailure(error)) {
+        await this.#reset(db);
+        reportMemoryFailure("commit", error);
+        fail("unavailable", "SurrealDB memory commit failed; reload before further writes.");
+      }
+      if (error instanceof MemoryConflictError) throw error;
+      reportMemoryFailure("commit", error);
+      fail("unavailable", "SurrealDB memory commit failed; reload before further writes.");
+    }
   }
 }
 
