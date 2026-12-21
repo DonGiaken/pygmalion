@@ -664,6 +664,7 @@ export class Session {
   /** 缓存是 short-lived 的：失败只记账，不影响长期记忆的失败语义。 */
   private trackEphemeral(task: Promise<unknown>): void {
     const tracked = task.then(() => {}, (error) => {
+      logError("session/chat-state", error);
       traceEvent("chat-state-failed", { message: String(error) });
     });
     this.pendingTasks.add(tracked);
@@ -936,6 +937,9 @@ export class Session {
       this.memoryWriteFailure ??= new Error(
         `后台记忆未能确认持久化；请检查 SurrealDB 并重新加载会话，不能视为已经记住。原因：${message}`,
       );
+      // The failure is re-thrown later by flush(), but that may never happen if no
+      // further turn arrives. Write it here immediately so errors.log always has it.
+      logError("session/memory-write", error);
       traceEvent("memory-write-failed", { error: message });
     });
     this.pendingTasks.add(tracked);
@@ -1346,14 +1350,21 @@ export class Session {
           case "recall": {
             const query = String(payload["query"] ?? "");
             this.onRecall?.(query);
-            ({ text } = await runRecall(
+            const recalled = await runRecall(
               this.memory,
               this.memoryScopeId,
               query,
               this.participantNames,
               this.clock(),
               recallBeforeAt,
-            ));
+            );
+            text = recalled.text;
+            traceEvent("recall-tool", {
+              query,
+              scopeId: this.memoryScopeId,
+              beforeAt: recallBeforeAt ?? null,
+              hits: recalled.hits,
+            });
             break;
           }
           case "get_time":

@@ -16,6 +16,7 @@
  */
 
 import { logWarn } from "./log.ts";
+import { traceEvent } from "./llm.ts";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 
@@ -575,18 +576,53 @@ export function buildContextPrompt(context: PromptContext): string {
     blocks.push("", "---", "", browseBlock);
   }
 
+  const directIds = new Set([...facts, ...browseFacts].map((f) => f.id));
+  // buildMemoryBlock 在没有直接命中时不渲染联想；只收实际展示的 id。
+  const associatedIds = facts.length > 0
+    ? new Set([
+        ...facts.flatMap((f) => (hints.get(f.id) ?? []).map((h) => h.id)),
+        ...related.map((f) => f.id),
+      ].filter((id) => !directIds.has(id)))
+    : new Set<string>();
   if (context.memorySelection) {
-    const direct = new Set([...facts, ...browseFacts].map((f) => f.id));
-    // buildMemoryBlock 在没有直接命中时不渲染联想；只收实际展示的 id。
-    const associated = facts.length > 0
-      ? new Set([
-          ...facts.flatMap((f) => (hints.get(f.id) ?? []).map((h) => h.id)),
-          ...related.map((f) => f.id),
-        ].filter((id) => !direct.has(id)))
-      : new Set<string>();
-    context.memorySelection.directIds = [...direct];
-    context.memorySelection.associatedIds = [...associated];
+    context.memorySelection.directIds = [...directIds];
+    context.memorySelection.associatedIds = [...associatedIds];
   }
+
+  // Debug trace: the exact memory candidates this user message retrieved.
+  // Written to data/llm.trace.log when data/llm.trace.flag exists.
+  const associatedTrace: Array<{ id: string; kind?: string; source?: string; text: string; via: string | null }> = [];
+  if (facts.length > 0) {
+    const seen = new Set<string>();
+    for (const fact of facts) {
+      for (const hint of hints.get(fact.id) ?? []) {
+        if (directIds.has(hint.id) || seen.has(hint.id)) continue;
+        seen.add(hint.id);
+        associatedTrace.push({
+          id: hint.id, kind: hint.kind,
+          ...(hint.source ? { source: hint.source } : {}),
+          text: hint.text, via: fact.id,
+        });
+      }
+    }
+    for (const fact of related) {
+      if (directIds.has(fact.id) || seen.has(fact.id)) continue;
+      seen.add(fact.id);
+      associatedTrace.push({
+        id: fact.id, kind: fact.kind, source: fact.source, text: fact.text, via: null,
+      });
+    }
+  }
+  traceEvent("memory-retrieved", {
+    query,
+    scopeId: recallOptions.scopeId,
+    includeLegacy: recallOptions.includeLegacy,
+    topic: topic ? { id: topic.id, title: topic.title, query: topicQuery || null } : null,
+    direct: [...facts, ...browseFacts].map((fact) => ({
+      id: fact.id, kind: fact.kind, source: fact.source, text: fact.text,
+    })),
+    associated: associatedTrace,
+  });
 
   blocks.push("", "---", "", buildStateBlock(persona.config, affect, now, person));
 
