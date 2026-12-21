@@ -277,6 +277,28 @@ try {
   await shortcut.session.flush();
   assert.equal(shortcut.state.writes.length, 2);
   assert.equal(shortcut.state.writes[1]!.context.epistemic, "generated");
+  // 图片轮：主对话消息里必须直接出现 image_url，而不是用 caption 文本替代。
+  const imageTurn = makeSession();
+  const imageDataUrl = "data:image/png;base64,AAAA";
+  await imageTurn.session.respond("（他发来一张图片）", { images: [imageDataUrl], modelText: "" });
+  const imageWindow = (imageTurn.session as unknown as { messages: Array<{ role: string; content: unknown }> }).messages;
+  const imageMessage = [...imageWindow].reverse().find((message) => message.role === "user");
+  const imageContent = imageMessage?.content;
+  assert.ok(Array.isArray(imageContent), "图片轮用户消息使用 content 块数组");
+  const imageParts = imageContent as Array<{ type: string; image_url?: { url?: string } }>;
+  assert.ok(
+    imageParts.some((part) => part.type === "image_url" && part.image_url?.url === imageDataUrl),
+    "主对话直接拿到原图",
+  );
+  assert.ok(
+    !JSON.stringify(imageParts).includes("你看到的是"),
+    "不再用 caption 替代原图",
+  );
+  assert.ok(
+    !JSON.stringify(imageParts).includes("（他发来一张图片）"),
+    "内部检索用文字不进入模型消息",
+  );
+  console.log("✓ 图片轮直接发送 image_url，不用 caption 代替");
   const bypass = makeSession();
   bypass.session.logAgentMessage("忽然想起你", "bypass-delivered");
   await bypass.session.flush();

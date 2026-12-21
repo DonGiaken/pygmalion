@@ -69,7 +69,7 @@ import {
   type BehaviorSpec,
 } from "./behavior.ts";
 import { looksLikeQuestion } from "./expression.ts";
-import { chat, chatWithTools, traceEvent, type ChatMessage, type LlmConfig } from "./llm.ts";
+import { buildUserMessage, chat, chatWithTools, messageText, traceEvent, type ChatMessage, type LlmConfig } from "./llm.ts";
 import {
   addThought,
   consumeThought,
@@ -158,6 +158,13 @@ interface RespondOptions {
    * message content; this field cannot suppress a greeting, question or image message.
    */
   extractInput?: string;
+  /** 这轮随用户消息直接发给主对话模型的图片（data URL），不再用 caption 代替。 */
+  images?: readonly string[];
+  /**
+   * 本轮给模型看的用户文本；默认用 userText。图片消息用它避免把内部检索用的
+   * caption 当作用户原话塞给模型。
+   */
+  modelText?: string;
 }
 
 /**
@@ -731,7 +738,7 @@ export class Session {
     for (let i = this.messages.length - 1; i >= 0; i--) {
       const turn = this.messages[i];
       if (!turn || turn.role !== "assistant") break;
-      if (looksLikeQuestion(turn.content)) count++;
+      if (looksLikeQuestion(messageText(turn))) count++;
       else break;
     }
     return count;
@@ -1110,7 +1117,8 @@ export class Session {
       }
 
       // 主动搭话也需线索：沿用最近收到的话/到点余念，不无条件扫全库。
-      const cue = offeredThoughts.join("\n") || [...this.messages].reverse().find((m) => m.role === "user")?.content || "";
+      const lastUser = [...this.messages].reverse().find((m) => m.role === "user");
+      const cue = offeredThoughts.join("\n") || (lastUser ? messageText(lastUser) : "");
       await this.memory.prepareQuery(cue);
       const promptContext = {
         persona: this.persona,
@@ -1370,11 +1378,21 @@ export class Session {
     return this.respondTurn(userText, options);
   }
 
+  /** 把本轮用户消息放进模型窗口；带图时用 content 块数组直接交给模型。 */
+  private pushUserWindowMessage(text: string, images: readonly string[] = []): void {
+    const content = this.groupConversation ? `${this.contactLabel}：${text}` : text;
+    this.messages.push(buildUserMessage(content, images));
+    this.messages = trimWindow(this.messages, CONTEXT_WINDOW_ROUNDS);
+  }
+
   private async respondTurn(userText: string, options: RespondOptions): Promise<string[]> {
     this.lastTurnSilent = false;
     await this.flush();
     // 同一像的其它会话可能已写入；原文写回与行为取材前先刷新，不能等到构建 prompt 才刷新。
     await this.memory.refresh();
+
+    const modelText = options.modelText ?? userText;
+    const images = options.images ?? [];
 
     // 允许测试锚定时间，否则同样的配置在白天和半夜测出来的长度差一倍
     const now = this.clock();
@@ -1402,14 +1420,11 @@ export class Session {
     //   （22:37 被答成十点二十三/十点四十一/十点三十一），
     //   哪怕把要说的整句话写好让它照抄都不稳。时间必须精确到分钟，
     //   那就别让模型经手。
-    const timeAnswer = pureTimeAnswer(userText, now);
+    //    带图时不由代码抢答，否则图片这一轮根本没被模型看到。
+    const timeAnswer = images.length > 0 ? null : pureTimeAnswer(userText, now);
     if (timeAnswer) {
       const answer = timeAnswer;
-      this.messages.push({
-        role: "user",
-        content: this.groupConversation ? `${this.contactLabel}：${userText}` : userText,
-      });
-      this.messages = trimWindow(this.messages, CONTEXT_WINDOW_ROUNDS);
+      this.pushUserWindowMessage(modelText);
       return [answer];
     }
     // No model-selected fact gate or second extraction: the raw event above is authoritative.
@@ -1518,13 +1533,9 @@ export class Session {
     //   提炼随后在后台写入，不会挤进这一轮的回忆。
     this.trackTask(this.extractFactsAfterRecall(memoryInput, writeContext, memorySelection));
 
-    this.messages.push({
-      role: "user",
-      content: this.groupConversation ? `${this.contactLabel}：${userText}` : userText,
-    });
     // ★ 窗口恒定：只保留最近 CONTEXT_WINDOW_ROUNDS 轮。否则服务跑得越久上下文越长，
     //   和提示词里写的窗口轮数自相矛盾（见 CONTEXT_WINDOW_ROUNDS）。
-    this.messages = trimWindow(this.messages, CONTEXT_WINDOW_ROUNDS);
+    this.pushUserWindowMessage(modelText, images);
     // 原始用户消息已经在抽取前保存/复用，不能在这里再次追加。
 
     // ★ 强制沉默钩子（只用于测试"沉默时也不能丢抽取"）。

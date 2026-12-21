@@ -53,7 +53,7 @@ import { buildMiraProfile, generateAsMira, sampleNoPunct, sampleTargetChars } fr
 import type { StyledMessage } from "./style.ts";
 import { networkInterfaces } from "node:os";
 
-import { chatVision, readLlmConfig, traceEvent } from "./llm.ts";
+import { chatVision, messageText, readLlmConfig, traceEvent } from "./llm.ts";
 import { describeImage, imageMime, readVisionConfig } from "./vision.ts";
 import { encodeImageElements } from "./elements.ts";
 import { buildRecallPrompt, generateImage, readGenConfig } from "./gen.ts";
@@ -166,8 +166,9 @@ const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve,
 // ---------------------------------------------------------------- 图片
 //
 // ★ 用户能发图片：文件落盘到数据根的 uploads/，聊天库记 type=image、
-//   内容是可访问路径；她"看"图靠 deepseek-flash 原生视觉转述成文字
-//   （见 src/llm.ts 的 chatVision）。转述文本走她的正常管线。
+//   内容是可访问路径；对话时原图直接作为 image_url content 块交给主模型。
+//   图像记忆仍生成 caption/概念/向量（见 src/vision.ts），但那只用于长期记忆，
+//   不再把 caption 当作她这轮看到的替代文字。
 
 const UPLOADS_DIR = join(dataRoot(), "uploads");
 
@@ -1056,19 +1057,22 @@ async function handleSend(req: IncomingMessage, res: ServerResponse): Promise<vo
         }
       }
 
-      // ② 她这轮的"看到"：caption 去掉主语前缀更自然
+      // ② 图像记忆的 caption 只用于记忆检索/编码；对话里把原图直接交给主模型。
       const viewCaption = concepts?.caption
         ? concepts.caption.replace(/^他给我看过一张照片[，,]\s*/, "")
         : null;
-      const herView = viewCaption
+      const imageQuery = viewCaption
         ? `${text ? text + "\n" : ""}（${s.contactLabel}发来一张图片，你看到的是：${viewCaption}）`
         : `${text ? text + "\n" : ""}（${s.contactLabel}发来一张图片，但你没能看清里面是什么）`;
-      lastUserTextByContact.set(identity.contactId, herView);
+      lastUserTextByContact.set(identity.contactId, imageQuery);
       try {
-        const messages = await s.respond(herView, {
+        const messages = await s.respond(imageQuery, {
           messageId: logged?.id ?? clientId,
           logUserMessage: false, // 图片消息已经记过了，别再记一遍
           recallBeforeAt: logged?.createdAt,
+          // 主对话直接吃原图；modelText 只放用户自己附带说的话（纯图则为空）。
+          images: [img.dataUrl],
+          modelText: text,
           // caption 已作为图像记忆落库，这里只抽用户自己附带说的话（纯图则不抽）
           extractInput: text,
         });
@@ -1163,7 +1167,7 @@ function loadCorpus(): string[] {
 function recentUserMessages(n: number): string[] {
   const out: string[] = [];
   for (const turn of session.recentTurns(n * 2)) {
-    if (turn.role === "user") out.push(turn.content);
+    if (turn.role === "user") out.push(messageText(turn));
   }
   return out.slice(-n);
 }
