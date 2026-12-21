@@ -52,6 +52,8 @@ messages = [
 | 纯对话流 | `Session.messages`（只含 user/assistant 真实对话，见 [src/session.ts](../src/session.ts)） |
 | 抓包验证 | 开抓包 `touch data/llm.trace.flag` → `tail -f data/llm.trace.log`，`req/chat-main` 里应看到恰好两个 system 消息 + 纯对话；关掉 `rm data/llm.trace.flag`（不用重启服务） |
 
+同一条 trace 里还会记录本轮记忆检索结果：`event=memory-retrieved` 带查询、`scopeId`、直接命中和联想命中的文本；`recall` 工具的结果记为 `event=recall-tool`。
+
 旧 `buildSystemPrompt()`（合并串）仅保留给单元测试做兼容断言，线上路径一律走三段式。
 
 ## 4. 两阶段流水线（2026-12-06 用户确定）
