@@ -1,7 +1,7 @@
 # 现状报告
 
 > 本页保留历史测量与功能说明；历史数字不是本轮重测结果，也不代表当前测试数量。
-> **记忆存储更新**：来源/表征/激活、scope、typed episode 图和显式强化保留；记忆主库为**独立 SurrealDB 服务**（Compose 管理，可手动用 SurrealQL/Surrealist 访问），聊天记录和人格注册表仍为 SQLite。旧记忆 SQLite 导入工具已移除，现有记忆从聊天记录重建。部署、重建和验证边界见[SurrealDB 迁移指南](<memory-surreal-migration.md>)，领域行为见[联想式记忆](<feature-associative-memory.md>)。未读取或迁移真实记忆数据；旧 smoke 历史数字不适用于当前兼容包装器。
+> **记忆存储更新**：来源/表征/激活、scope、typed episode 图和显式强化保留；记忆主库为**独立 SurrealDB 服务**（Compose 管理，可手动用 SurrealQL/Surrealist 访问），聊天记录和人格注册表仍为 SQLite。旧 `memories.sqlite3` 已一次性迁入 SurrealDB 并删除；自动召回和 `recall` 使用 SurrealDB HNSW KNN，不再全表扫描。部署、重建和验证边界见[SurrealDB 迁移指南](<memory-surreal-migration.md>)，领域行为见[联想式记忆](<feature-associative-memory.md>)。旧 smoke 历史数字不适用于当前兼容包装器。
 > 其余历史内容最后更新：2026-11（第 34 轮，52 次提交）。
 
 ---

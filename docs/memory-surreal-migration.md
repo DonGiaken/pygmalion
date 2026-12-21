@@ -110,9 +110,10 @@ docker compose exec -T pygmalion \
 ## 2.1 语义检索（recall）
 
 `recall` 工具现在按语义检索 **SurrealDB 里的原始聊天记忆**，不再搜索 SQLite 关键词。
-查询文本会用 `EMBED_MODEL` 生成查询向量，再对当前 scope 下的 `pyg_memory_v1_trace`
-原始消息做余弦检索；`beforeAt` 仍然保证不会翻到当前或未来轮次。没有可用查询向量时
-直接报错并写日志，不做文本相似度降级。`recall` 只读，不会强化记忆或改写数据库。
+查询文本会用 `EMBED_MODEL` 生成查询向量，再通过 HNSW 索引对当前 scope 下的
+`pyg_memory_v1_trace` 原始消息做 KNN；`beforeAt` 仍然保证不会翻到当前或未来轮次。
+没有可用查询向量时直接报错并写日志，不做文本相似度降级。`recall` 只读，不会强化
+记忆或改写数据库。
 
 - 当前 `EMBED_MODEL` 必须是 Qwen3-VL-Embedding 才会使用 Qwen3-VL 向量；线上可查
   `docker compose exec -T pygmalion sh -lc 'echo "$EMBED_MODEL"'`。
@@ -139,18 +140,26 @@ curl -sS "$EMBED_BASE_URL/embeddings" \
 LET $q = [这里粘贴查询向量];
 
 SELECT sourceId, data.text, data.source, data.importance,
-       vector::similarity::cosine($q, data.embedding) AS score
+       vector::distance::knn() AS distance
 FROM pyg_memory_v1_trace
 WHERE storeId = 'personas/virgo/memory'
-  AND data.embedding != NULL
+  AND data.embedding <|20, 40|> $q
   AND data.embeddingModel = 'Qwen/Qwen3-VL-Embedding-8B'
-  AND data.archivedAt = NULL
-ORDER BY score DESC
+  AND data.archivedAt == NULL
+ORDER BY distance ASC
 LIMIT 20;
 ```
 
-当前没有 HNSW 向量索引，这是全表扫描；对现有记忆规模足够。不同模型/维度的向量不能
-混用，查询前先用 `SELECT data.embeddingModel, count() ... GROUP BY` 确认实际模型。
+应用启动时会定义 HNSW 索引：
+
+```sql
+DEFINE INDEX IF NOT EXISTS trace_embedding_hnsw ON pyg_memory_v1_trace
+  FIELDS data.embedding HNSW DIMENSION 4096 DIST COSINE TYPE F32 EFC 150 M 12 M0 24;
+```
+
+查询用 `<|K, EF|>` 做 KNN，`vector::distance::knn()` 读取索引距离；不再全表取回后逐条
+算 cosine。不同模型/维度的向量不能混用，查询前先用
+`SELECT data.embeddingModel, array::len(data.embedding), count() ... GROUP BY` 确认实际模型。
 
 ## 3. 每条消息都记住，模型只评定强度
 
@@ -224,7 +233,7 @@ pnpm test:memory
 
 - `sql` / `params`：实际执行的 SurrealQL 和绑定参数；`result`：返回的全部行。为避免每行几 MB，向量只记长度和前 4 个数，字符串超过 4000 字符截断。
 - `op`：`read` / `write` / `schema`
-- `stage`：`load`（完整快照）/ `revision`（轻量检查）/ `commit` / `schema`
+- `stage`：`load`（完整快照）/ `revision`（轻量检查）/ `search`（HNSW KNN 召回）/ `search-messages`（recall）/ `commit` / `schema`
 - 失败时 `ok:false` 带 `error`，同时仍写 `logs/errors.log` 的 `memory/SurrealDB/*`
 - 连接、认证重建分别记 `surreal-connect` / `surreal-connection-reset` / `surreal-auth-retry`
 - 记忆召回的候选和排序另外记 `memory-retrieve`（query、candidateCount、returned、ranked 分数与文本）；`recall` 工具记 `memory-recall`；提示词最终注入记 `memory-retrieved`

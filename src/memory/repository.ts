@@ -18,6 +18,29 @@ export interface MemoryCommit {
   operationId: string;
   changes: MemoryChange[];
 }
+/**
+ * Vector search is a repository capability, not an in-memory scan.
+ * The returned ids are resolved against the current snapshot; distance is the
+ * value produced by the SurrealDB HNSW index (cosine distance for our index).
+ */
+export interface MemorySearchInput {
+  queryVector: number[];
+  limit: number;
+  model: string;
+  dimension: number;
+  scopeId?: string;
+  includeLegacy?: boolean;
+  sources?: readonly string[];
+}
+export interface MemorySearchHit { id: string; distance: number; }
+export interface MemoryMessageSearchInput {
+  queryVector: number[];
+  limit: number;
+  model: string;
+  dimension: number;
+  scopeId: string;
+  beforeAt?: number;
+}
 /** One logical owner's memory; all writes are atomic and revision checked. */
 export interface MemoryRepository {
   readonly storeId: string;
@@ -25,6 +48,10 @@ export interface MemoryRepository {
   commit(commit: MemoryCommit): Promise<number>;
   /** Optional cheap revision probe; lets readers skip a full snapshot when unchanged. */
   getRevision?(): Promise<number>;
+  /** Database-side HNSW/KNN search. Repositories that omit it use the test-only fallback. */
+  search?(input: MemorySearchInput): Promise<MemorySearchHit[]>;
+  /** Database-side KNN over raw chat-message memories. */
+  searchMessages?(input: MemoryMessageSearchInput): Promise<MemorySearchHit[]>;
 }
 
 /** Deep equality for memory values; avoids serializing large embedding arrays to JSON just to diff. */

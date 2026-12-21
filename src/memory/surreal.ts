@@ -15,13 +15,18 @@ import { errorSummary, logError, logWarn } from "../log.ts";
 import {
   MEMORY_TABLES, MemoryConflictError, isId, isObject,
   memoryStoreId, testMemoryRepository,
-  type MemoryCommit, type MemoryRecord,
-  type MemoryRepository, type MemorySnapshot, type MemoryTable,
+  type MemoryCommit, type MemoryRecord, type MemoryMessageSearchInput,
+  type MemoryRepository, type MemorySearchHit, type MemorySearchInput,
+  type MemorySnapshot, type MemoryTable,
 } from "./repository.ts";
 
 export const MEMORY_SCHEMA = "pygmalion-memory-authoritative-v1";
 export const MEMORY_PREFIX = "pyg_memory_v1_";
 export const SURREAL_SUPPORTED_VERSION = "4.1.0";
+/** Qwen3-VL-Embedding-8B output dimension; the HNSW index must match the query vectors. */
+const MEMORY_VECTOR_DIMENSION = 4096;
+const MEMORY_VECTOR_INDEX = "trace_embedding_hnsw";
+const MEMORY_SEARCH_EF = 100;
 export type SurrealMemoryErrorCode = "configuration" | "record" | "conflict" | "unavailable" | "schema" | "transport" | "timeout" | "http" | "protocol" | "statement";
 
 export class SurrealMemoryError extends Error {
@@ -94,6 +99,18 @@ function firstStatementRows(value: unknown): number | undefined {
   if (!Array.isArray(value) || value.length === 0) return undefined;
   const first: unknown = value[0];
   return Array.isArray(first) ? first.length : undefined;
+}
+
+function resultHits(value: unknown): MemorySearchHit[] {
+  if (!Array.isArray(value)) return [];
+  const hits: MemorySearchHit[] = [];
+  for (const row of value) {
+    if (!isObject(row) || typeof row["sourceId"] !== "string") continue;
+    const distance = Number(row["distance"]);
+    if (!Number.isFinite(distance)) continue;
+    hits.push({ id: row["sourceId"], distance });
+  }
+  return hits;
 }
 
 /**
@@ -292,6 +309,13 @@ export class SurrealMemoryRepository implements MemoryRepository {
             { op: "schema", stage: "schema", storeId: this.storeId, table: `${MEMORY_PREFIX}owner`, action: "define", sql: ownerSchemaSql },
             () => db.query(ownerSchemaSql).requestTimeout(QUERY_TIMEOUT_MS).collect(),
           );
+          const vectorIndexSql =
+            `DEFINE INDEX IF NOT EXISTS ${MEMORY_VECTOR_INDEX} ON ${memoryPhysicalTable("memory_trace")} ` +
+            `FIELDS data.embedding HNSW DIMENSION ${MEMORY_VECTOR_DIMENSION} DIST COSINE TYPE F32 EFC 150 M 12 M0 24;`;
+          await tracedQuery(
+            { op: "schema", stage: "schema", storeId: this.storeId, table: memoryPhysicalTable("memory_trace"), action: "define", sql: vectorIndexSql },
+            () => db.query(vectorIndexSql).requestTimeout(QUERY_TIMEOUT_MS).collect(),
+          );
           this.#db = db;
           return db;
         } catch (error: unknown) {
@@ -351,6 +375,109 @@ export class SurrealMemoryRepository implements MemoryRepository {
       if (error instanceof SurrealMemoryError) throw error;
       reportMemoryFailure("revision", error);
       fail("unavailable", "SurrealDB memory load failed.");
+    }
+  }
+
+  /**
+   * HNSW KNN over active facts/images. Filters are in SurrealQL so the index
+   * returns only this store/scope/source; no full-table scan in Node.
+   */
+  async search(input: MemorySearchInput): Promise<MemorySearchHit[]> {
+    const limit = Math.max(1, Math.min(500, Math.floor(input.limit)));
+    const params: Record<string, unknown> = {
+      sid: this.storeId,
+      q: input.queryVector,
+      model: input.model,
+      dim: input.dimension,
+    };
+    let sourceClause = "";
+    if (input.sources) {
+      params["sources"] = [...input.sources];
+      sourceClause = "AND data.source IN $sources";
+    }
+    let scopeClause = "";
+    if (input.scopeId) {
+      params["scope"] = input.scopeId;
+      const binding = memoryPhysicalTable("memory_binding");
+      scopeClause = input.includeLegacy
+        ? `AND (sourceId IN (SELECT VALUE sourceId FROM ${binding} WHERE storeId = $sid AND data.scopeId = $scope)
+              OR sourceId NOT IN (SELECT VALUE sourceId FROM ${binding} WHERE storeId = $sid))`
+        : `AND sourceId IN (SELECT VALUE sourceId FROM ${binding} WHERE storeId = $sid AND data.scopeId = $scope)`;
+    }
+    const sql = `
+      SELECT sourceId, vector::distance::knn() AS distance
+      FROM ${memoryPhysicalTable("memory_trace")}
+      WHERE storeId = $sid
+        AND data.embedding <|${limit}, ${MEMORY_SEARCH_EF}|> $q
+        AND data.archivedAt == NULL
+        AND data.supersededBy == NULL
+        AND data.kind IN ["fact", "image"]
+        AND data.embeddingModel = $model
+        AND array::len(data.embedding) = $dim
+        ${sourceClause}
+        ${scopeClause}
+      ORDER BY distance ASC
+      LIMIT ${limit};
+    `;
+    try {
+      return await this.#readWithAuthRetry(async (db) => {
+        const [rows] = await tracedQuery(
+          { op: "read", stage: "search", storeId: this.storeId, table: memoryPhysicalTable("memory_trace"), action: "select", sql, params },
+          () => db.query(sql, params).requestTimeout(QUERY_TIMEOUT_MS).collect(),
+          firstStatementRows,
+        );
+        return resultHits(rows);
+      });
+    } catch (error: unknown) {
+      if (error instanceof SurrealMemoryError) throw error;
+      reportMemoryFailure("search", error);
+      fail("unavailable", "SurrealDB memory search failed.");
+    }
+  }
+
+  /** HNSW KNN over raw chat-message memories, used by the recall tool. */
+  async searchMessages(input: MemoryMessageSearchInput): Promise<MemorySearchHit[]> {
+    const limit = Math.max(1, Math.min(500, Math.floor(input.limit)));
+    const params: Record<string, unknown> = {
+      sid: this.storeId,
+      q: input.queryVector,
+      model: input.model,
+      dim: input.dimension,
+      scope: input.scopeId,
+    };
+    let beforeClause = "";
+    if (input.beforeAt !== undefined) {
+      params["before"] = input.beforeAt / 1000;
+      beforeClause = "AND data.createdAt < $before";
+    }
+    const binding = memoryPhysicalTable("memory_binding");
+    const sql = `
+      SELECT sourceId, vector::distance::knn() AS distance
+      FROM ${memoryPhysicalTable("memory_trace")}
+      WHERE storeId = $sid
+        AND data.embedding <|${limit}, ${MEMORY_SEARCH_EF}|> $q
+        AND data.kind = "fact"
+        AND data.meta != NULL
+        AND data.embeddingModel = $model
+        AND array::len(data.embedding) = $dim
+        AND sourceId IN (SELECT VALUE sourceId FROM ${binding} WHERE storeId = $sid AND data.scopeId = $scope)
+        ${beforeClause}
+      ORDER BY distance ASC
+      LIMIT ${limit};
+    `;
+    try {
+      return await this.#readWithAuthRetry(async (db) => {
+        const [rows] = await tracedQuery(
+          { op: "read", stage: "search-messages", storeId: this.storeId, table: memoryPhysicalTable("memory_trace"), action: "select", sql, params },
+          () => db.query(sql, params).requestTimeout(QUERY_TIMEOUT_MS).collect(),
+          firstStatementRows,
+        );
+        return resultHits(rows);
+      });
+    } catch (error: unknown) {
+      if (error instanceof SurrealMemoryError) throw error;
+      reportMemoryFailure("search-messages", error);
+      fail("unavailable", "SurrealDB message search failed.");
     }
   }
 

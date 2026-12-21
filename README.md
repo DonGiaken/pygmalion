@@ -4,7 +4,7 @@
 
 情感陪伴型机器人。**长期关系型**，部署内有一个 host 主人账号和若干 guest 访客联系人（各自独立聊天/关系状态）。记忆主库为**独立 SurrealDB 4.1.0 服务**，Compose 管理，数据显式绑定到 `data/memory-surreal/`，应用通过官方 SDK 连接；可用 SurrealQL/Surrealist 手动访问线上数据库；聊天记录/人格注册表/联系人/网页账号仍使用 SQLite。
 
-> **记忆存储已切换**：已有记忆从聊天记录重新生成，不再要求导入旧记忆 SQLite。每条聊天消息先保存，模型只评定初始 `strength`，不决定是否记住；提炼出的事实排在**回想之后**写入，带 `validFrom` / `validTo` 现实有效期（「我过去是程序员」不等于现在也是）。原 Qwen embedding 配置继续使用。见[部署与聊天重建指南](<docs/memory-surreal-migration.md>)与[事实提炼与时间有效性](<docs/feature-fact-extraction.md>)。开发测试不读取真实聊天或调用真实模型。
+> **记忆存储已切换**：旧 `memories.sqlite3` 已一次性迁入 SurrealDB 并删除；运行时只读写 SurrealDB。每条聊天消息先保存，模型只评定初始 `strength`，不决定是否记住；提炼出的事实排在**回想之后**写入，带 `validFrom` / `validTo` 现实有效期（「我过去是程序员」不等于现在也是）。原 Qwen embedding 配置继续使用；自动召回和 `recall` 使用 SurrealDB HNSW KNN。见[部署与聊天重建指南](<docs/memory-surreal-migration.md>)与[事实提炼与时间有效性](<docs/feature-fact-extraction.md>)。开发测试不读取真实聊天或调用真实模型。
 
 > **当前聊天状态是缓存**：话题线、未说完的线索、短期语气/长度保存在 `memory/chats/` 与 `memory/virgo-state.json`，不是长期记忆；24 小时不聊会回基准。上下文窗口已从 12 轮扩到 24 轮。见[当前聊天状态](<docs/feature-chat-state.md>)。
 
@@ -40,7 +40,7 @@
 ```bash
 cp .env.example .env     # 首次配置；已有 .env 不要覆盖。填写 LLM、首次 host 引导和 NGINX_NETWORK
 sh deploy/init-memory.sh # 生成/校验数据库凭据并准备 data/memory-surreal
-# 已有聊天记录先按下面指南停写、备份并重建记忆；不需要找旧记忆 SQLite
+# 已有聊天记录先按下面指南停写、备份并重建记忆；旧 SQLite 记忆已迁移并删除
 # 全新部署，或完成聊天重建后：
 docker compose up -d --build
 # 手动查数据库：docker compose exec surrealdb /surreal sql --endpoint http://127.0.0.1:8000 --ns pygmalion --db memory
@@ -319,7 +319,7 @@ src/
 
 - **印象层（impressions）只有 schema，没有生产者** —— 它来自社交互动，社交未实现
 - **大五问卷未接入** —— 目前人格是纯随机生成，`docs/feature-personality-init.md` 的匹配流程还没做
-- **记忆全量快照检索** —— 只有同模型/同维数的向量参与检索，embedding 失败会直接报错；SurrealDB 服务为权威存储；暂未实现远端 ANN、分页加载或大规模性能验证
+- **记忆召回用 SurrealDB HNSW KNN** —— 自动召回与 `recall` 先走 HNSW，再按 scope/source/可及性重排；只有同模型/同维数的向量参与检索，embedding 失败会直接报错；写入与图事务仍由 owner 原子快照保证；暂未实现分页加载或大规模性能验证
 - **守卫层未实现** —— 没有"她今天不像她"的检测
 - **情绪只有效价，没有唤醒度**
 - **公开注册未实现，也不开放** —— host 创建 guest 账号；第一个 host 仍由 `.env` 一次性引导或 `pnpm account create-host`

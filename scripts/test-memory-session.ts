@@ -101,6 +101,7 @@ try {
         return [direct];
       },
       async prepareQuery() {},
+      async prepareRetrieval() {},
       get facts() { return [direct, hint, related, browse]; },
       async recordActivation(activation: MemoryActivation) {
         const seen = new Set(state.activations.flatMap((item) =>

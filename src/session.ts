@@ -827,9 +827,11 @@ export class Session {
     const scopeId = `${input.observerId}:${input.conversationId}`;
     const baseOptions = { scopeId, includeLegacy: this.includeLegacyMemory };
     const personalOptions = { ...baseOptions, sources: ["user", "inference"] };
-    await this.memory.prepareQuery(text);
+    const browseOptions = { ...baseOptions, sources: ["browse"] };
+    await this.memory.prepareRetrieval(text, personalOptions);
+    await this.memory.prepareRetrieval(text, browseOptions);
     const personal = this.memory.retrieve(text, 12, now, personalOptions);
-    const browse = this.memory.retrieve(text, 4, now, { ...baseOptions, sources: ["browse"] });
+    const browse = this.memory.retrieve(text, 4, now, browseOptions);
     const directIds = [...new Set([...personal, ...browse].map((fact) => fact.id))];
     const hints = this.memory.associationsOf(personal.map((fact) => fact.id), personalOptions);
     const related = this.memory.spread(personal.map((fact) => fact.id), now, personalOptions);
@@ -1558,11 +1560,15 @@ export class Session {
       }
     }
 
-    // ★ 语义检索：先把当前这句话的向量算好（云端模式是一次异步调用），
-    //   检索本身保持同步纯函数。当前话题是第二个 query。
-    await this.memory.prepareQuery(userText);
+    // ★ 语义检索：先把查询向量和 SurrealDB HNSW KNN 候选准备好。
+    //   buildContextPrompt 仍是同步纯函数，只重排本轮的数据库候选。
+    const retrievalBase = { scopeId, includeLegacy: this.includeLegacyMemory };
+    const retrievalPersonal = { ...retrievalBase, sources: ["user", "inference"] };
+    const retrievalBrowse = { ...retrievalBase, sources: ["browse"] };
+    await this.memory.prepareRetrieval(userText, retrievalPersonal);
+    await this.memory.prepareRetrieval(userText, retrievalBrowse);
     const topicQuery = activeTopicQuery(this.chatState);
-    if (topicQuery) await this.memory.prepareQuery(topicQuery);
+    if (topicQuery) await this.memory.prepareRetrieval(topicQuery, retrievalPersonal);
 
     const memorySelection: MemorySelection = { directIds: [], associatedIds: [] };
     const promptContext = {

@@ -81,7 +81,7 @@ CREATE TABLE personas (
 | `POST /api/forget?persona=` / `POST /api/reset?persona=` | 各人格独立的记忆操作 |
 
 - 服务进程内 `sessions: Map<personaId, Session>` 惰性创建 —— 每个人格自己的
-  记忆（memories.sqlite3）、状态（affect/mind）、行为采样。
+  长期记忆（SurrealDB：`pyg_memory_v1_*`）、状态（affect/mind）、行为采样。
 - 聊天记录隔离：活跃人格沿用旧会话 id `main`（历史兼容），其他人格用
   `main:<id>`，互不串味；bot 参与者 handle = personaId。
 - 关闭时遍历所有 session 各自保存。

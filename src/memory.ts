@@ -93,6 +93,8 @@ function warnOnce(message: string): void {
 const SIM_ASSOC = 0.65; // Candidate association threshold, not a truth/contradiction boundary.
 /** Minimum same-space cosine for a memory to be a semantic retrieval hit. */
 const RETRIEVAL_MIN_SIM = 0.25;
+/** HNSW KNN 候选数；最终还会按 scope/source/可及性重排。 */
+const DATABASE_SEARCH_LIMIT = 300;
 /** 每条记忆最多带几条联觉联想（避免资料块膨胀） */
 const LINK_LIMIT = 3;
 
@@ -235,6 +237,10 @@ export class MemoryStore {
   private embeddingError: unknown = null;
   private draftEmbeddings: string[] = [];
   private rows: Row[] = [];
+  /** 当前快照的行索引；数据库只返回 id，不再全表扫描。 */
+  private rowById = new Map<string, Row>();
+  /** prepareRetrieval 的结果：query+scope/source -> 带余弦距离的候选 id。 */
+  private querySearchCache = new Map<string, Array<{ id: string; relevance: number }>>();
   private embedder: Embedder;
   private embedChain: Promise<void> = Promise.resolve();
   private lastQueryText = "";
@@ -285,6 +291,8 @@ export class MemoryStore {
     }
     const graph = new MemoryGraph(snapshot.records);
     this.rows = rows;
+    this.rowById = new Map(rows.map((row) => [row.id, row]));
+    this.querySearchCache.clear();
     this.linkRows = links;
     this.graph = graph;
     this.revision = snapshot.revision;
@@ -374,6 +382,8 @@ export class MemoryStore {
         throw error;
       }
       this.rows = draft.rows;
+      this.rowById = new Map(draft.rows.map((row) => [row.id, row]));
+      this.querySearchCache.clear();
       this.linkRows = draft.linkRows;
       this.graph = draft.graph;
       this.revision = revision;
@@ -1253,6 +1263,40 @@ export class MemoryStore {
   }
 
   /**
+   * 先算查询向量，再向 SurrealDB 发 HNSW KNN 查询，缓存候选 id 和余弦距离。
+   * 后续同步的 retrieve() 只重排这 300 条候选，不再遍历全库。
+   * 测试仓储没有数据库搜索时保留纯内存路径。
+   */
+  async prepareRetrieval(query: string, options: RecallOptions = {}): Promise<void> {
+    await this.prepareQuery(query);
+    if (!this.repository.search) return;
+    const text = query.trim();
+    if (!text) return;
+    const cacheKey = this.searchCacheKey(text, options);
+    if (this.querySearchCache.has(cacheKey)) return;
+    const vec = this.queryVectors.get(text) ?? (this.lastQueryText === text ? this.lastQueryVec : null);
+    if (!vec) throw new Error("No query embedding available for database retrieval");
+    const hits = await this.repository.search({
+      queryVector: Array.from(vec),
+      limit: DATABASE_SEARCH_LIMIT,
+      model: this.embedder.model,
+      dimension: vec.length,
+      scopeId: options.scopeId,
+      includeLegacy: options.includeLegacy,
+      sources: options.sources,
+    });
+    this.querySearchCache.set(cacheKey, hits.map((hit) => ({
+      id: hit.id,
+      relevance: Math.max(0, 1 - hit.distance),
+    })));
+  }
+
+  private searchCacheKey(query: string, options: RecallOptions): string {
+    const sources = options.sources ? [...options.sources].sort() : null;
+    return JSON.stringify([query, options.scopeId ?? null, options.includeLegacy === true, sources]);
+  }
+
+  /**
    * 检索与当前输入相关的事实 —— **全局匹配**。
    *
    * 每条未归档的事实都参与打分（人类的回忆是所有痕迹同时被激活，
@@ -1287,21 +1331,36 @@ export class MemoryStore {
       throw new Error("Query embedding is empty; cannot retrieve memories");
     }
     const scored: Array<{ row: Row; score: number }> = [];
-    for (const row of this.rows) {
-      // 文字事实与图像主行都参与召回；图像概念行（image-detail）随主行聚合，不单独出池
-      if ((row.kind !== "fact" && row.kind !== "image") || row.supersededBy || row.archivedAt) continue;
-      if (!this.eligible(row, options)) continue;
-      let relevance = 1;
-      if (queryText) {
-        if (!row.embedding || row.embeddingModel !== this.embedder.model ||
-            queryVec!.length !== row.embedding.length) continue;
-        relevance = Math.max(0, cosine(queryVec!, row.embedding));
-        // Conservative engineering defaults, not calibrated neuroscience/model truth thresholds.
+    const cached = queryText ? this.querySearchCache.get(this.searchCacheKey(queryText, options)) : undefined;
+    if (cached) {
+      for (const hit of cached) {
+        const row = this.rowById.get(hit.id);
+        if (!row || (row.kind !== "fact" && row.kind !== "image") || row.supersededBy || row.archivedAt) continue;
+        if (!this.eligible(row, options)) continue;
+        const relevance = Math.max(0, hit.relevance);
         if (relevance < RETRIEVAL_MIN_SIM) continue;
+        const accessibility = this.effectiveStrength(row, now);
+        scored.push({ row, score: relevance * (0.55 + 0.30 * accessibility + 0.15 * row.importance) });
       }
-      const accessibility = this.effectiveStrength(row, now);
-      const score = relevance * (0.55 + 0.30 * accessibility + 0.15 * row.importance);
-      scored.push({ row, score });
+    } else if (this.repository.search && queryText) {
+      throw new Error("No database retrieval prepared; await prepareRetrieval() before retrieve()");
+    } else {
+      for (const row of this.rows) {
+        // 文字事实与图像主行都参与召回；图像概念行（image-detail）随主行聚合，不单独出池
+        if ((row.kind !== "fact" && row.kind !== "image") || row.supersededBy || row.archivedAt) continue;
+        if (!this.eligible(row, options)) continue;
+        let relevance = 1;
+        if (queryText) {
+          if (!row.embedding || row.embeddingModel !== this.embedder.model ||
+              queryVec!.length !== row.embedding.length) continue;
+          relevance = Math.max(0, cosine(queryVec!, row.embedding));
+          // Conservative engineering defaults, not calibrated neuroscience/model truth thresholds.
+          if (relevance < RETRIEVAL_MIN_SIM) continue;
+        }
+        const accessibility = this.effectiveStrength(row, now);
+        const score = relevance * (0.55 + 0.30 * accessibility + 0.15 * row.importance);
+        scored.push({ row, score });
+      }
     }
 
     scored.sort((a, b) => b.score - a.score);
@@ -1358,8 +1417,7 @@ export class MemoryStore {
     const beforeSec = options.beforeAt === undefined ? undefined : options.beforeAt / 1000;
     const limit = Math.max(1, Math.min(200, options.limit ?? 12));
     const hits: ChatMessageRecallHit[] = [];
-    for (const row of this.rows) {
-      if (row.kind !== "fact") continue;
+    const pushHit = (row: Row, similarity: number): void => {
       let meta: Record<string, unknown> | null = null;
       if (row.meta) {
         try {
@@ -1368,14 +1426,11 @@ export class MemoryStore {
         } catch (error) { logWarn("memory/recallMessages-meta", error); /* malformed non-message rows are ignored */ }
       }
       const rawText = meta && typeof meta["rawText"] === "string" ? meta["rawText"] : "";
-      if (!rawText) continue;
+      if (!rawText) return;
       const binding = this.graph.binding(row.id);
-      if (!binding || binding.scopeId !== options.scopeId) continue;
-      if (beforeSec !== undefined && row.createdAt >= beforeSec) continue;
-      if (!row.embedding || row.embeddingModel !== this.embedder.model ||
-          queryVec.length !== row.embedding.length) continue;
-      const similarity = Math.max(0, cosine(queryVec, row.embedding));
-      if (similarity < RETRIEVAL_MIN_SIM) continue;
+      if (!binding || binding.scopeId !== options.scopeId) return;
+      if (beforeSec !== undefined && row.createdAt >= beforeSec) return;
+      if (similarity < RETRIEVAL_MIN_SIM) return;
       const role = meta && meta["role"] === "assistant" ? "assistant" : "user";
       hits.push({
         id: row.id,
@@ -1386,6 +1441,29 @@ export class MemoryStore {
         createdAt: row.createdAt,
         score: similarity,
       });
+    };
+    if (this.repository.searchMessages) {
+      // KNN 在 SurrealDB 的 HNSW 索引上做；只取回 id/distance，结果仍在当前快照里校验 scope。
+      const candidateLimit = Math.min(500, Math.max(200, limit * 4));
+      const found = await this.repository.searchMessages({
+        queryVector: Array.from(queryVec),
+        limit: candidateLimit,
+        model: this.embedder.model,
+        dimension: queryVec.length,
+        scopeId: options.scopeId,
+        beforeAt: options.beforeAt,
+      });
+      for (const hit of found) {
+        const row = this.rowById.get(hit.id);
+        if (row) pushHit(row, Math.max(0, 1 - hit.distance));
+      }
+    } else {
+      for (const row of this.rows) {
+        if (row.kind !== "fact") continue;
+        if (!row.embedding || row.embeddingModel !== this.embedder.model ||
+            queryVec.length !== row.embedding.length) continue;
+        pushHit(row, Math.max(0, cosine(queryVec, row.embedding)));
+      }
     }
     hits.sort((a, b) => b.score - a.score || b.createdAt - a.createdAt);
     const top = hits.slice(0, limit);
