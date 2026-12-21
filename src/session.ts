@@ -928,10 +928,10 @@ export class Session {
     this.trackTask(this.rememberInput({
       id: message.id, conversationId: message.conversationId, senderId: message.senderId,
       observerId: this.personaId, role, text: message.content, createdAt: message.createdAt,
-    }));
+    }), { task: "remember-message", messageId: message.id, role });
   }
 
-  private trackTask(task: Promise<unknown>): void {
+  private trackTask(task: Promise<unknown>, context: Record<string, unknown> = {}): void {
     const tracked = task.then(() => {}, (error: unknown) => {
       const message = error instanceof Error ? error.message : String(error);
       this.memoryWriteFailure ??= new Error(
@@ -939,8 +939,8 @@ export class Session {
       );
       // The failure is re-thrown later by flush(), but that may never happen if no
       // further turn arrives. Write it here immediately so errors.log always has it.
-      logError("session/memory-write", error);
-      traceEvent("memory-write-failed", { error: message });
+      logError("session/memory-write", error, context);
+      traceEvent("memory-write-failed", { ...context, error: message });
     });
     this.pendingTasks.add(tracked);
     void tracked.then(() => this.pendingTasks.delete(tracked));
@@ -1241,7 +1241,7 @@ export class Session {
       id: id ?? randomUUID(), conversationId: this.chatlogConversationId ?? "local",
       senderId: this.selfParticipantId ?? this.personaId, observerId: this.personaId,
       role: "assistant", text, createdAt: at,
-    }));
+    }), { task: "remember-message", messageId: id ?? null, role: "assistant" });
   }
 
   /**
@@ -1265,7 +1265,7 @@ export class Session {
         role: "user", text, createdAt: this.clock().getTime(),
       };
       (this.pendingLocalUserInputs ??= new Map()).set(input.id, input);
-      this.trackTask(this.rememberInput(input));
+      this.trackTask(this.rememberInput(input), { task: "remember-message", messageId: input.id, role: "user" });
     }
     return message;
   }
@@ -1542,7 +1542,9 @@ export class Session {
 
     // ★ 事实提炼排在回想之后：contextBlock 已经拿到本轮要注入的旧记忆，
     //   提炼随后在后台写入，不会挤进这一轮的回忆。
-    this.trackTask(this.extractFactsAfterRecall(memoryInput, writeContext, memorySelection));
+    this.trackTask(this.extractFactsAfterRecall(memoryInput, writeContext, memorySelection), {
+      task: "extract-facts", messageId: memoryInput.id, role: "user",
+    });
 
     // ★ 窗口恒定：只保留最近 CONTEXT_WINDOW_ROUNDS 轮。否则服务跑得越久上下文越长，
     //   和提示词里写的窗口轮数自相矛盾（见 CONTEXT_WINDOW_ROUNDS）。
