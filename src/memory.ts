@@ -891,7 +891,7 @@ export class MemoryStore {
     Map<string, Array<{ id: string; text: string; kind: string; strength: number; binding?: MemoryBinding; source?: string; validFrom?: string | null; validTo?: string | null }>> {
     this.assertLoaded();
     const out = new Map<string, Array<{ id: string; text: string; kind: string; strength: number; binding?: MemoryBinding; source?: string; validFrom?: string | null; validTo?: string | null }>>();
-    const byId = new Map(this.rows.map((r) => [r.id, r]));
+    const byId = this.rowById;
     for (const id of new Set(ids)) {
       const seed = byId.get(id);
       if (!seed || !this.eligible(seed, options)) continue;
@@ -1140,7 +1140,10 @@ export class MemoryStore {
 
   private eligible(row: Row, options: RecallOptions): boolean {
     return !row.archivedAt && !row.supersededBy &&
-      (!options.sources || options.sources.includes(row.source)) && this.graph.visible(row.id, options);
+      (!options.sources || options.sources.includes(row.source)) &&
+      (options.createdFrom === undefined || row.createdAt >= options.createdFrom) &&
+      (options.createdTo === undefined || row.createdAt < options.createdTo) &&
+      this.graph.visible(row.id, options);
   }
 
   /**
@@ -1284,6 +1287,8 @@ export class MemoryStore {
       scopeId: options.scopeId,
       includeLegacy: options.includeLegacy,
       sources: options.sources,
+      createdFrom: options.createdFrom,
+      createdTo: options.createdTo,
     });
     this.querySearchCache.set(cacheKey, hits.map((hit) => ({
       id: hit.id,
@@ -1293,7 +1298,10 @@ export class MemoryStore {
 
   private searchCacheKey(query: string, options: RecallOptions): string {
     const sources = options.sources ? [...options.sources].sort() : null;
-    return JSON.stringify([query, options.scopeId ?? null, options.includeLegacy === true, sources]);
+    return JSON.stringify([
+      query, options.scopeId ?? null, options.includeLegacy === true, sources,
+      options.createdFrom ?? null, options.createdTo ?? null,
+    ]);
   }
 
   /**
@@ -1406,7 +1414,7 @@ export class MemoryStore {
    */
   async recallMessages(
     query: string,
-    options: { scopeId: string; beforeAt?: number; limit?: number },
+    options: { scopeId: string; beforeAt?: number; limit?: number; createdFrom?: number; createdTo?: number },
   ): Promise<ChatMessageRecallHit[]> {
     this.assertLoaded();
     const text = query.trim();
@@ -1430,6 +1438,8 @@ export class MemoryStore {
       const binding = this.graph.binding(row.id);
       if (!binding || binding.scopeId !== options.scopeId) return;
       if (beforeSec !== undefined && row.createdAt >= beforeSec) return;
+      if (options.createdFrom !== undefined && row.createdAt < options.createdFrom) return;
+      if (options.createdTo !== undefined && row.createdAt >= options.createdTo) return;
       if (similarity < RETRIEVAL_MIN_SIM) return;
       const role = meta && meta["role"] === "assistant" ? "assistant" : "user";
       hits.push({
@@ -1452,6 +1462,8 @@ export class MemoryStore {
         dimension: queryVec.length,
         scopeId: options.scopeId,
         beforeAt: options.beforeAt,
+        createdFrom: options.createdFrom,
+        createdTo: options.createdTo,
       });
       for (const hit of found) {
         const row = this.rowById.get(hit.id);

@@ -194,6 +194,23 @@ docker compose up -d pygmalion
 原文和默认强度；数据库提交失败则停止，修复后原命令重跑。重建只写原文和强度，
 **不会重新跑事实提炼**；已有的语义事实不会被删除或转换。
 
+### 4.1 旧 memories.sqlite3 一次性迁移
+
+旧 `memories.sqlite3` 运行时已经不再被读取；如果部署上还留着旧文件，先停应用，
+用脚本把所有 trace/evidence/episode/binding/relation/activation/link 记录迁入 SurrealDB：
+
+```bash
+docker compose stop pygmalion
+docker compose run --rm --no-deps pygmalion \
+  node --no-warnings --experimental-strip-types \
+  scripts/import-legacy-memory.ts --persona=virgo --apply
+# 校验通过后删除旧文件
+find data -type f -name 'memories.sqlite3*' -delete
+docker compose up -d pygmalion
+```
+
+脚本默认 dry-run，重复执行会跳过已存在的记录；旧 id 原样保留。迁移后旧文件不再需要。
+
 ## 5. 备份与维护
 
 停应用和数据库后做物理备份，不能热拷 SurrealKV 文件：

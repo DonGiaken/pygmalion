@@ -17,6 +17,8 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 
 import { replyDelayMs } from "./timing.ts";
+import { relativeTimeRange } from "./relative-time.ts";
+import { normalizeMemoryQuery } from "./memory-query.ts";
 import { chatlogPath } from "./paths.ts";
 import { RECALL_TOOL, runRecall } from "./recall.ts";
 import { SEARCH_TOOL, TIME_TOOL, runSearch, runTime } from "./tools.ts";
@@ -825,13 +827,19 @@ export class Session {
     if (!text) return;
     const now = new Date(input.createdAt);
     const scopeId = `${input.observerId}:${input.conversationId}`;
-    const baseOptions = { scopeId, includeLegacy: this.includeLegacyMemory };
+    const range = relativeTimeRange(text, now);
+    const memoryQuery = normalizeMemoryQuery(text);
+    const baseOptions = {
+      scopeId,
+      includeLegacy: this.includeLegacyMemory,
+      ...(range ? { createdFrom: range.from, createdTo: range.to } : {}),
+    };
     const personalOptions = { ...baseOptions, sources: ["user", "inference"] };
     const browseOptions = { ...baseOptions, sources: ["browse"] };
-    await this.memory.prepareRetrieval(text, personalOptions);
-    await this.memory.prepareRetrieval(text, browseOptions);
-    const personal = this.memory.retrieve(text, 12, now, personalOptions);
-    const browse = this.memory.retrieve(text, 4, now, browseOptions);
+    await this.memory.prepareRetrieval(memoryQuery, personalOptions);
+    await this.memory.prepareRetrieval(memoryQuery, browseOptions);
+    const personal = this.memory.retrieve(memoryQuery, 12, now, personalOptions);
+    const browse = this.memory.retrieve(memoryQuery, 4, now, browseOptions);
     const directIds = [...new Set([...personal, ...browse].map((fact) => fact.id))];
     const hints = this.memory.associationsOf(personal.map((fact) => fact.id), personalOptions);
     const related = this.memory.spread(personal.map((fact) => fact.id), now, personalOptions);
@@ -1562,11 +1570,25 @@ export class Session {
 
     // ★ 语义检索：先把查询向量和 SurrealDB HNSW KNN 候选准备好。
     //   buildContextPrompt 仍是同步纯函数，只重排本轮的数据库候选。
-    const retrievalBase = { scopeId, includeLegacy: this.includeLegacyMemory };
+    const timeRange = relativeTimeRange(userText, now);
+    const memoryQuery = normalizeMemoryQuery(userText);
+    if (memoryQuery !== userText) {
+      traceEvent("memory-query-normalized", { from: userText, to: memoryQuery });
+    }
+    if (timeRange) {
+      traceEvent("memory-time-range", {
+        label: timeRange.label, from: timeRange.from, to: timeRange.to,
+      });
+    }
+    const retrievalBase = {
+      scopeId,
+      includeLegacy: this.includeLegacyMemory,
+      ...(timeRange ? { createdFrom: timeRange.from, createdTo: timeRange.to } : {}),
+    };
     const retrievalPersonal = { ...retrievalBase, sources: ["user", "inference"] };
     const retrievalBrowse = { ...retrievalBase, sources: ["browse"] };
-    await this.memory.prepareRetrieval(userText, retrievalPersonal);
-    await this.memory.prepareRetrieval(userText, retrievalBrowse);
+    await this.memory.prepareRetrieval(memoryQuery, retrievalPersonal);
+    await this.memory.prepareRetrieval(memoryQuery, retrievalBrowse);
     const topicQuery = activeTopicQuery(this.chatState);
     if (topicQuery) await this.memory.prepareRetrieval(topicQuery, retrievalPersonal);
 
@@ -1581,7 +1603,9 @@ export class Session {
       memorySelection,
       affect: this.affect,
       query: userText,
+      memoryQuery,
       now,
+      ...(timeRange ? { memoryCreatedFrom: timeRange.from, memoryCreatedTo: timeRange.to } : {}),
       contactName: this.contactLabel,
       turnDirective: renderDirective(sample, this.behavior),
       impressions: describeImpressions(loadImpressions(this.memoryDir), now),

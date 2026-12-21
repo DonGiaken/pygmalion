@@ -395,6 +395,15 @@ export class SurrealMemoryRepository implements MemoryRepository {
       params["sources"] = [...input.sources];
       sourceClause = "AND data.source IN $sources";
     }
+    let timeClause = "";
+    if (input.createdFrom !== undefined) {
+      params["from"] = input.createdFrom;
+      timeClause += "AND data.createdAt >= $from";
+    }
+    if (input.createdTo !== undefined) {
+      params["to"] = input.createdTo;
+      timeClause += " AND data.createdAt < $to";
+    }
     let scopeClause = "";
     if (input.scopeId) {
       params["scope"] = input.scopeId;
@@ -415,6 +424,7 @@ export class SurrealMemoryRepository implements MemoryRepository {
         AND data.embeddingModel = $model
         AND array::len(data.embedding) = $dim
         ${sourceClause}
+        ${timeClause}
         ${scopeClause}
       ORDER BY distance ASC
       LIMIT ${limit};
@@ -450,6 +460,15 @@ export class SurrealMemoryRepository implements MemoryRepository {
       params["before"] = input.beforeAt / 1000;
       beforeClause = "AND data.createdAt < $before";
     }
+    let timeClause = "";
+    if (input.createdFrom !== undefined) {
+      params["from"] = input.createdFrom;
+      timeClause += "AND data.createdAt >= $from";
+    }
+    if (input.createdTo !== undefined) {
+      params["to"] = input.createdTo;
+      timeClause += " AND data.createdAt < $to";
+    }
     const binding = memoryPhysicalTable("memory_binding");
     const sql = `
       SELECT sourceId, vector::distance::knn() AS distance
@@ -462,6 +481,7 @@ export class SurrealMemoryRepository implements MemoryRepository {
         AND array::len(data.embedding) = $dim
         AND sourceId IN (SELECT VALUE sourceId FROM ${binding} WHERE storeId = $sid AND data.scopeId = $scope)
         ${beforeClause}
+        ${timeClause}
       ORDER BY distance ASC
       LIMIT ${limit};
     `;

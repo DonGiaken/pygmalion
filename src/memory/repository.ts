@@ -31,6 +31,8 @@ export interface MemorySearchInput {
   scopeId?: string;
   includeLegacy?: boolean;
   sources?: readonly string[];
+  createdFrom?: number;
+  createdTo?: number;
 }
 export interface MemorySearchHit { id: string; distance: number; }
 export interface MemoryMessageSearchInput {
@@ -40,6 +42,8 @@ export interface MemoryMessageSearchInput {
   dimension: number;
   scopeId: string;
   beforeAt?: number;
+  createdFrom?: number;
+  createdTo?: number;
 }
 /** One logical owner's memory; all writes are atomic and revision checked. */
 export interface MemoryRepository {
