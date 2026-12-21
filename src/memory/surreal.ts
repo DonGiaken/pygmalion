@@ -36,6 +36,52 @@ function reportMemoryFailure(stage: string, error: unknown): void {
   traceEvent("surreal-memory-error", { stage, error: message });
 }
 
+interface SurrealQueryTrace {
+  op: "read" | "write" | "schema";
+  stage: string;
+  storeId?: string;
+  table?: string;
+  sourceId?: string;
+  action?: "select" | "upsert" | "delete" | "define";
+  index?: number;
+  total?: number;
+  revision?: number;
+}
+
+/** Count rows in the first statement result of a SurrealDB query. */
+function firstStatementRows(value: unknown): number | undefined {
+  if (!Array.isArray(value) || value.length === 0) return undefined;
+  const first: unknown = value[0];
+  return Array.isArray(first) ? first.length : undefined;
+}
+
+/**
+ * Every SurrealDB RPC goes through here so the trace log can show each read/write,
+ * its duration, row count and failure. Successful operations go to the debug trace;
+ * failures also reach errors.log through the existing repository error reporting.
+ */
+async function tracedQuery<T>(
+  meta: SurrealQueryTrace,
+  run: () => Promise<T>,
+  rowsOf?: (result: T) => number | undefined,
+): Promise<T> {
+  const startedAt = Date.now();
+  try {
+    const result = await run();
+    const rows = rowsOf ? rowsOf(result) : undefined;
+    traceEvent("surreal-query", {
+      ...meta, ok: true, durationMs: Date.now() - startedAt,
+      ...(rows === undefined ? {} : { rows }),
+    });
+    return result;
+  } catch (error: unknown) {
+    traceEvent("surreal-query", {
+      ...meta, ok: false, durationMs: Date.now() - startedAt, error: errorSummary(error),
+    });
+    throw error;
+  }
+}
+
 /**
  * A session which has quietly lost its credentials answers every RPC as anonymous,
  * so the query itself fails with NotAllowedError (code -32002) while the transport is
@@ -66,14 +112,22 @@ export interface RemoteSurrealOptions {
 }
 
 async function loadSnapshot(db: Surreal, storeId: string): Promise<MemorySnapshot> {
-  const [owners] = await db.query(
-    `SELECT data FROM ${MEMORY_PREFIX}owner WHERE storeId = $sid;`, { sid: storeId }).requestTimeout(QUERY_TIMEOUT_MS).collect();
+  const [owners] = await tracedQuery(
+    { op: "read", stage: "load", storeId, table: `${MEMORY_PREFIX}owner`, action: "select" },
+    () => db.query(
+      `SELECT data FROM ${MEMORY_PREFIX}owner WHERE storeId = $sid;`, { sid: storeId }).requestTimeout(QUERY_TIMEOUT_MS).collect(),
+    firstStatementRows,
+  );
   const owner = Array.isArray(owners) ? (owners[0] as { data?: unknown } | undefined) : undefined;
   const revision = owner && isObject(owner.data) ? Number((owner.data as Record<string, unknown>).revision ?? 0) : 0;
   const records: MemoryRecord[] = [];
   for (const table of MEMORY_TABLES) {
-    const [rows] = await db.query(
-      `SELECT sourceId, data FROM ${memoryPhysicalTable(table)} WHERE storeId = $sid;`, { sid: storeId }).requestTimeout(QUERY_TIMEOUT_MS).collect();
+    const [rows] = await tracedQuery(
+      { op: "read", stage: "load", storeId, table: memoryPhysicalTable(table), action: "select" },
+      () => db.query(
+        `SELECT sourceId, data FROM ${memoryPhysicalTable(table)} WHERE storeId = $sid;`, { sid: storeId }).requestTimeout(QUERY_TIMEOUT_MS).collect(),
+      firstStatementRows,
+    );
     if (!Array.isArray(rows)) continue;
     for (const row of rows as Array<{ sourceId: string; data: Record<string, unknown> }>) {
       if (!isObject(row.data)) fail("schema", "SurrealDB memory record is missing nested data.");
@@ -84,27 +138,41 @@ async function loadSnapshot(db: Surreal, storeId: string): Promise<MemorySnapsho
 }
 
 async function readRevision(db: Surreal, storeId: string): Promise<number> {
-  const [owners] = await db.query(
-    `SELECT data FROM ${MEMORY_PREFIX}owner WHERE storeId = $sid;`, { sid: storeId }).requestTimeout(QUERY_TIMEOUT_MS).collect();
+  const [owners] = await tracedQuery(
+    { op: "read", stage: "revision", storeId, table: `${MEMORY_PREFIX}owner`, action: "select" },
+    () => db.query(
+      `SELECT data FROM ${MEMORY_PREFIX}owner WHERE storeId = $sid;`, { sid: storeId }).requestTimeout(QUERY_TIMEOUT_MS).collect(),
+    firstStatementRows,
+  );
   const owner = Array.isArray(owners) ? (owners[0] as { data?: unknown } | undefined) : undefined;
   return owner && isObject(owner.data) ? Number((owner.data as Record<string, unknown>).revision ?? 0) : 0;
 }
 
 async function commitChanges(db: Surreal, storeId: string, input: MemoryCommit): Promise<number> {
-  for (const change of input.changes) {
+  const total = input.changes.length;
+  for (const [index, change] of input.changes.entries()) {
     const table = memoryPhysicalTable(change.table);
     if (change.data === null) {
-      await db.query(`DELETE ${table} WHERE storeId = $sid AND sourceId = $id;`,
-        { sid: storeId, id: change.id }).requestTimeout(QUERY_TIMEOUT_MS).collect();
+      await tracedQuery(
+        { op: "write", stage: "commit", storeId, table, sourceId: change.id, action: "delete", index, total },
+        () => db.query(`DELETE ${table} WHERE storeId = $sid AND sourceId = $id;`,
+          { sid: storeId, id: change.id }).requestTimeout(QUERY_TIMEOUT_MS).collect(),
+      );
     } else {
-      await db.query(
-        `UPSERT ${table} CONTENT { storeId: $sid, sourceId: $id, data: $data } WHERE storeId = $sid AND sourceId = $id;`,
-        { sid: storeId, id: change.id, data: change.data }).requestTimeout(QUERY_TIMEOUT_MS).collect();
+      await tracedQuery(
+        { op: "write", stage: "commit", storeId, table, sourceId: change.id, action: "upsert", index, total },
+        () => db.query(
+          `UPSERT ${table} CONTENT { storeId: $sid, sourceId: $id, data: $data } WHERE storeId = $sid AND sourceId = $id;`,
+          { sid: storeId, id: change.id, data: change.data }).requestTimeout(QUERY_TIMEOUT_MS).collect(),
+      );
     }
   }
-  await db.query(
-    `UPSERT ${MEMORY_PREFIX}owner CONTENT { storeId: $sid, data: { revision: $rev } } WHERE storeId = $sid;`,
-    { sid: storeId, rev: input.expectedRevision + 1 }).requestTimeout(QUERY_TIMEOUT_MS).collect();
+  await tracedQuery(
+    { op: "write", stage: "commit", storeId, table: `${MEMORY_PREFIX}owner`, action: "upsert", index: total, total, revision: input.expectedRevision + 1 },
+    () => db.query(
+      `UPSERT ${MEMORY_PREFIX}owner CONTENT { storeId: $sid, data: { revision: $rev } } WHERE storeId = $sid;`,
+      { sid: storeId, rev: input.expectedRevision + 1 }).requestTimeout(QUERY_TIMEOUT_MS).collect(),
+  );
   return input.expectedRevision + 1;
 }
 
@@ -130,6 +198,7 @@ export class SurrealMemoryRepository implements MemoryRepository {
       this.#connecting = (async () => {
         const db = new Surreal({ engines: createRemoteEngines() });
         let stage = "connect";
+        const startedAt = Date.now();
         try {
           // Surface SDK-level failures (transport, auth renewal, reconnect) in the log
           // instead of leaving them only on an unobserved event emitter.
@@ -155,15 +224,25 @@ export class SurrealMemoryRepository implements MemoryRepository {
               cache: "until-expiry",
             },
           });
+          traceEvent("surreal-connect", { ok: true, durationMs: Date.now() - startedAt, storeId: this.storeId });
           stage = "schema";
           // Ensure the schema exists on a fresh namespace. Idempotent, once per connection.
           for (const table of MEMORY_TABLES) {
-            await db.query(`DEFINE TABLE IF NOT EXISTS ${memoryPhysicalTable(table)} SCHEMALESS;`).requestTimeout(QUERY_TIMEOUT_MS).collect();
+            await tracedQuery(
+              { op: "schema", stage: "schema", storeId: this.storeId, table: memoryPhysicalTable(table), action: "define" },
+              () => db.query(`DEFINE TABLE IF NOT EXISTS ${memoryPhysicalTable(table)} SCHEMALESS;`).requestTimeout(QUERY_TIMEOUT_MS).collect(),
+            );
           }
-          await db.query(`DEFINE TABLE IF NOT EXISTS ${MEMORY_PREFIX}owner SCHEMALESS;`).requestTimeout(QUERY_TIMEOUT_MS).collect();
+          await tracedQuery(
+            { op: "schema", stage: "schema", storeId: this.storeId, table: `${MEMORY_PREFIX}owner`, action: "define" },
+            () => db.query(`DEFINE TABLE IF NOT EXISTS ${MEMORY_PREFIX}owner SCHEMALESS;`).requestTimeout(QUERY_TIMEOUT_MS).collect(),
+          );
           this.#db = db;
           return db;
         } catch (error: unknown) {
+          traceEvent("surreal-connect", {
+            ok: false, durationMs: Date.now() - startedAt, stage, storeId: this.storeId, error: errorSummary(error),
+          });
           try { await db.close(); } catch (error) { logWarn("memory/surreal/close", error); }
           reportMemoryFailure(`connect/${stage}`, error);
           fail("unavailable", `SurrealDB connect/${stage} failed.`);
@@ -180,6 +259,7 @@ export class SurrealMemoryRepository implements MemoryRepository {
    */
   async #reset(failedDb: Surreal): Promise<void> {
     if (this.#db !== failedDb) return;
+    traceEvent("surreal-connection-reset", { storeId: this.storeId, reason: "authentication-failure" });
     this.#db = null;
     this.#connecting = null;
     try { await failedDb.close(); } catch (error: unknown) { logWarn("memory/surreal/close", error); }
@@ -196,6 +276,7 @@ export class SurrealMemoryRepository implements MemoryRepository {
         await this.#reset(db);
         if (attempt >= 1) throw error;
         logWarn("memory/SurrealDB/read-auth-retry", error);
+        traceEvent("surreal-auth-retry", { storeId: this.storeId, attempt, error: errorSummary(error) });
       }
     }
   }
