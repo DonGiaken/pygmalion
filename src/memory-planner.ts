@@ -13,6 +13,7 @@ import { parseJsonLoose, parseTemporalValue } from "./extract.ts";
 import { chat, traceEvent, type LlmConfig } from "./llm.ts";
 import { logError } from "./log.ts";
 import { PROJECT_ROOT } from "./paths.ts";
+import { relativeTimeRange } from "./relative-time.ts";
 
 export type MemorySource = "user" | "inference" | "browse";
 export const DEFAULT_MEMORY_SOURCES: readonly MemorySource[] = ["user", "inference", "browse"];
@@ -87,6 +88,18 @@ export async function planMemoryQuery(
     const parsed = parseJsonLoose(raw);
     if (!parsed) throw new Error("Memory query planner returned no valid JSON");
     const plan = coerceMemoryQueryPlan(parsed, question);
+    // Calendar arithmetic is deterministic; an LLM date can be wrong even when
+    // its intent translation is right. This only overrides dates, not the query.
+    const modelReason = plan.reason;
+    const calendar = relativeTimeRange(question, now);
+    if (calendar) {
+      plan.createdFrom = calendar.from;
+      plan.createdTo = calendar.to;
+      plan.reason = `日历解析：${calendar.label}`;
+      traceEvent("memory-query-calendar", {
+        question, label: calendar.label, from: calendar.from, to: calendar.to,
+      });
+    }
     traceEvent("memory-query-plan", {
       question,
       query: plan.query,
@@ -94,6 +107,7 @@ export async function planMemoryQuery(
       createdTo: plan.createdTo ?? null,
       sources: plan.sources,
       reason: plan.reason ?? null,
+      modelReason: modelReason ?? null,
     });
     return plan;
   } catch (error) {

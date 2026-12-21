@@ -217,12 +217,14 @@ export function buildMemoryBlock(
   hints?: ReadonlyMap<string, readonly MemoryHint[]>,
   related?: readonly Fact[],
   person = "他",
+  timeRange = false,
 ): string {
+  const heading = timeRange ? "## 你在这段时间里记得的事" : "## 你此刻想起的事";
   if (facts.length === 0) {
     return [
-      "## 你此刻想起的事",
+      heading,
       "",
-      "（还不多。不要假装记得什么。）",
+      timeRange ? "（这段时间没有查到相关记忆。）" : "（还不多。不要假装记得什么。）",
     ].join("\n");
   }
 
@@ -230,8 +232,14 @@ export function buildMemoryBlock(
     const age = daysSince(fact.updatedAt, now);
     const when =
       age < 1 ? "今天" : age < 3 ? "前几天" : age < 30 ? `${Math.round(age)} 天前` : `${Math.round(age / 30)} 个月前`;
+    const date = timeRange ? (() => {
+      const p = tzParts(new Date(fact.createdAt));
+      return `${p.year}-${String(p.month).padStart(2, "0")}-${String(p.day).padStart(2, "0")}`;
+    })() : null;
     const unsure = fact.confidence < 0.6 ? "（不太确定）" : "";
-    const base = `- ${memoryText(fact)}${validityLabel(fact, now)}${unsure} — ${when}`;
+    const base = timeRange
+      ? `- ${date} ${memoryText(fact)}${validityLabel(fact, now)}${unsure}`
+      : `- ${memoryText(fact)}${validityLabel(fact, now)}${unsure} — ${when}`;
     // 联觉（docs/feature-image-memory.md §10）：说到事 → 闪过图，想到图 → 带出事。
     const linkLines = (hints?.get(fact.id) ?? []).map((h) => {
       if (h.binding) return `    ↳ 顺带想起：${memoryText(h)}${validityLabel(h, now)}`;
@@ -247,7 +255,7 @@ export function buildMemoryBlock(
   });
 
   const blocks = [
-    "## 你此刻想起的事",
+    heading,
     "",
     ...lines,
     "",
@@ -258,12 +266,23 @@ export function buildMemoryBlock(
     "这些是**你的记忆**，不是需要复述的清单。",
     "自然的时候可以提，不要一条条念出来，也不要每次都提。",
     "不要每次都挑最严重的那条说 —— 那样像在盯着人家的痛处。",
-    "",
-    "★ 上面这份是**背景知识**，不是你们聊天的内容。",
-    `  如果${person}问「我们上次聊到哪了」「我刚说什么了」这类关于对话本身的问题，`,
-    "  要凭**你们实际说过的话**回答（就在下面的对话记录里），",
-    "  不要从这份清单里挑一条 —— 那会答非所问。",
   ];
+  if (timeRange) {
+    blocks.push(
+      "",
+      "★ 上面这些是按时间范围从长期记忆里查出来的事件，不是当前聊天窗口。",
+      `  ${person}问的就是这个时间段；只要上面有相关内容，就按时间顺序概括，不要说“不记得/一片空”。`,
+      "  没有出现的细节不要编。",
+    );
+  } else {
+    blocks.push(
+      "",
+      "★ 上面这份是**背景知识**，不是你们聊天的内容。",
+      `  如果${person}问「我们上次聊到哪了」「我刚说什么了」这类关于对话本身的问题，`,
+      "  要凭**你们实际说过的话**回答（就在下面的对话记录里），",
+      "  不要从这份清单里挑一条 —— 那会答非所问。",
+    );
+  }
 
   if (conflicts.length > 0) {
     blocks.push(
@@ -392,6 +411,8 @@ export interface PromptContext {
   memoryQuery?: string;
   /** 规划器选定的来源白名单；缺省为 personal + browse 全开。 */
   memorySources?: readonly string[];
+  /** 直接召回条数；时间范围问题会放大，避免只看到最相似的 12 条。 */
+  memoryLimit?: number;
   now: Date;
   /** 当前句子里解析出的时间窗口，用于限制召回（epoch 秒，[from,to)） */
   memoryCreatedFrom?: number;
@@ -527,7 +548,8 @@ export function buildContextPrompt(context: PromptContext): string {
   const browseSources = allSources.filter((source) => source === "browse");
   const personalOptions = { ...recallOptions, sources: personalSources };
   // 组装只读候选；同一过滤域也传给关联查询，不能从邻居绕过来源/作用域限制。
-  let facts = personalSources.length > 0 ? memory.retrieve(memoryQuery, 12, now, personalOptions) : [];
+  let facts = personalSources.length > 0
+    ? memory.retrieve(memoryQuery, context.memoryLimit ?? 12, now, personalOptions) : [];
   // ★ 当前话题是第二个检索线索：当前这句话优先，话题带出来的补充在后面。
   const topic = context.chatState ? activeTopic(context.chatState) : null;
   const topicQuery = context.chatState ? activeTopicQuery(context.chatState) : "";
@@ -584,7 +606,8 @@ export function buildContextPrompt(context: PromptContext): string {
     );
   }
 
-  blocks.push(buildMemoryBlock(facts, conflicts, now, hints, related, person));
+  const hasTimeRange = context.memoryCreatedFrom !== undefined || context.memoryCreatedTo !== undefined;
+  blocks.push(buildMemoryBlock(facts, conflicts, now, hints, related, person, hasTimeRange));
 
   const browseBlock = buildBrowseBlock(browseFacts, now, person);
   if (browseBlock) {

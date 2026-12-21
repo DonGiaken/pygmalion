@@ -121,6 +121,8 @@ import type { Affect } from "./types.ts";
  *   窗口从聊天库按 conversationId 读取，每轮裁剪，恒定不变。2026-12 起扩到 24 轮。
  */
 const CONTEXT_WINDOW_ROUNDS = 24;
+/** 有时间范围的问题（“上上周我干了啥”）要看到足够多事件，而不是只取最相近的 12 条。 */
+const TIME_RANGE_MEMORY_LIMIT = 100;
 
 /**
  * 把对话窗口裁剪到最近 maxRounds 轮（以 user 消息为界）。
@@ -864,8 +866,10 @@ export class Session {
     const browseOptions = { ...baseOptions, sources: browseSources };
     if (personalSources.length > 0) await this.memory.prepareRetrieval(memoryQuery, personalOptions);
     if (browseSources.length > 0) await this.memory.prepareRetrieval(memoryQuery, browseOptions);
+    const memoryLimit = plan.createdFrom !== undefined || plan.createdTo !== undefined
+      ? TIME_RANGE_MEMORY_LIMIT : 12;
     const personal = personalSources.length > 0
-      ? this.memory.retrieve(memoryQuery, 12, now, personalOptions) : [];
+      ? this.memory.retrieve(memoryQuery, memoryLimit, now, personalOptions) : [];
     const browse = browseSources.length > 0
       ? this.memory.retrieve(memoryQuery, 4, now, browseOptions) : [];
     const directIds = [...new Set([...personal, ...browse].map((fact) => fact.id))];
@@ -1629,6 +1633,8 @@ export class Session {
       query: userText,
       memoryQuery,
       memorySources: plan.sources,
+      memoryLimit: plan.createdFrom !== undefined || plan.createdTo !== undefined
+        ? TIME_RANGE_MEMORY_LIMIT : 12,
       now,
       ...(plan.createdFrom === undefined ? {} : { memoryCreatedFrom: plan.createdFrom }),
       ...(plan.createdTo === undefined ? {} : { memoryCreatedTo: plan.createdTo }),
