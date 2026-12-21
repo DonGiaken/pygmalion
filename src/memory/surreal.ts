@@ -46,6 +46,8 @@ interface SurrealQueryTrace {
   index?: number;
   total?: number;
   revision?: number;
+  /** 写入内容的首段文字，便于调试；不写向量或完整 data 对象。 */
+  textPreview?: string;
 }
 
 /** Count rows in the first statement result of a SurrealDB query. */
@@ -159,8 +161,12 @@ async function commitChanges(db: Surreal, storeId: string, input: MemoryCommit):
           { sid: storeId, id: change.id }).requestTimeout(QUERY_TIMEOUT_MS).collect(),
       );
     } else {
+      const textPreview = isObject(change.data) && typeof change.data["text"] === "string"
+        ? change.data["text"].slice(0, 120)
+        : undefined;
       await tracedQuery(
-        { op: "write", stage: "commit", storeId, table, sourceId: change.id, action: "upsert", index, total },
+        { op: "write", stage: "commit", storeId, table, sourceId: change.id, action: "upsert", index, total,
+          ...(textPreview === undefined ? {} : { textPreview }) },
         () => db.query(
           `UPSERT ${table} CONTENT { storeId: $sid, sourceId: $id, data: $data } WHERE storeId = $sid AND sourceId = $id;`,
           { sid: storeId, id: change.id, data: change.data }).requestTimeout(QUERY_TIMEOUT_MS).collect(),
