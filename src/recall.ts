@@ -9,7 +9,7 @@
 
 import type { MemoryStore } from "./memory.ts";
 import type { LlmConfig, ToolDef } from "./llm.ts";
-import { planMemoryQuery, type MemoryQueryPlan } from "./memory-planner.ts";
+import { planMemoryQuery, type MemoryQueryPlan, type PlannerMessage } from "./memory-planner.ts";
 
 /** 纯安全边界；一次 recall 最多返回多少条语义最相近的原文。 */
 const RECALL_LIMIT = 12;
@@ -61,13 +61,14 @@ export async function runRecall(
   now: Date = new Date(),
   beforeAt?: number,
   llm?: LlmConfig,
+  history: readonly PlannerMessage[] = [],
 ): Promise<{ hits: RecallHit[]; text: string; vague: boolean }> {
   const q = query.trim();
   if (!q) {
     return { hits: [], text: "（你没给出要查的内容）", vague: false };
   }
   const plan: MemoryQueryPlan = llm
-    ? await planMemoryQuery(q, now, llm)
+    ? await planMemoryQuery(q, now, llm, history)
     : { query: q, sources: ["user", "inference", "browse"] };
   const searchQuery = plan.query;
 

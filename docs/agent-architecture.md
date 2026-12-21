@@ -82,7 +82,7 @@ messages = [
 
 每条真实到达的用户消息和每条实际发送的助手消息，都会立即以该消息为线索查询并写回相关记忆的激活；不再要求回复成功或非空。
 
-用户消息的召回前还有一次独立的查询规划请求（`src/memory-planner.ts`）：模型只把问题翻译成 `query`、`createdFrom/createdTo`、`sources` 结构化条件；代码校验并由固定参数化 SurrealQL 执行，模型不生成 SQL。
+用户消息的召回前还有一次独立的查询规划请求（`src/memory-planner.ts`）：输入是当前问题 + 最近 6 条对话消息，模型只把它们翻译成 `query`、`createdFrom/createdTo`、`sources` 结构化条件；代码校验并由固定参数化 SurrealQL 执行，模型不生成 SQL。“再想想呢”这类省略句据此恢复上一轮问题。
 
 ## 5. 回归守卫
 

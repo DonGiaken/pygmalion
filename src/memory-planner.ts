@@ -27,6 +27,10 @@ export interface MemoryQueryPlan {
   sources: MemorySource[];
   reason?: string;
 }
+export interface PlannerMessage {
+  role: "user" | "assistant" | "system" | string;
+  content: string;
+}
 
 function sourceList(value: unknown): MemorySource[] {
   if (!Array.isArray(value)) return [...DEFAULT_MEMORY_SOURCES];
@@ -67,13 +71,34 @@ export function coerceMemoryQueryPlan(raw: unknown, fallbackText: string): Memor
   };
 }
 
+function calendarFor(
+  question: string,
+  planQuery: string,
+  recentMessages: readonly PlannerMessage[],
+  now: Date,
+) {
+  const direct = relativeTimeRange(question, now) ?? relativeTimeRange(planQuery, now);
+  if (direct) return direct;
+  // Ellipsis ("再想想呢") may only carry the time phrase in the previous user
+  // turn. Use the most recent user turn, never the assistant's answer.
+  for (let index = recentMessages.length - 1; index >= 0; index--) {
+    const message = recentMessages[index];
+    if (message?.role !== "user") continue;
+    const range = relativeTimeRange(message.content, now);
+    if (range) return range;
+  }
+  return null;
+}
+
 export async function planMemoryQuery(
   question: string,
   now: Date,
   llm: LlmConfig,
+  recentMessages: readonly PlannerMessage[] = [],
 ): Promise<MemoryQueryPlan> {
   const fallback: MemoryQueryPlan = { query: question, sources: [...DEFAULT_MEMORY_SOURCES] };
   try {
+    const context = recentMessages.slice(-6);
     const raw = await chat(llm, [
       { role: "system", content: plannerPrompt },
       {
@@ -82,6 +107,7 @@ export async function planMemoryQuery(
           now: now.toISOString(),
           timezone: "UTC+8",
           question,
+          recentMessages: context,
         }),
       },
     ], { temperature: 0 });
@@ -91,7 +117,7 @@ export async function planMemoryQuery(
     // Calendar arithmetic is deterministic; an LLM date can be wrong even when
     // its intent translation is right. This only overrides dates, not the query.
     const modelReason = plan.reason;
-    const calendar = relativeTimeRange(question, now);
+    const calendar = calendarFor(question, plan.query, context, now);
     if (calendar) {
       plan.createdFrom = calendar.from;
       plan.createdTo = calendar.to;
@@ -108,6 +134,7 @@ export async function planMemoryQuery(
       sources: plan.sources,
       reason: plan.reason ?? null,
       modelReason: modelReason ?? null,
+      recentMessages: context,
     });
     return plan;
   } catch (error) {

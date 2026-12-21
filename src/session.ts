@@ -18,7 +18,7 @@ import { basename, join } from "node:path";
 
 import { replyDelayMs } from "./timing.ts";
 import { chatlogPath, isTestMode } from "./paths.ts";
-import { DEFAULT_MEMORY_SOURCES, planMemoryQuery, type MemoryQueryPlan } from "./memory-planner.ts";
+import { DEFAULT_MEMORY_SOURCES, planMemoryQuery, type MemoryQueryPlan, type PlannerMessage } from "./memory-planner.ts";
 import { RECALL_TOOL, runRecall } from "./recall.ts";
 import { SEARCH_TOOL, TIME_TOOL, runSearch, runTime } from "./tools.ts";
 import { ChatLog, type Message } from "./chatlog/index.ts";
@@ -823,6 +823,13 @@ export class Session {
    * 人类问题 -> 检索条件。一次独立 LLM 请求；结果按 messageId 复用。
    * 规划器只返回白名单条件，不返回 SQL；失败时退回原句语义检索并记录错误。
    */
+  private planningHistory(): PlannerMessage[] {
+    return this.messages
+      .slice(-6)
+      .map((message) => ({ role: message.role, content: messageText(message).slice(0, 1000) }))
+      .filter((message) => message.content.trim().length > 0);
+  }
+
   private async planForMessage(input: ChatMemoryInput): Promise<MemoryQueryPlan> {
     const cached = this.memoryPlans.get(input.id);
     if (cached) return cached;
@@ -830,7 +837,12 @@ export class Session {
     if (input.role !== "user" || isTestMode()) {
       plan = { query: input.text, sources: [...DEFAULT_MEMORY_SOURCES] };
     } else {
-      plan = await planMemoryQuery(input.text, new Date(input.createdAt), this.llm);
+      plan = await planMemoryQuery(
+        input.text,
+        new Date(input.createdAt),
+        this.llm,
+        this.planningHistory(),
+      );
     }
     this.memoryPlans.set(input.id, plan);
     while (this.memoryPlans.size > 32) {
@@ -1445,6 +1457,7 @@ export class Session {
               this.clock(),
               recallBeforeAt,
               this.llm,
+              this.planningHistory(),
             );
             text = recalled.text;
             traceEvent("recall-tool", {
