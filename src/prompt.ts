@@ -388,7 +388,12 @@ export interface PromptContext {
   affect: Affect;
   /** 当前用户输入，用于检索 */
   query: string;
+  /** 确定性改写后的检索线索；缺省时用 query。只影响召回，不改变用户原话。 */
+  memoryQuery?: string;
   now: Date;
+  /** 当前句子里解析出的时间窗口，用于限制召回（epoch 秒，[from,to)） */
+  memoryCreatedFrom?: number;
+  memoryCreatedTo?: number;
   /** 是否是主动搭话（她先开口） */
   proactive?: boolean;
   /** 本轮的表达倾向（由 src/expression.ts 采样） */
@@ -506,15 +511,18 @@ export function nowLine(now: Date): string {
 
 export function buildContextPrompt(context: PromptContext): string {
   const { persona, memory, affect, query, now } = context;
+  const memoryQuery = context.memoryQuery ?? query;
   const person = context.contactName ?? "他";
 
   const recallOptions = {
     scopeId: context.scopeId ?? `${context.personaId}:local`,
     includeLegacy: context.includeLegacyMemory === true,
+    ...(context.memoryCreatedFrom === undefined ? {} : { createdFrom: context.memoryCreatedFrom }),
+    ...(context.memoryCreatedTo === undefined ? {} : { createdTo: context.memoryCreatedTo }),
   };
   const personalOptions = { ...recallOptions, sources: ["user", "inference"] };
   // 组装只读候选；同一过滤域也传给关联查询，不能从邻居绕过来源/作用域限制。
-  let facts = memory.retrieve(query, 12, now, personalOptions);
+  let facts = memory.retrieve(memoryQuery, 12, now, personalOptions);
   // ★ 当前话题是第二个检索线索：当前这句话优先，话题带出来的补充在后面。
   const topic = context.chatState ? activeTopic(context.chatState) : null;
   const topicQuery = context.chatState ? activeTopicQuery(context.chatState) : "";
@@ -532,7 +540,7 @@ export function buildContextPrompt(context: PromptContext): string {
     addFacts(memory.getByIds(topic.sourceMemoryIds.slice(0, 3), personalOptions), 18);
   }
   // ★ 浏览见闻单独召回（低置信度、独立分组渲染），不与用户记忆抢名额
-  const browseFacts = memory.retrieve(query, 4, now, { ...recallOptions, sources: ["browse"] });
+  const browseFacts = memory.retrieve(memoryQuery, 4, now, { ...recallOptions, sources: ["browse"] });
   // ★ 主动搭话时打散顺序：列表顺序就是权重，固定顺序会让她每次都挑同一条说
   //   （实测 6 次里 4 次都在问同一个话题）
   if (context.proactive && facts.length > 1) {
