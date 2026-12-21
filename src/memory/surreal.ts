@@ -8,8 +8,10 @@
  * `data`. Domain records stay { table, id, data }; MemoryStore/MemoryGraph are
  * transport-independent.
  */
+import { appendFileSync, mkdirSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { Surreal, createRemoteEngines } from "surrealdb";
-import { isTestMode } from "../paths.ts";
+import { isTestMode, logsDir } from "../paths.ts";
 import { traceEvent } from "../llm.ts";
 import { errorSummary, logError, logWarn } from "../log.ts";
 import {
@@ -30,10 +32,27 @@ export class SurrealMemoryError extends Error {
 }
 function fail(code: SurrealMemoryErrorCode, message: string): never { throw new SurrealMemoryError(code, message); }
 
+const SURREAL_LOG_PATH = process.env["PYGMALION_SURREAL_LOG"] || join(logsDir(), "surreal.log");
+
+/** Always-on SurrealDB operation log; unlike LLM trace this does not need a flag file. */
+function writeSurrealLog(event: string, data: Record<string, unknown>): void {
+  try {
+    mkdirSync(dirname(SURREAL_LOG_PATH), { recursive: true });
+    appendFileSync(SURREAL_LOG_PATH, JSON.stringify({ t: new Date().toISOString(), event, data }) + "\n", "utf8");
+  } catch (error: unknown) {
+    logWarn("memory/surreal/log", error);
+  }
+}
+
+function emitSurreal(event: string, data: Record<string, unknown>): void {
+  traceEvent(event, data);
+  writeSurrealLog(event, data);
+}
+
 function reportMemoryFailure(stage: string, error: unknown): void {
   const message = errorSummary(error);
   logError(`memory/SurrealDB/${stage}`, error);
-  traceEvent("surreal-memory-error", { stage, error: message });
+  emitSurreal("surreal-memory-error", { stage, error: message });
 }
 
 interface SurrealQueryTrace {
@@ -71,13 +90,13 @@ async function tracedQuery<T>(
   try {
     const result = await run();
     const rows = rowsOf ? rowsOf(result) : undefined;
-    traceEvent("surreal-query", {
+    emitSurreal("surreal-query", {
       ...meta, ok: true, durationMs: Date.now() - startedAt,
       ...(rows === undefined ? {} : { rows }),
     });
     return result;
   } catch (error: unknown) {
-    traceEvent("surreal-query", {
+    emitSurreal("surreal-query", {
       ...meta, ok: false, durationMs: Date.now() - startedAt, error: errorSummary(error),
     });
     throw error;
@@ -230,7 +249,7 @@ export class SurrealMemoryRepository implements MemoryRepository {
               cache: "until-expiry",
             },
           });
-          traceEvent("surreal-connect", { ok: true, durationMs: Date.now() - startedAt, storeId: this.storeId });
+          emitSurreal("surreal-connect", { ok: true, durationMs: Date.now() - startedAt, storeId: this.storeId });
           stage = "schema";
           // Ensure the schema exists on a fresh namespace. Idempotent, once per connection.
           for (const table of MEMORY_TABLES) {
@@ -246,7 +265,7 @@ export class SurrealMemoryRepository implements MemoryRepository {
           this.#db = db;
           return db;
         } catch (error: unknown) {
-          traceEvent("surreal-connect", {
+          emitSurreal("surreal-connect", {
             ok: false, durationMs: Date.now() - startedAt, stage, storeId: this.storeId, error: errorSummary(error),
           });
           try { await db.close(); } catch (error) { logWarn("memory/surreal/close", error); }
@@ -265,7 +284,7 @@ export class SurrealMemoryRepository implements MemoryRepository {
    */
   async #reset(failedDb: Surreal): Promise<void> {
     if (this.#db !== failedDb) return;
-    traceEvent("surreal-connection-reset", { storeId: this.storeId, reason: "authentication-failure" });
+    emitSurreal("surreal-connection-reset", { storeId: this.storeId, reason: "authentication-failure" });
     this.#db = null;
     this.#connecting = null;
     try { await failedDb.close(); } catch (error: unknown) { logWarn("memory/surreal/close", error); }
@@ -282,7 +301,7 @@ export class SurrealMemoryRepository implements MemoryRepository {
         await this.#reset(db);
         if (attempt >= 1) throw error;
         logWarn("memory/SurrealDB/read-auth-retry", error);
-        traceEvent("surreal-auth-retry", { storeId: this.storeId, attempt, error: errorSummary(error) });
+        emitSurreal("surreal-auth-retry", { storeId: this.storeId, attempt, error: errorSummary(error) });
       }
     }
   }

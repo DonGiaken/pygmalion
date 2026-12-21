@@ -87,7 +87,8 @@ docker compose restart pygmalion
 tail -f logs/llm.log
 ```
 
-- `LLM_TRACE_LOG` 不写的话默认落在 `data/llm.trace.log`。
+- `LLM_TRACE_LOG` 不写的话默认落在 `logs/llm.trace.log`；`.env` 里设置的 `LLM_TRACE_LOG` 优先。
+- SurrealDB 的每次读写始终追加到 `logs/surreal.log`，不受 `LLM_TRACE` 开关影响。
 - 运行错误日志默认写 `logs/errors.log`（可用 `PYGMALION_ERROR_LOG` 覆盖），由 `src/log.ts` 自动创建目录和文件。
 - 日志文件在**第一次 LLM 调用后才出现**，先发一句话再 tail。
 - 关掉：把 `LLM_TRACE` 删掉或改成 `0`，再 `docker compose restart`。

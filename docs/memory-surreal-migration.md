@@ -160,7 +160,7 @@ LIMIT 20;
    寒暄、问题、低价值细节不再由模型决定是否保留。
 2. 再让模型给初始 `strength` 评分。强度有正数下限；低分只是较难想起，不是“不保存”。
 3. 模型失败或响应不合法时保留已保存消息和默认强度并报告降级；数据库写失败则明确报错。
-4. 之后走原有时间衰减、显式回忆强化和检索；归档不删除原始聊天。
+4. 每条消息新写入后，立即以消息文本检索并写回相关记忆激活；之后继续走时间衰减与检索。归档不删除原始聊天。
 
 用户消息是 reported，助手消息是 generated；助手消息在实际发送时记入，不把未发送草稿
 记成对话。embedding 逻辑不变（`EMBED_BASE_URL`/`EMBED_API_KEY`/`EMBED_MODEL`，含 Qwen）。
@@ -215,7 +215,7 @@ pnpm test:memory
 
 ### 6.1 SurrealDB 读写调试 trace
 
-`touch data/llm.trace.flag` 后，每次 SurrealDB 查询都会追加一行 `event=surreal-query`：
+每次 SurrealDB 查询都会追加到 `logs/surreal.log`（无需开关）；同时若 trace 开启，也会写入 `logs/llm.trace.log` 的 `event=surreal-query`。事件形如：
 
 ```json
 {"event":"surreal-query","data":{"op":"read","stage":"revision","table":"pyg_memory_v1_owner","action":"select","ok":true,"durationMs":5,"rows":1}}
@@ -224,15 +224,15 @@ pnpm test:memory
 
 - `op`：`read` / `write` / `schema`
 - `stage`：`load`（完整快照）/ `revision`（轻量检查）/ `commit` / `schema`
-- 失败时 `ok:false` 带 `error`，同时仍写 `data/errors.log` 的 `memory/SurrealDB/*`
+- 失败时 `ok:false` 带 `error`，同时仍写 `logs/errors.log` 的 `memory/SurrealDB/*`
 - 连接、认证重建分别记 `surreal-connect` / `surreal-connection-reset` / `surreal-auth-retry`
 - 记忆检索结果另外记 `memory-retrieved`；`recall` 工具记 `recall-tool`
 
 查看：
 
 ```bash
-tail -f data/llm.trace.log | grep --line-buffered '"event":"surreal-query"'
-tail -f data/errors.log | grep --line-buffered 'memory/SurrealDB'
+tail -f logs/surreal.log
+tail -f logs/errors.log | grep --line-buffered 'memory/SurrealDB'
 ```
 
-看完 `rm data/llm.trace.flag` 即可关闭，不用重启服务。
+`logs/llm.trace.log` 仍由 `logs/llm.trace.flag` 控制（旧的 `data/llm.trace.flag` 也兼容）；`logs/surreal.log` 始终写。

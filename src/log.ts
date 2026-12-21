@@ -1,10 +1,10 @@
 /**
  * 统一错误日志：任何被捕获、降级、忽略的错误都必须留痕。
  *
- * - `logError`：真实失败，写 data/errors.log 并打到 stderr。
+ * - `logError`：真实失败，写 logs/errors.log 并打到 stderr。
  * - `logWarn`：可恢复/预期的降级，同样写 errors.log（级别 warn），并打到 stderr。
  *
- * 生产环境用 PYGMALION_ERROR_LOG 覆盖路径；默认 <数据根>/errors.log。
+ * 生产环境用 PYGMALION_ERROR_LOG 覆盖路径；默认 logs/errors.log。
  * 写入失败本身再打 stderr，不递归写文件。
  */
 import { appendFileSync, mkdirSync } from "node:fs";

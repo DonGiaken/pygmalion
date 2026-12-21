@@ -106,7 +106,7 @@ export interface LlmConfig {
 import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 
-import { dataRoot } from "./paths.ts";
+import { dataRoot, logsDir } from "./paths.ts";
 import { logWarn } from "./log.ts";
 
 /**
@@ -151,12 +151,14 @@ function pickEnv(key: string): string {
 const traceByEnv = ["1", "on", "true"].includes(pickEnv("LLM_TRACE").toLowerCase());
 
 /**
- * 日志路径：LLM_TRACE_LOG（进程环境 > .env）> 默认 data/llm.trace.log。
+ * 日志路径：LLM_TRACE_LOG（进程环境 > .env）> 默认 logs/llm.trace.log。
+ * 旧的 data/llm.trace.flag 仍然兼容，避免升级后开关失效。
  */
 export const TRACE_LOG_PATH =
-  pickEnv("LLM_TRACE_LOG") || join(dataRoot(), "llm.trace.log");
+  pickEnv("LLM_TRACE_LOG") || join(logsDir(), "llm.trace.log");
 export const TRACE_FLAG_PATH =
-  pickEnv("LLM_TRACE_FLAG") || join(dataRoot(), "llm.trace.flag");
+  pickEnv("LLM_TRACE_FLAG") || join(logsDir(), "llm.trace.flag");
+const LEGACY_TRACE_FLAG_PATH = pickEnv("LLM_TRACE_FLAG") ? null : join(dataRoot(), "llm.trace.flag");
 
 let traceSeq = 0;
 let traceWarned = false;
@@ -165,7 +167,8 @@ let traceWarned = false;
 function traceOn(): boolean {
   if (traceByEnv) return true;
   try {
-    return existsSync(TRACE_FLAG_PATH);
+    return existsSync(TRACE_FLAG_PATH) ||
+      (LEGACY_TRACE_FLAG_PATH !== null && existsSync(LEGACY_TRACE_FLAG_PATH));
   } catch (error) {
     logWarn("llm/traceFlag", error);
     return false;

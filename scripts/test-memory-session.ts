@@ -104,8 +104,12 @@ try {
       async prepareQuery() {},
       get facts() { return [direct, hint, related, browse]; },
       async recordActivation(activation: MemoryActivation) {
-        state.activations.push(activation);
-        return activation.ids.length;
+        const seen = new Set(state.activations.flatMap((item) =>
+          item.ids.map((id) => `${item.turnId}\u0000${id}`)));
+        const ids = activation.ids.filter((id) => !seen.has(`${activation.turnId}\u0000${id}`));
+        if (ids.length === 0) return 0;
+        state.activations.push({ ...activation, ids });
+        return ids.length;
       },
       async addConversationMessage(input: { text: string; rawText: string; role: "user" | "assistant" }, context: MemoryWriteContext) {
         const old = state.writes.find((write) => write.context.evidence.id === context.evidence.id);
@@ -339,6 +343,9 @@ try {
   assert.equal(flushed, false);
   success.release();
   await pending;
+  assert.equal(success.state.activations.length, 4, "助手实际发送也触发检索并激活相关记忆");
+  assert.notEqual(success.state.activations[2]!.turnId, success.state.activations[0]!.turnId,
+    "助手消息使用自己的回合身份");
   const sharedWrite = success.state.writes[1]!;
   assert.equal(sharedWrite.facts[0]!.source, "inference");
   assert.equal(sharedWrite.context.evidence.source, "agent");
@@ -393,12 +400,12 @@ try {
     const test = makeSession(options);
     if ("fails" in options) await assert.rejects(test.session.respond("小林换工作"), /mock generation failure/);
     else assert.deepEqual(await test.session.respond("小林换工作"), []);
-    assert.equal(test.state.activations.length, 0);
+    assert.equal(test.state.activations.length, 2, "用户消息到达即查询并激活相关记忆");
     assert.ok(test.state.flushes >= 1, "本轮开始必须等待已排队的持久化");
     await test.session.flush();
     assert.equal(test.state.writes.length, 1);
   }
-  console.log("✓ 沉默、空回复、生成失败均不强化、不抽取空回复");
+  console.log("✓ 沉默、空回复、生成失败不取消用户消息到达时的记忆强化，也不抽取空回复");
 
   const chatStateUpdate = {
     topics: [{

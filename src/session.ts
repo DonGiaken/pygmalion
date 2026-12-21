@@ -798,7 +798,7 @@ export class Session {
     };
   }
 
-  private async rememberInput(input: ChatMemoryInput): Promise<void> {
+  private async rememberInput(input: ChatMemoryInput, touchRelated = true): Promise<boolean> {
     await this.ready();
     await this.memory.refresh();
     const result = await rememberChatMessage(this.memory, this.extractor, input);
@@ -808,6 +808,42 @@ export class Session {
       if (result.moodDelta !== 0) this.affect = applyMoodDelta(this.affect, result.moodDelta);
       this.save();
     }
+    // 每条新消息写完原文和初始强度后，都以此句为线索查询并激活相关记忆。
+    // 不等回复成功、不等模型是否选用；这是消息到达/真正发出时的固定动作。
+    if (result.created && touchRelated) await this.retrieveAndActivateForMessage(input);
+    return result.created;
+  }
+
+  /**
+   * 每条真实到达/发出的消息都做一次相关记忆检索并写回激活。
+   * 消息原文已经入账；这里只负责“以此句为线索查询并增强/修改相关记忆”。
+   * 用户消息的主检索在提示词组装时执行；这里用于助手消息（实际发送后）
+   * 以及不走提示词的纯时间快捷路径。
+   */
+  private async retrieveAndActivateForMessage(input: ChatMemoryInput): Promise<void> {
+    const text = input.text.trim();
+    if (!text) return;
+    const now = new Date(input.createdAt);
+    const scopeId = `${input.observerId}:${input.conversationId}`;
+    const baseOptions = { scopeId, includeLegacy: this.includeLegacyMemory };
+    const personalOptions = { ...baseOptions, sources: ["user", "inference"] };
+    await this.memory.prepareQuery(text);
+    const personal = this.memory.retrieve(text, 12, now, personalOptions);
+    const browse = this.memory.retrieve(text, 4, now, { ...baseOptions, sources: ["browse"] });
+    const directIds = [...new Set([...personal, ...browse].map((fact) => fact.id))];
+    const hints = this.memory.associationsOf(personal.map((fact) => fact.id), personalOptions);
+    const related = this.memory.spread(personal.map((fact) => fact.id), now, personalOptions);
+    const associatedIds = [...new Set([
+      ...personal.flatMap((fact) => (hints.get(fact.id) ?? []).map((hint) => hint.id)),
+      ...related.map((fact) => fact.id),
+    ])].filter((id) => !directIds.includes(id));
+    const turnId = conversationMemoryContext(input).episodeId;
+    await this.memory.recordActivation({
+      turnId, now, scopeId, includeLegacy: this.includeLegacyMemory, ids: directIds, mode: "attended",
+    });
+    await this.memory.recordActivation({
+      turnId, now, scopeId, includeLegacy: this.includeLegacyMemory, ids: associatedIds, mode: "associated",
+    });
   }
 
   /** 这轮真正出现在提示词里的语义事实（不把原文消息和浏览见闻当"已回想的事实"）。 */
@@ -925,10 +961,16 @@ export class Session {
   rememberLoggedMessage(message: Message): void {
     if (message.conversationId !== this.chatlogConversationId) throw new Error("Chat message conversation mismatch");
     const role = message.senderId === this.selfParticipantId ? "assistant" : "user";
-    this.trackTask(this.rememberInput({
+    const input: ChatMemoryInput = {
       id: message.id, conversationId: message.conversationId, senderId: message.senderId,
       observerId: this.personaId, role, text: message.content, createdAt: message.createdAt,
-    }), { task: "remember-message", messageId: message.id, role });
+    };
+    // Image chat messages store only an upload path; the caption-based touch happens
+    // in respondTurn once vision has produced the caption.
+    this.trackTask(
+      this.rememberInput(input, message.type !== "image"),
+      { task: "remember-message", messageId: message.id, role },
+    );
   }
 
   private trackTask(task: Promise<unknown>, context: Record<string, unknown> = {}): void {
@@ -1237,11 +1279,14 @@ export class Session {
     this.affect = applyAgentTurn(this.affect, new Date(at));
     this.save();
     if (message) this.rememberLoggedMessage(message);
-    else this.trackTask(this.rememberInput({
-      id: id ?? randomUUID(), conversationId: this.chatlogConversationId ?? "local",
-      senderId: this.selfParticipantId ?? this.personaId, observerId: this.personaId,
-      role: "assistant", text, createdAt: at,
-    }), { task: "remember-message", messageId: id ?? null, role: "assistant" });
+    else {
+      const input: ChatMemoryInput = {
+        id: id ?? randomUUID(), conversationId: this.chatlogConversationId ?? "local",
+        senderId: this.selfParticipantId ?? this.personaId, observerId: this.personaId,
+        role: "assistant", text, createdAt: at,
+      };
+      this.trackTask(this.rememberInput(input), { task: "remember-message", messageId: input.id, role: "assistant" });
+    }
   }
 
   /**
@@ -1425,6 +1470,11 @@ export class Session {
     // Persist every arrival before shortcuts, silence, or reply generation. extractInput
     // affects image processing only; the durable raw message is never filtered by it.
     await this.rememberInput(memoryInput);
+    // Web image messages are ingested with only an upload path; once vision has
+    // produced the caption, use that caption as the cue for related-memory activation.
+    if (images.length > 0 && memoryInput.text !== userText) {
+      await this.retrieveAndActivateForMessage({ ...memoryInput, text: userText });
+    }
 
     // ★ 纯时间问题：代码直接答，不走模型。
     //   实测 deepseek-flash 在这个复杂提示词里抄不对注入的时间戳
@@ -1539,6 +1589,10 @@ export class Session {
     // ★ 三段式（docs/agent-architecture.md）：设定 / 本轮资料 / 纯对话，分开传
     const identityBlock = buildIdentityPrompt(promptContext);
     const contextBlock = buildContextPrompt(promptContext);
+
+    // 提示词检索到的记忆也立即写回激活；与消息到达时的检索按同一 turnId
+    // 去重，沉默、空回复或生成失败不再撤回已发生的强化。
+    await this.activateMemory(memorySelection, turnId, now, scopeId);
 
     // ★ 事实提炼排在回想之后：contextBlock 已经拿到本轮要注入的旧记忆，
     //   提炼随后在后台写入，不会挤进这一轮的回忆。
@@ -1674,9 +1728,6 @@ export class Session {
       }));
       return [];
     }
-    // 长度重试只复用同一份 selection / turnId，最终非空回复才提交一次。
-    await this.activateMemory(memorySelection, turnId, now, scopeId);
-
     // Replies may still be cancelled/partially delivered. Only logAgentMessage adds
     // actual assistant utterances to the chatlog, context and generated episodic memory.
 
