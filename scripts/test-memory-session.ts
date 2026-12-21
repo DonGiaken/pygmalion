@@ -23,7 +23,6 @@ const overrides = {
   PYGMALION_NOW: "2026-01-01T07:00:00Z",
   PYGMALION_FORCE_CHARS: "20",
   LLM_TRACE: "0",
-  LLM_TRACE_FLAG: join(fixtureRoot, "no-trace"),
 };
 const oldEnv = new Map(Object.keys(overrides).map((key) => [key, process.env[key]]));
 Object.assign(process.env, overrides);

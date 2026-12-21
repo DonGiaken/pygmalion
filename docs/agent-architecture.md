@@ -50,8 +50,8 @@ messages = [
 | 设定块 | `prompts/expression.md` + `<persona>/persona.md` + `memory/self_narrative.md` → [src/prompt.ts](../src/prompt.ts) `buildIdentityPrompt()` |
 | 本轮资料块 | 记忆检索 + 状态 + 当前聊天状态/话题种子 + 倾向 + 余念 + 见闻 + 时间 → `buildContextPrompt()` |
 | 纯对话流 | `Session.messages`（只含 user/assistant 真实对话，见 [src/session.ts](../src/session.ts)） |
-| 抓包验证 | 开抓包 `touch logs/llm.trace.flag` → `tail -f logs/llm.trace.log`，`req/chat-main` 里应看到恰好两个 system 消息 + 纯对话；关掉 `rm logs/llm.trace.flag`（不用重启服务） |
-| SurrealDB 操作 | 每次都写 `logs/surreal.log`（无需开关）；失败同时写 `logs/errors.log` |
+| 抓包验证 | `.env` 设 `LLM_TRACE=1` 并重启 → `tail -f logs/trace.log`，`req/chat-main` 里应看到恰好两个 system 消息 + 纯对话 |
+| SurrealDB 操作 | 同一个开关，同样写 `logs/trace.log`；失败同时写 `logs/errors.log` |
 
 同一条 trace 里还会记录本轮记忆检索结果：`event=memory-retrieved` 带查询、`scopeId`、直接命中和联想命中的文本；`recall` 工具的结果记为 `event=recall-tool`。
 

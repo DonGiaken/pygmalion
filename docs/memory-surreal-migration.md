@@ -215,7 +215,7 @@ pnpm test:memory
 
 ### 6.1 SurrealDB 读写调试 trace
 
-每次 SurrealDB 查询都会追加到 `logs/surreal.log`（无需开关）；同时若 trace 开启，也会写入 `logs/llm.trace.log` 的 `event=surreal-query`。事件形如：
+在 `.env` 设 `LLM_TRACE=1` 并重启后，每次 SurrealDB 查询都会追加到 `logs/trace.log` 的 `event=surreal-query`（与 LLM、记忆事件同一个文件、同一个开关）。事件形如：
 
 ```json
 {"event":"surreal-query","data":{"op":"read","stage":"revision","table":"pyg_memory_v1_owner","action":"select","ok":true,"durationMs":5,"rows":1}}
@@ -231,8 +231,8 @@ pnpm test:memory
 查看：
 
 ```bash
-tail -f logs/surreal.log
+tail -f logs/trace.log | grep --line-buffered '"event":"surreal-query"'
 tail -f logs/errors.log | grep --line-buffered 'memory/SurrealDB'
 ```
 
-`logs/llm.trace.log` 仍由 `logs/llm.trace.flag` 控制（旧的 `data/llm.trace.flag` 也兼容）；`logs/surreal.log` 始终写。
+唯一开关是 `LLM_TRACE=1`；错误日志 `logs/errors.log` 不依赖开关。

@@ -8,10 +8,8 @@
  * `data`. Domain records stay { table, id, data }; MemoryStore/MemoryGraph are
  * transport-independent.
  */
-import { appendFileSync, mkdirSync } from "node:fs";
-import { dirname, join } from "node:path";
 import { Surreal, createRemoteEngines } from "surrealdb";
-import { isTestMode, logsDir } from "../paths.ts";
+import { isTestMode } from "../paths.ts";
 import { traceEvent } from "../llm.ts";
 import { errorSummary, logError, logWarn } from "../log.ts";
 import {
@@ -32,21 +30,9 @@ export class SurrealMemoryError extends Error {
 }
 function fail(code: SurrealMemoryErrorCode, message: string): never { throw new SurrealMemoryError(code, message); }
 
-const SURREAL_LOG_PATH = process.env["PYGMALION_SURREAL_LOG"] || join(logsDir(), "surreal.log");
-
-/** Always-on SurrealDB operation log; unlike LLM trace this does not need a flag file. */
-function writeSurrealLog(event: string, data: Record<string, unknown>): void {
-  try {
-    mkdirSync(dirname(SURREAL_LOG_PATH), { recursive: true });
-    appendFileSync(SURREAL_LOG_PATH, JSON.stringify({ t: new Date().toISOString(), event, data }) + "\n", "utf8");
-  } catch (error: unknown) {
-    logWarn("memory/surreal/log", error);
-  }
-}
-
+/** 统一走同一条 trace：由 LLM_TRACE 开关控制，写入 logs/trace.log。 */
 function emitSurreal(event: string, data: Record<string, unknown>): void {
   traceEvent(event, data);
-  writeSurrealLog(event, data);
 }
 
 function reportMemoryFailure(stage: string, error: unknown): void {

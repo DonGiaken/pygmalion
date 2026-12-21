@@ -83,11 +83,8 @@ export interface LlmConfig {
 // ---------------------------------------------------------------- 请求抓包
 
 /**
- * 抓包开关。两种开启方式：
- *
- *   1) 启动时 `LLM_TRACE=1`（常开）
- *   2) **运行时**创建一个标志文件（见 TRACE_FLAG_PATH），
- *      存在就抓、删掉就停 —— 不用重启服务。
+ * 抓包开关。唯一开关：`.env` 或进程环境 `LLM_TRACE=1`（改后重启生效）。
+ * 所有 trace 统一写到 `logs/trace.log`。
  *
  * 一行一个 JSON 事件，可以直接 `tail -f` 实时看：
  *   {"t":时间,"event":"req", "kind":"chat-main", "url":…, "model":…, "messages":[…完整对话…]}
@@ -106,7 +103,7 @@ export interface LlmConfig {
 import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 
-import { dataRoot, logsDir } from "./paths.ts";
+import { logsDir } from "./paths.ts";
 import { logWarn } from "./log.ts";
 
 /**
@@ -115,7 +112,7 @@ import { logWarn } from "./log.ts";
  * ★ 为什么要读文件而不是只读 process.env：
  *   环境变量是容器**创建时**注入的，改 .env 还要重建容器。
  *   .env 已经以只读方式挂进容器（/app/.env），启动时直接读它，
- *   改 LLM_TRACE / LLM_TRACE_LOG 只要 docker compose restart，不用 rebuild。
+ *   改 LLM_TRACE 只要 docker compose restart，不用 rebuild。
  */
 function readEnvFile(path: string): Record<string, string> {
   const out: Record<string, string> = {};
@@ -147,32 +144,17 @@ function pickEnv(key: string): string {
   return process.env[key] ?? fileEnv[key] ?? "";
 }
 
-/** 启动时就看一眼的常开开关：优先进程环境，其次挂载的 .env */
+/** 唯一开关：优先进程环境，其次挂载的 .env */
 const traceByEnv = ["1", "on", "true"].includes(pickEnv("LLM_TRACE").toLowerCase());
 
-/**
- * 日志路径：LLM_TRACE_LOG（进程环境 > .env）> 默认 logs/llm.trace.log。
- * 旧的 data/llm.trace.flag 仍然兼容，避免升级后开关失效。
- */
-export const TRACE_LOG_PATH =
-  pickEnv("LLM_TRACE_LOG") || join(logsDir(), "llm.trace.log");
-export const TRACE_FLAG_PATH =
-  pickEnv("LLM_TRACE_FLAG") || join(logsDir(), "llm.trace.flag");
-const LEGACY_TRACE_FLAG_PATH = pickEnv("LLM_TRACE_FLAG") ? null : join(dataRoot(), "llm.trace.flag");
+/** 唯一 trace 文件，所有 LLM / 记忆 / SurrealDB 事件都写这里。 */
+export const TRACE_LOG_PATH = join(logsDir(), "trace.log");
 
 let traceSeq = 0;
 let traceWarned = false;
 
-/** 每次都现查：标志文件存在就算开，删掉就停（不用重启） */
 function traceOn(): boolean {
-  if (traceByEnv) return true;
-  try {
-    return existsSync(TRACE_FLAG_PATH) ||
-      (LEGACY_TRACE_FLAG_PATH !== null && existsSync(LEGACY_TRACE_FLAG_PATH));
-  } catch (error) {
-    logWarn("llm/traceFlag", error);
-    return false;
-  }
+  return traceByEnv;
 }
 
 function traceLine(entry: Record<string, unknown>): void {

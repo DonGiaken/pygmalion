@@ -590,7 +590,7 @@ export function buildContextPrompt(context: PromptContext): string {
   }
 
   // Debug trace: the exact memory candidates this user message retrieved.
-  // Written to logs/llm.trace.log when logs/llm.trace.flag exists.
+  // Written to logs/trace.log when LLM_TRACE=1.
   const associatedTrace: Array<{ id: string; kind?: string; source?: string; text: string; via: string | null }> = [];
   if (facts.length > 0) {
     const seen = new Set<string>();

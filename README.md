@@ -73,24 +73,21 @@ docker compose up -d --build
 
 ### 抓包：实时看她每次发给模型的请求
 
-`.env` 里加两行，然后重启（不用重建）：
+`.env` 里加一行，然后重启（不用重建）：
 
 ```bash
 # .env
 LLM_TRACE=1
-LLM_TRACE_LOG=/app/logs/llm.log
 
-mkdir -p logs
 docker compose restart pygmalion
 
 # 发一句话给她，然后宿主机上看
-tail -f logs/llm.log
+tail -f logs/trace.log
 ```
 
-- `LLM_TRACE_LOG` 不写的话默认落在 `logs/llm.trace.log`；`.env` 里设置的 `LLM_TRACE_LOG` 优先。
-- SurrealDB 的每次读写始终追加到 `logs/surreal.log`，不受 `LLM_TRACE` 开关影响。
-- 运行错误日志默认写 `logs/errors.log`（可用 `PYGMALION_ERROR_LOG` 覆盖），由 `src/log.ts` 自动创建目录和文件。
-- 日志文件在**第一次 LLM 调用后才出现**，先发一句话再 tail。
+- `LLM_TRACE` 是唯一调试开关；打开后所有 LLM、记忆、SurrealDB 事件统一写 `logs/trace.log`。
+- 错误日志始终写 `logs/errors.log`，不依赖开关。
+- 日志文件在**第一次事件后出现**，先发一句话再 tail。
 - 关掉：把 `LLM_TRACE` 删掉或改成 `0`，再 `docker compose restart`。
 
 每个请求 / 响应各一行，`event` 是 `req`（发出去）/ `res`（模型原文）/ `err`（报错）；
@@ -98,8 +95,6 @@ tail -f logs/llm.log
 `narrative` 自我描述重算。
 
 - **永远不含 `Authorization`**——API key 不会落盘。
-- 想常开（重启也在）：`.env` 里设 `LLM_TRACE=1`。
-- 路径可改：`LLM_TRACE_LOG` / `LLM_TRACE_FLAG`。
 
 ### 她能查时间、能联网搜索
 

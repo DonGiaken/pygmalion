@@ -103,7 +103,6 @@ async function main(): Promise<void> {
 
   // ★ LLM_TRACE 必须在 import llm.ts 之前设置（模块顶层读取开关）。
   process.env["LLM_TRACE"] = "1";
-  process.env["LLM_TRACE_LOG"] = `${DIR}/llm.log`;
   process.env["PYGMALION_NOW"] ??= "2026-11-24T15:00:00";
 
   const { readLlmConfig } = await import("../src/llm.ts");

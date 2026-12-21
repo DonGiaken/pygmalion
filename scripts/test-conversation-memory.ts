@@ -9,7 +9,7 @@ import type { MemoryCommit } from "../src/memory/repository.ts";
 
 const parent = realpathSync(tmpdir());
 const root = mkdtempSync(join(parent, "pygmalion-conversation-memory-"));
-const overrides = { PYGMALION_TEST: "1", PYGMALION_ENV_FILE: "/dev/null", LLM_TRACE: "0", LLM_TRACE_FLAG: join(root, "no-trace") };
+const overrides = { PYGMALION_TEST: "1", PYGMALION_ENV_FILE: "/dev/null", LLM_TRACE: "0" };
 const oldEnv = new Map(Object.keys(overrides).map((key) => [key, process.env[key]]));
 Object.assign(process.env, overrides);
 const oldFetch = globalThis.fetch;
