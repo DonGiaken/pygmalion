@@ -212,3 +212,27 @@ pnpm test:memory
 
 普通测试使用隔离仓储替身，不连接真实数据库；真实服务的持久化、owner 隔离和查询
 直接用上面的 `surreal sql` 验证。不要用生产库做开发测试。
+
+### 6.1 SurrealDB 读写调试 trace
+
+`touch data/llm.trace.flag` 后，每次 SurrealDB 查询都会追加一行 `event=surreal-query`：
+
+```json
+{"event":"surreal-query","data":{"op":"read","stage":"revision","table":"pyg_memory_v1_owner","action":"select","ok":true,"durationMs":5,"rows":1}}
+{"event":"surreal-query","data":{"op":"write","stage":"commit","table":"pyg_memory_v1_trace","sourceId":"...","action":"upsert","index":0,"total":4,"ok":true,"durationMs":2}}
+```
+
+- `op`：`read` / `write` / `schema`
+- `stage`：`load`（完整快照）/ `revision`（轻量检查）/ `commit` / `schema`
+- 失败时 `ok:false` 带 `error`，同时仍写 `data/errors.log` 的 `memory/SurrealDB/*`
+- 连接、认证重建分别记 `surreal-connect` / `surreal-connection-reset` / `surreal-auth-retry`
+- 记忆检索结果另外记 `memory-retrieved`；`recall` 工具记 `recall-tool`
+
+查看：
+
+```bash
+tail -f data/llm.trace.log | grep --line-buffered '"event":"surreal-query"'
+tail -f data/errors.log | grep --line-buffered 'memory/SurrealDB'
+```
+
+看完 `rm data/llm.trace.flag` 即可关闭，不用重启服务。
