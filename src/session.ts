@@ -17,9 +17,8 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 
 import { replyDelayMs } from "./timing.ts";
-import { relativeTimeRange } from "./relative-time.ts";
-import { normalizeMemoryQuery } from "./memory-query.ts";
-import { chatlogPath } from "./paths.ts";
+import { chatlogPath, isTestMode } from "./paths.ts";
+import { DEFAULT_MEMORY_SOURCES, planMemoryQuery, type MemoryQueryPlan } from "./memory-planner.ts";
 import { RECALL_TOOL, runRecall } from "./recall.ts";
 import { SEARCH_TOOL, TIME_TOOL, runSearch, runTime } from "./tools.ts";
 import { ChatLog, type Message } from "./chatlog/index.ts";
@@ -300,6 +299,8 @@ export class Session {
   private rng: () => number;
   /** 送给模型的对话上下文（内存态窗口，启动时从聊天库回灌） */
   private messages: ChatMessage[];
+  /** 同一用户消息只规划一次；到达时触发召回，组装 prompt 时复用。 */
+  private memoryPlans = new Map<string, MemoryQueryPlan>();
   private proactiveSent = false;
   private userEngaged = false;
   private userTurns = 0;
@@ -817,6 +818,28 @@ export class Session {
   }
 
   /**
+   * 人类问题 -> 检索条件。一次独立 LLM 请求；结果按 messageId 复用。
+   * 规划器只返回白名单条件，不返回 SQL；失败时退回原句语义检索并记录错误。
+   */
+  private async planForMessage(input: ChatMemoryInput): Promise<MemoryQueryPlan> {
+    const cached = this.memoryPlans.get(input.id);
+    if (cached) return cached;
+    let plan: MemoryQueryPlan;
+    if (input.role !== "user" || isTestMode()) {
+      plan = { query: input.text, sources: [...DEFAULT_MEMORY_SOURCES] };
+    } else {
+      plan = await planMemoryQuery(input.text, new Date(input.createdAt), this.llm);
+    }
+    this.memoryPlans.set(input.id, plan);
+    while (this.memoryPlans.size > 32) {
+      const oldest = this.memoryPlans.keys().next().value;
+      if (oldest === undefined) break;
+      this.memoryPlans.delete(oldest);
+    }
+    return plan;
+  }
+
+  /**
    * 每条真实到达/发出的消息都做一次相关记忆检索并写回激活。
    * 消息原文已经入账；这里只负责“以此句为线索查询并增强/修改相关记忆”。
    * 用户消息的主检索在提示词组装时执行；这里用于助手消息（实际发送后）
@@ -827,19 +850,24 @@ export class Session {
     if (!text) return;
     const now = new Date(input.createdAt);
     const scopeId = `${input.observerId}:${input.conversationId}`;
-    const range = relativeTimeRange(text, now);
-    const memoryQuery = normalizeMemoryQuery(text);
+    const plan = await this.planForMessage(input);
+    const memoryQuery = plan.query;
     const baseOptions = {
       scopeId,
       includeLegacy: this.includeLegacyMemory,
-      ...(range ? { createdFrom: range.from, createdTo: range.to } : {}),
+      ...(plan.createdFrom === undefined ? {} : { createdFrom: plan.createdFrom }),
+      ...(plan.createdTo === undefined ? {} : { createdTo: plan.createdTo }),
     };
-    const personalOptions = { ...baseOptions, sources: ["user", "inference"] };
-    const browseOptions = { ...baseOptions, sources: ["browse"] };
-    await this.memory.prepareRetrieval(memoryQuery, personalOptions);
-    await this.memory.prepareRetrieval(memoryQuery, browseOptions);
-    const personal = this.memory.retrieve(memoryQuery, 12, now, personalOptions);
-    const browse = this.memory.retrieve(memoryQuery, 4, now, browseOptions);
+    const personalSources = plan.sources.filter((source) => source !== "browse");
+    const browseSources = plan.sources.filter((source) => source === "browse");
+    const personalOptions = { ...baseOptions, sources: personalSources };
+    const browseOptions = { ...baseOptions, sources: browseSources };
+    if (personalSources.length > 0) await this.memory.prepareRetrieval(memoryQuery, personalOptions);
+    if (browseSources.length > 0) await this.memory.prepareRetrieval(memoryQuery, browseOptions);
+    const personal = personalSources.length > 0
+      ? this.memory.retrieve(memoryQuery, 12, now, personalOptions) : [];
+    const browse = browseSources.length > 0
+      ? this.memory.retrieve(memoryQuery, 4, now, browseOptions) : [];
     const directIds = [...new Set([...personal, ...browse].map((fact) => fact.id))];
     const hints = this.memory.associationsOf(personal.map((fact) => fact.id), personalOptions);
     const related = this.memory.spread(personal.map((fact) => fact.id), now, personalOptions);
@@ -1412,6 +1440,7 @@ export class Session {
               this.participantNames,
               this.clock(),
               recallBeforeAt,
+              this.llm,
             );
             text = recalled.text;
             traceEvent("recall-tool", {
@@ -1570,27 +1599,22 @@ export class Session {
 
     // ★ 语义检索：先把查询向量和 SurrealDB HNSW KNN 候选准备好。
     //   buildContextPrompt 仍是同步纯函数，只重排本轮的数据库候选。
-    const timeRange = relativeTimeRange(userText, now);
-    const memoryQuery = normalizeMemoryQuery(userText);
-    if (memoryQuery !== userText) {
-      traceEvent("memory-query-normalized", { from: userText, to: memoryQuery });
-    }
-    if (timeRange) {
-      traceEvent("memory-time-range", {
-        label: timeRange.label, from: timeRange.from, to: timeRange.to,
-      });
-    }
+    const plan = await this.planForMessage(memoryInput);
+    const memoryQuery = plan.query;
     const retrievalBase = {
       scopeId,
       includeLegacy: this.includeLegacyMemory,
-      ...(timeRange ? { createdFrom: timeRange.from, createdTo: timeRange.to } : {}),
+      ...(plan.createdFrom === undefined ? {} : { createdFrom: plan.createdFrom }),
+      ...(plan.createdTo === undefined ? {} : { createdTo: plan.createdTo }),
     };
-    const retrievalPersonal = { ...retrievalBase, sources: ["user", "inference"] };
-    const retrievalBrowse = { ...retrievalBase, sources: ["browse"] };
-    await this.memory.prepareRetrieval(memoryQuery, retrievalPersonal);
-    await this.memory.prepareRetrieval(memoryQuery, retrievalBrowse);
+    const personalSources = plan.sources.filter((source) => source !== "browse");
+    const browseSources = plan.sources.filter((source) => source === "browse");
+    const retrievalPersonal = { ...retrievalBase, sources: personalSources };
+    const retrievalBrowse = { ...retrievalBase, sources: browseSources };
+    if (personalSources.length > 0) await this.memory.prepareRetrieval(memoryQuery, retrievalPersonal);
+    if (browseSources.length > 0) await this.memory.prepareRetrieval(memoryQuery, retrievalBrowse);
     const topicQuery = activeTopicQuery(this.chatState);
-    if (topicQuery) await this.memory.prepareRetrieval(topicQuery, retrievalPersonal);
+    if (topicQuery && personalSources.length > 0) await this.memory.prepareRetrieval(topicQuery, retrievalPersonal);
 
     const memorySelection: MemorySelection = { directIds: [], associatedIds: [] };
     const promptContext = {
@@ -1604,8 +1628,10 @@ export class Session {
       affect: this.affect,
       query: userText,
       memoryQuery,
+      memorySources: plan.sources,
       now,
-      ...(timeRange ? { memoryCreatedFrom: timeRange.from, memoryCreatedTo: timeRange.to } : {}),
+      ...(plan.createdFrom === undefined ? {} : { memoryCreatedFrom: plan.createdFrom }),
+      ...(plan.createdTo === undefined ? {} : { memoryCreatedTo: plan.createdTo }),
       contactName: this.contactLabel,
       turnDirective: renderDirective(sample, this.behavior),
       impressions: describeImpressions(loadImpressions(this.memoryDir), now),

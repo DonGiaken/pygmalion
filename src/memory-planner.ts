@@ -1,0 +1,104 @@
+/**
+ * Runtime translator: human question -> validated memory retrieval conditions.
+ *
+ * The model never writes SQL. It only supplies a semantic query, an optional
+ * absolute time range and a whitelist of sources; the repository compiles
+ * those into fixed parameterized SurrealQL. This is a runtime LLM call, not an
+ * agent skill (skills are instructions for the coding agent).
+ */
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+
+import { parseJsonLoose, parseTemporalValue } from "./extract.ts";
+import { chat, traceEvent, type LlmConfig } from "./llm.ts";
+import { logError } from "./log.ts";
+import { PROJECT_ROOT } from "./paths.ts";
+
+export type MemorySource = "user" | "inference" | "browse";
+export const DEFAULT_MEMORY_SOURCES: readonly MemorySource[] = ["user", "inference", "browse"];
+const ALLOWED = new Set<string>(DEFAULT_MEMORY_SOURCES);
+const plannerPrompt = readFileSync(join(PROJECT_ROOT, "prompts/memory-query-planner.md"), "utf8");
+
+export interface MemoryQueryPlan {
+  query: string;
+  createdFrom?: number;
+  createdTo?: number;
+  sources: MemorySource[];
+  reason?: string;
+}
+
+function sourceList(value: unknown): MemorySource[] {
+  if (!Array.isArray(value)) return [...DEFAULT_MEMORY_SOURCES];
+  const found = value.filter((item): item is string => typeof item === "string" && ALLOWED.has(item));
+  const unique = [...new Set(found)] as MemorySource[];
+  return unique.length > 0 ? unique : [...DEFAULT_MEMORY_SOURCES];
+}
+
+/** Coerce untrusted model output into the small whitelist the repository can execute. */
+export function coerceMemoryQueryPlan(raw: unknown, fallbackText: string): MemoryQueryPlan {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return { query: fallbackText, sources: [...DEFAULT_MEMORY_SOURCES] };
+  }
+  const value = raw as Record<string, unknown>;
+  const rawQuery = typeof value["query"] === "string" ? value["query"].trim() : "";
+  const query = (rawQuery || fallbackText).slice(0, 500);
+  const fromRaw = value["createdFrom"];
+  const toRaw = value["createdTo"];
+  const parsedFrom = fromRaw == null ? undefined : parseTemporalValue(fromRaw);
+  const parsedTo = toRaw == null ? undefined : parseTemporalValue(toRaw);
+  let createdFrom = parsedFrom === null ? undefined : parsedFrom;
+  let createdTo = parsedTo === null ? undefined : parsedTo;
+  if ((fromRaw != null && parsedFrom === null) || (toRaw != null && parsedTo === null)) {
+    createdFrom = undefined;
+    createdTo = undefined;
+  }
+  if (createdFrom !== undefined && createdTo !== undefined && createdFrom >= createdTo) {
+    createdFrom = undefined;
+    createdTo = undefined;
+  }
+  const reason = typeof value["reason"] === "string" ? value["reason"].slice(0, 500) : undefined;
+  return {
+    query,
+    ...(createdFrom === undefined ? {} : { createdFrom }),
+    ...(createdTo === undefined ? {} : { createdTo }),
+    sources: sourceList(value["sources"]),
+    ...(reason === undefined ? {} : { reason }),
+  };
+}
+
+export async function planMemoryQuery(
+  question: string,
+  now: Date,
+  llm: LlmConfig,
+): Promise<MemoryQueryPlan> {
+  const fallback: MemoryQueryPlan = { query: question, sources: [...DEFAULT_MEMORY_SOURCES] };
+  try {
+    const raw = await chat(llm, [
+      { role: "system", content: plannerPrompt },
+      {
+        role: "user",
+        content: JSON.stringify({
+          now: now.toISOString(),
+          timezone: "UTC+8",
+          question,
+        }),
+      },
+    ], { temperature: 0 });
+    const parsed = parseJsonLoose(raw);
+    if (!parsed) throw new Error("Memory query planner returned no valid JSON");
+    const plan = coerceMemoryQueryPlan(parsed, question);
+    traceEvent("memory-query-plan", {
+      question,
+      query: plan.query,
+      createdFrom: plan.createdFrom ?? null,
+      createdTo: plan.createdTo ?? null,
+      sources: plan.sources,
+      reason: plan.reason ?? null,
+    });
+    return plan;
+  } catch (error) {
+    logError("memory/planMemoryQuery", error);
+    traceEvent("memory-query-plan-failed", { question, error: error instanceof Error ? error.message : String(error) });
+    return fallback;
+  }
+}

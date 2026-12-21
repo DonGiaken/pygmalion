@@ -8,9 +8,8 @@
  */
 
 import type { MemoryStore } from "./memory.ts";
-import type { ToolDef } from "./llm.ts";
-import { relativeTimeRange } from "./relative-time.ts";
-import { normalizeMemoryQuery } from "./memory-query.ts";
+import type { LlmConfig, ToolDef } from "./llm.ts";
+import { planMemoryQuery, type MemoryQueryPlan } from "./memory-planner.ts";
 
 /** 纯安全边界；一次 recall 最多返回多少条语义最相近的原文。 */
 const RECALL_LIMIT = 12;
@@ -61,19 +60,23 @@ export async function runRecall(
   participantNames: Map<string, string>,
   now: Date = new Date(),
   beforeAt?: number,
+  llm?: LlmConfig,
 ): Promise<{ hits: RecallHit[]; text: string; vague: boolean }> {
   const q = query.trim();
   if (!q) {
     return { hits: [], text: "（你没给出要查的内容）", vague: false };
   }
-  const range = relativeTimeRange(q, now);
-  const searchQuery = normalizeMemoryQuery(q);
+  const plan: MemoryQueryPlan = llm
+    ? await planMemoryQuery(q, now, llm)
+    : { query: q, sources: ["user", "inference", "browse"] };
+  const searchQuery = plan.query;
 
   const found = await memory.recallMessages(searchQuery, {
     scopeId,
     beforeAt,
     limit: RECALL_LIMIT,
-    ...(range ? { createdFrom: range.from, createdTo: range.to } : {}),
+    ...(plan.createdFrom === undefined ? {} : { createdFrom: plan.createdFrom }),
+    ...(plan.createdTo === undefined ? {} : { createdTo: plan.createdTo }),
   });
 
   if (found.length === 0) {

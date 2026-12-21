@@ -186,7 +186,7 @@ try {
     const session = Object.create(Session.prototype) as InstanceType<typeof Session>;
     Object.assign(session, {
       personaId: "p", chatlog: log, chatlogConversationId: "window-a", selfParticipantId: bot.id,
-      memory, includeLegacyMemory: false, initialization: null,
+      memory, includeLegacyMemory: false, initialization: null, memoryPlans: new Map(),
     });
     await session.ready();
     const window = (session as unknown as { messages: Array<{ role: string; content: string }> }).messages;
@@ -197,7 +197,7 @@ try {
     const imageSession = Object.create(Session.prototype) as InstanceType<typeof Session>;
     Object.assign(imageSession, {
       personaId: "p", chatlog: log, chatlogConversationId: "window-image", selfParticipantId: bot.id,
-      memory, includeLegacyMemory: false, initialization: null,
+      memory, includeLegacyMemory: false, initialization: null, memoryPlans: new Map(),
     });
     await imageSession.ready();
     const imageWindow = (imageSession as unknown as { messages: Array<{ role: string; content: string }> }).messages;
@@ -223,7 +223,7 @@ try {
       chatlogConversationId: "c", selfParticipantId: "real-bot", userParticipantId: "real-user",
       participantNames: new Map([["real-bot", "她"], ["real-user", "你"]]),
       pendingUserMessages: new Map(), pendingTasks: new Set(), includeLegacyMemory: false,
-      initialization: Promise.resolve(), memoryWriteFailure: null,
+      initialization: Promise.resolve(), memoryWriteFailure: null, memoryPlans: new Map(),
       messages: [], mind: { lastTick: now.toISOString(), thoughts: [] }, behavior,
       chatState: defaultChatState("c", now), virgoState: defaultVirgoState(now),
       rng: () => 0.5, verbosity: 0.3, userTurns: 0, busy: false, proactiveSent: false, userEngaged: false,

@@ -388,8 +388,10 @@ export interface PromptContext {
   affect: Affect;
   /** 当前用户输入，用于检索 */
   query: string;
-  /** 确定性改写后的检索线索；缺省时用 query。只影响召回，不改变用户原话。 */
+  /** 规划器改写后的检索线索；缺省时用 query。只影响召回，不改变用户原话。 */
   memoryQuery?: string;
+  /** 规划器选定的来源白名单；缺省为 personal + browse 全开。 */
+  memorySources?: readonly string[];
   now: Date;
   /** 当前句子里解析出的时间窗口，用于限制召回（epoch 秒，[from,to)） */
   memoryCreatedFrom?: number;
@@ -520,9 +522,12 @@ export function buildContextPrompt(context: PromptContext): string {
     ...(context.memoryCreatedFrom === undefined ? {} : { createdFrom: context.memoryCreatedFrom }),
     ...(context.memoryCreatedTo === undefined ? {} : { createdTo: context.memoryCreatedTo }),
   };
-  const personalOptions = { ...recallOptions, sources: ["user", "inference"] };
+  const allSources = context.memorySources ?? ["user", "inference", "browse"];
+  const personalSources = allSources.filter((source) => source !== "browse");
+  const browseSources = allSources.filter((source) => source === "browse");
+  const personalOptions = { ...recallOptions, sources: personalSources };
   // 组装只读候选；同一过滤域也传给关联查询，不能从邻居绕过来源/作用域限制。
-  let facts = memory.retrieve(memoryQuery, 12, now, personalOptions);
+  let facts = personalSources.length > 0 ? memory.retrieve(memoryQuery, 12, now, personalOptions) : [];
   // ★ 当前话题是第二个检索线索：当前这句话优先，话题带出来的补充在后面。
   const topic = context.chatState ? activeTopic(context.chatState) : null;
   const topicQuery = context.chatState ? activeTopicQuery(context.chatState) : "";
@@ -534,13 +539,15 @@ export function buildContextPrompt(context: PromptContext): string {
       facts.push(fact);
     }
   };
-  if (topicQuery) addFacts(memory.retrieve(topicQuery, 4, now, personalOptions), 18);
+  if (topicQuery && personalSources.length > 0) addFacts(memory.retrieve(topicQuery, 4, now, personalOptions), 18);
   // 话题的 sourceMemoryIds 是它自己的来源；不靠语义相似也应该能被想起来
   if (topic && topic.sourceMemoryIds.length > 0) {
     addFacts(memory.getByIds(topic.sourceMemoryIds.slice(0, 3), personalOptions), 18);
   }
   // ★ 浏览见闻单独召回（低置信度、独立分组渲染），不与用户记忆抢名额
-  const browseFacts = memory.retrieve(memoryQuery, 4, now, { ...recallOptions, sources: ["browse"] });
+  const browseFacts = browseSources.length > 0
+    ? memory.retrieve(memoryQuery, 4, now, { ...recallOptions, sources: browseSources })
+    : [];
   // ★ 主动搭话时打散顺序：列表顺序就是权重，固定顺序会让她每次都挑同一条说
   //   （实测 6 次里 4 次都在问同一个话题）
   if (context.proactive && facts.length > 1) {
