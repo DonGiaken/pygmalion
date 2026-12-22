@@ -537,8 +537,8 @@ try {
   };
   await delayedFailure.session.respond("小林换工作");
   delayedFailure.session.logAgentMessage("实际送达后写回失败");
-  await assert.rejects(delayedFailure.session.flush(), /后台记忆未能确认持久化/);
-  await assert.rejects(delayedFailure.session.respond("再次聊天"), /后台记忆未能确认持久化/);
+  await assert.rejects(delayedFailure.session.flush(), /后台记忆任务失败/);
+  await assert.rejects(delayedFailure.session.respond("再次聊天"), /后台记忆任务失败/);
 
   const embeddingFailure = makeSession();
   embeddingFailure.session.memory.flushEmbeddings = async () => { throw new Error("synthetic vector commit failure"); };

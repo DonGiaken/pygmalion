@@ -815,7 +815,7 @@ async function pushMessages(messages: string[], sender: Session): Promise<void> 
 
   // 记忆抽取在后台跑；等它结束再让状态可查，
   // 否则界面上"她记得的事"要刷新页面才更新。
-  void sender.flush().catch((error) => { logError("server/sender-flush", error); reportProblem("后台记忆写入失败或未确认，请检查 SurrealDB；不能视为已经记住"); });
+  void sender.flush().catch((error) => { logError("server/sender-flush", error); reportProblem("后台记忆任务失败；请查看 logs/errors.log 与 logs/trace.log，不能视为已经记住"); });
 }
 
 async function handleSend(req: IncomingMessage, res: ServerResponse): Promise<void> {
@@ -3125,7 +3125,7 @@ for (const signal of ["SIGINT", "SIGTERM"] as const) {
         await turnChain;
         const results = await Promise.allSettled([...allSessions].map((s) => s.shutdown()));
         if (results.some((result) => result.status === "rejected")) {
-          console.error("[pygmalion] 记忆持久化失败或未确认，不能确认全部已保存。请检查 SurrealDB 后重新加载核对。");
+          console.error("[pygmalion] 后台记忆任务失败，不能确认全部已保存。请查看 logs/errors.log 与 logs/trace.log 核对。");
           process.exit(1);
         }
         clearTimeout(deadline);

@@ -1031,7 +1031,7 @@ export class Session {
     const tracked = task.then(() => {}, (error: unknown) => {
       const message = error instanceof Error ? error.message : String(error);
       this.memoryWriteFailure ??= new Error(
-        `后台记忆未能确认持久化；请检查 SurrealDB 并重新加载会话，不能视为已经记住。原因：${message}`,
+        `后台记忆任务失败；请查看 logs/errors.log 与 logs/trace.log，不能视为已经记住。原因：${message}`,
       );
       // The failure is re-thrown later by flush(), but that may never happen if no
       // further turn arrives. Write it here immediately so errors.log always has it.
