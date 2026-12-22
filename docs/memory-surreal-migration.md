@@ -252,7 +252,7 @@ pnpm test:memory
 - `op`：`read` / `write` / `schema`
 - `stage`：`load`（完整快照）/ `revision`（轻量检查）/ `search`（HNSW KNN 召回）/ `search-messages`（recall）/ `commit` / `schema`
 - 失败时 `ok:false` 带 `error`，同时仍写 `logs/errors.log` 的 `memory/SurrealDB/*`
-- 连接、认证重建分别记 `surreal-connect` / `surreal-connection-reset` / `surreal-auth-retry`
+- 连接记 `surreal-connect`；连接、重连和会话续期由官方 `surrealdb` SDK 管理，不再有应用层认证重建事件
 - 记忆召回的候选和排序另外记 `memory-retrieve`（query、candidateCount、returned、ranked 分数与文本）；`recall` 工具记 `memory-recall`；提示词最终注入记 `memory-retrieved`
 
 查看：

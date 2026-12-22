@@ -8,7 +8,7 @@
  * `data`. Domain records stay { table, id, data }; MemoryStore/MemoryGraph are
  * transport-independent.
  */
-import { Surreal, createRemoteEngines } from "surrealdb";
+import { Surreal } from "surrealdb";
 import { isTestMode } from "../paths.ts";
 import { traceEnabled, traceEvent } from "../llm.ts";
 import { errorSummary, logError, logWarn } from "../log.ts";
@@ -144,20 +144,6 @@ async function tracedQuery<T>(
   }
 }
 
-/**
- * A session which has quietly lost its credentials answers every RPC as anonymous,
- * so the query itself fails with NotAllowedError (code -32002) while the transport is
- * still healthy. Treat it as an auth failure so the caller can discard the connection
- * and sign in again instead of reusing a dead session forever.
- */
-export function isAuthenticationFailure(error: unknown): boolean {
-  if (!(error instanceof Error)) return false;
-  const code = (error as { code?: unknown }).code;
-  return error.name === "NotAllowedError" || error.name === "AuthenticationError" ||
-    error.name === "AuthResolverError" || code === -32002 ||
-    /Anonymous access not allowed|not enough permissions|problem with authentication/i.test(error.message);
-}
-
 export function memoryPhysicalTable(table: MemoryTable): string { return MEMORY_PREFIX + table.slice("memory_".length); }
 
 const NS = "pygmalion";
@@ -266,32 +252,25 @@ export class SurrealMemoryRepository implements MemoryRepository {
     if (!this.#connecting) {
       const options = this.#options;
       this.#connecting = (async () => {
-        const db = new Surreal({ engines: createRemoteEngines() });
+        const db = new Surreal();
         let stage = "connect";
         const startedAt = Date.now();
         try {
           // Surface SDK-level failures (transport, auth renewal, reconnect) in the log
           // instead of leaving them only on an unobserved event emitter.
           db.subscribe("error", (error: unknown) => logWarn("memory/surreal/sdk-error", error));
-          // Resolve the credentials for every request instead of relying on the SDK's
-          // background renewal timer. Production showed a long-lived session silently
-          // degrading to anonymous after a renewal failed; with a request resolver the
-          // next request signs in again and a failed sign-in throws instead of sending
-          // an unauthenticated query.
-          const credentials = {
-            namespace: options.namespace,
-            database: options.database,
-            username: options.username,
-            password: options.password,
-          };
+          // Official SDK connection recipe: hand the static system credentials to
+          // connect() and let the SDK own reconnection and session renewal. No
+          // per-request credential resolver or app-level auth reconnect loop.
           await db.connect(options.url, {
             namespace: options.namespace,
             database: options.database,
             requestTimeout: QUERY_TIMEOUT_MS,
             authentication: {
-              resolve: () => credentials,
-              when: "request",
-              cache: "until-expiry",
+              namespace: options.namespace,
+              database: options.database,
+              username: options.username,
+              password: options.password,
             },
           });
           emitSurreal("surreal-connect", { ok: true, durationMs: Date.now() - startedAt, storeId: this.storeId });
@@ -331,37 +310,11 @@ export class SurrealMemoryRepository implements MemoryRepository {
     return this.#connecting;
   }
 
-  /**
-   * Drop a connection whose session went anonymous so the next call signs in again.
-   * Only clears the cache when it still points at the failed connection, so a newer
-   * connection created by another caller is not discarded by a late failure.
-   */
-  async #reset(failedDb: Surreal): Promise<void> {
-    if (this.#db !== failedDb) return;
-    emitSurreal("surreal-connection-reset", { storeId: this.storeId, reason: "authentication-failure" });
-    this.#db = null;
-    this.#connecting = null;
-    try { await failedDb.close(); } catch (error: unknown) { logWarn("memory/surreal/close", error); }
-  }
-
-  /** Reads may be retried once after an auth failure; no domain work can have been applied. */
-  async #readWithAuthRetry<T>(run: (db: Surreal) => Promise<T>): Promise<T> {
-    for (let attempt = 0; ; attempt++) {
-      const db = await this.#conn();
-      try {
-        return await run(db);
-      } catch (error: unknown) {
-        if (!isAuthenticationFailure(error)) throw error;
-        await this.#reset(db);
-        if (attempt >= 1) throw error;
-        logWarn("memory/SurrealDB/read-auth-retry", error);
-        emitSurreal("surreal-auth-retry", { storeId: this.storeId, attempt, error: errorSummary(error) });
-      }
-    }
-  }
-
   async load(): Promise<MemorySnapshot> {
-    try { return await this.#readWithAuthRetry((db) => loadSnapshot(db, this.storeId)); }
+    try {
+      const db = await this.#conn();
+      return await loadSnapshot(db, this.storeId);
+    }
     catch (error: unknown) {
       if (error instanceof SurrealMemoryError) throw error;
       reportMemoryFailure("load", error);
@@ -370,8 +323,10 @@ export class SurrealMemoryRepository implements MemoryRepository {
   }
 
   async getRevision(): Promise<number> {
-    try { return await this.#readWithAuthRetry((db) => readRevision(db, this.storeId)); }
-    catch (error: unknown) {
+    try {
+      const db = await this.#conn();
+      return await readRevision(db, this.storeId);
+    } catch (error: unknown) {
       if (error instanceof SurrealMemoryError) throw error;
       reportMemoryFailure("revision", error);
       fail("unavailable", "SurrealDB memory load failed.");
@@ -430,14 +385,13 @@ export class SurrealMemoryRepository implements MemoryRepository {
       LIMIT ${limit};
     `;
     try {
-      return await this.#readWithAuthRetry(async (db) => {
-        const [rows] = await tracedQuery(
-          { op: "read", stage: "search", storeId: this.storeId, table: memoryPhysicalTable("memory_trace"), action: "select", sql, params },
-          () => db.query(sql, params).requestTimeout(QUERY_TIMEOUT_MS).collect(),
-          firstStatementRows,
-        );
-        return resultHits(rows);
-      });
+      const db = await this.#conn();
+      const [rows] = await tracedQuery(
+        { op: "read", stage: "search", storeId: this.storeId, table: memoryPhysicalTable("memory_trace"), action: "select", sql, params },
+        () => db.query(sql, params).requestTimeout(QUERY_TIMEOUT_MS).collect(),
+        firstStatementRows,
+      );
+      return resultHits(rows);
     } catch (error: unknown) {
       if (error instanceof SurrealMemoryError) throw error;
       reportMemoryFailure("search", error);
@@ -486,18 +440,17 @@ export class SurrealMemoryRepository implements MemoryRepository {
       LIMIT ${limit};
     `;
     try {
-      return await this.#readWithAuthRetry(async (db) => {
-        const [rows] = await tracedQuery(
-          { op: "read", stage: "search-messages", storeId: this.storeId, table: memoryPhysicalTable("memory_trace"), action: "select", sql, params },
-          () => db.query(sql, params).requestTimeout(QUERY_TIMEOUT_MS).collect(),
-          firstStatementRows,
-        );
-        return resultHits(rows);
-      });
+      const db = await this.#conn();
+      const [rows] = await tracedQuery(
+        { op: "read", stage: "search-messages", storeId: this.storeId, table: memoryPhysicalTable("memory_trace"), action: "select", sql, params },
+        () => db.query(sql, params).requestTimeout(QUERY_TIMEOUT_MS).collect(),
+        firstStatementRows,
+      );
+      return resultHits(rows);
     } catch (error: unknown) {
       if (error instanceof SurrealMemoryError) throw error;
       reportMemoryFailure("search-messages", error);
-      fail("unavailable", "SurrealDB message search failed.");
+      fail("unavailable", "SurrealDB memory search failed.");
     }
   }
 
@@ -507,13 +460,7 @@ export class SurrealMemoryRepository implements MemoryRepository {
       return await commitChanges(db, this.storeId, input);
     } catch (error: unknown) {
       // A commit is not retried blindly: it may have been partially applied before the
-      // failure. Dropping the dead connection lets the caller's reload/reconcile path
-      // reconnect, and the caller still treats this commit as unconfirmed.
-      if (isAuthenticationFailure(error)) {
-        await this.#reset(db);
-        reportMemoryFailure("commit", error);
-        fail("unavailable", "SurrealDB memory commit failed; reload before further writes.");
-      }
+      // failure. The caller must reload/reconcile; the official SDK owns reconnection.
       if (error instanceof MemoryConflictError) throw error;
       reportMemoryFailure("commit", error);
       fail("unavailable", "SurrealDB memory commit failed; reload before further writes.");
