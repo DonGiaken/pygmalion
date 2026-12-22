@@ -241,6 +241,8 @@ export class MemoryStore {
   private rowById = new Map<string, Row>();
   /** prepareRetrieval 的结果：query+scope/source -> 带余弦距离的候选 id。 */
   private querySearchCache = new Map<string, Array<{ id: string; relevance: number }>>();
+  /** Local mutation between prepare and retrieve must not invalidate the in-flight cache. */
+  private searchCacheDirty = false;
   /** Same options mapping; used by spread so it does not fall back to scanning every row. */
   private searchPools = new Map<string, Set<string>>();
   private embedder: Embedder;
@@ -295,6 +297,7 @@ export class MemoryStore {
     this.rows = rows;
     this.rowById = new Map(rows.map((row) => [row.id, row]));
     this.querySearchCache.clear();
+    this.searchCacheDirty = false;
     this.searchPools.clear();
     this.linkRows = links;
     this.graph = graph;
@@ -386,8 +389,9 @@ export class MemoryStore {
       }
       this.rows = draft.rows;
       this.rowById = new Map(draft.rows.map((row) => [row.id, row]));
-      this.querySearchCache.clear();
-      this.searchPools.clear();
+      // Do not clear here: another task may be between prepareRetrieval() and
+      // retrieve(). Mark dirty and clear/refresh at the next preparation.
+      this.searchCacheDirty = true;
       this.linkRows = draft.linkRows;
       this.graph = draft.graph;
       this.revision = revision;
@@ -1289,8 +1293,13 @@ export class MemoryStore {
     if (!this.repository.search) return;
     const text = query.trim();
     if (!text) return;
+    // On a local mutation, refresh the next prepared query instead of clearing
+    // every cache entry: another caller may already be between prepare and
+    // retrieve, and clearing its entry would recreate the race we are fixing.
+    const stale = this.searchCacheDirty;
+    if (stale) this.searchCacheDirty = false;
     const cacheKey = this.searchCacheKey(text, options);
-    if (this.querySearchCache.has(cacheKey)) return;
+    if (!stale && this.querySearchCache.has(cacheKey)) return;
     const vec = this.queryVectors.get(text) ?? (this.lastQueryText === text ? this.lastQueryVec : null);
     if (!vec) throw new Error("No query embedding available for database retrieval");
     const hits = await this.repository.search({
