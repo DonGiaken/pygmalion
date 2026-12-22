@@ -1219,7 +1219,10 @@ export class Session {
       // 主动搭话也需线索：沿用最近收到的话/到点余念，不无条件扫全库。
       const lastUser = [...this.messages].reverse().find((m) => m.role === "user");
       const cue = offeredThoughts.join("\n") || (lastUser ? messageText(lastUser) : "");
-      await this.memory.prepareQuery(cue);
+      // 主动搭话同样走 HNSW 主检索；缺了这一句会在 buildContextPrompt 里
+      // 抛 "No database retrieval prepared"，且只在定时主动搭话时出现。
+      await this.memory.prepareRetrieval(cue, { scopeId, includeLegacy: this.includeLegacyMemory, sources: ["user", "inference"] });
+      await this.memory.prepareRetrieval(cue, { scopeId, includeLegacy: this.includeLegacyMemory, sources: ["browse"] });
       const promptContext = {
         persona: this.persona,
         personaId: this.personaId,

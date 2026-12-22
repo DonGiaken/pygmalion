@@ -70,6 +70,7 @@ try {
       activations: [] as MemoryActivation[],
       writes: [] as Array<{ facts: readonly Fact[]; context: MemoryWriteContext }>,
       flushes: 0,
+      prepared: 0,
       reads: [] as RecallOptions[],
     };
     const check = (options: RecallOptions) => {
@@ -101,7 +102,7 @@ try {
         return [direct];
       },
       async prepareQuery() {},
-      async prepareRetrieval() {},
+      async prepareRetrieval() { state.prepared++; },
       get facts() { return [direct, hint, related, browse]; },
       async recordActivation(activation: MemoryActivation) {
         const seen = new Set(state.activations.flatMap((item) =>
@@ -442,6 +443,7 @@ try {
   const proactive = makeSession();
   Object.assign(proactive.session, { messages: [{ role: "user", content: "小林换工作" }] });
   const proactiveReplies = await proactive.session.reachOut();
+  assert.ok(proactive.state.prepared >= 2, "主动搭话必须先准备 HNSW 检索，不能等 buildContextPrompt 才抛错");
   assert.equal(proactive.state.writes.length, 0, "未发送主动消息不入记忆");
   for (const reply of proactiveReplies) proactive.session.logAgentMessage(reply);
   assert.equal(proactive.state.activations.length, 2);
