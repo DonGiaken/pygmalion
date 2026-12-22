@@ -42,8 +42,8 @@ export interface Fact {
    * 来源：
    *   user      —— 用户说过的（高权重，补「他」主语渲染）
    *   inference —— 从用户的话推出的
-   *   browse    —— 她在外面浏览看到的（见闻类，低置信度上限 0.6，
-   *                独立分组渲染，**不补主语、不混进"关于他的事"**）
+   *   browse    —— 她在外面浏览看到的（见闻类，低置信度上限 0.6；
+   *                和普通记忆走同一个召回池，**不补主语、不混进"关于他的事"**）
    */
   source: "user" | "inference" | "browse";
   createdAt: string;

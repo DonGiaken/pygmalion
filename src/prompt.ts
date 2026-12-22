@@ -326,33 +326,6 @@ export function buildMemoryBlock(
   return blocks.join("\n");
 }
 
-/**
- * 浏览见闻块 —— 她在外面刷到、留下来的**低置信度记忆**。
- *
- * ★ 外部浏览与用户陈述分开渲染，保留来源及认识边界：
- *   不补「他」主语、不参与改口检测，明确标注不是关于他、也不是亲身经历。
- *   细节记不清，只记得大概 —— 与印象层同一口径。
- */
-export function buildBrowseBlock(facts: readonly Fact[], now: Date, person = "他"): string {
-  if (facts.length === 0) return "";
-  const lines = facts.map((fact) => {
-    const age = daysSince(fact.updatedAt, now);
-    const when =
-      age < 1 ? "今天" : age < 3 ? "前几天" : age < 30 ? `${Math.round(age)} 天前` : `${Math.round(age / 30)} 个月前`;
-    const unsure = fact.confidence < 0.5 ? "（也不太确定）" : "";
-    return `- ${fact.binding ? memoryText(fact) : fact.text}${unsure} — ${when}`;
-  });
-  return [
-    "## 你在外面知道的事",
-    "",
-    ...lines,
-    "",
-    `这些是你最近在网上刷到/看到的，**不是关于${person}**的，也不是你亲身经历的。`,
-    "具体细节你记不清，只说大概 —— 不要编细节。",
-    "聊到相关话题时自然带一句，不要念清单，也不要为了说而说。",
-  ].join("\n");
-}
-
 const TONE_WORDS: Record<ChatTone, string> = {
   ordinary: "平常",
   serious: "认真、严肃",
@@ -428,8 +401,6 @@ export interface PromptContext {
    *   只写进本轮资料块，由模型在合适时机自然带出，也可以不提。
    */
   thoughts?: readonly string[];
-  /** 她在外面看到的（只有印象，没有原文） */
-  impressions?: string;
   /** 当前会话的短期工作状态（话题、未接上的话头、语气/长度倾向） */
   chatState?: ChatState;
   /** Virgo 自己的短期状态（跨会话） */
@@ -544,12 +515,11 @@ export function buildContextPrompt(context: PromptContext): string {
     ...(context.memoryCreatedTo === undefined ? {} : { createdTo: context.memoryCreatedTo }),
   };
   const allSources = context.memorySources ?? ["user", "inference", "browse"];
-  const personalSources = allSources.filter((source) => source !== "browse");
-  const browseSources = allSources.filter((source) => source === "browse");
-  const personalOptions = { ...recallOptions, sources: personalSources };
+  const readOptions = { ...recallOptions, sources: allSources };
   // 组装只读候选；同一过滤域也传给关联查询，不能从邻居绕过来源/作用域限制。
-  let facts = personalSources.length > 0
-    ? memory.retrieve(memoryQuery, context.memoryLimit ?? 12, now, personalOptions) : [];
+  // 浏览见闻也走同一个池：不再单独分成“关于他的事 / 她在外面知道的事”。
+  let facts = allSources.length > 0
+    ? memory.retrieve(memoryQuery, context.memoryLimit ?? 12, now, readOptions) : [];
   // ★ 当前话题是第二个检索线索：当前这句话优先，话题带出来的补充在后面。
   const topic = context.chatState ? activeTopic(context.chatState) : null;
   const topicQuery = context.chatState ? activeTopicQuery(context.chatState) : "";
@@ -561,15 +531,11 @@ export function buildContextPrompt(context: PromptContext): string {
       facts.push(fact);
     }
   };
-  if (topicQuery && personalSources.length > 0) addFacts(memory.retrieve(topicQuery, 4, now, personalOptions), 18);
+  if (topicQuery && allSources.length > 0) addFacts(memory.retrieve(topicQuery, 4, now, readOptions), 18);
   // 话题的 sourceMemoryIds 是它自己的来源；不靠语义相似也应该能被想起来
   if (topic && topic.sourceMemoryIds.length > 0) {
-    addFacts(memory.getByIds(topic.sourceMemoryIds.slice(0, 3), personalOptions), 18);
+    addFacts(memory.getByIds(topic.sourceMemoryIds.slice(0, 3), readOptions), 18);
   }
-  // ★ 浏览见闻单独召回（低置信度、独立分组渲染），不与用户记忆抢名额
-  const browseFacts = browseSources.length > 0
-    ? memory.retrieve(memoryQuery, 4, now, { ...recallOptions, sources: browseSources })
-    : [];
   // ★ 主动搭话时打散顺序：列表顺序就是权重，固定顺序会让她每次都挑同一条说
   //   （实测 6 次里 4 次都在问同一个话题）
   if (context.proactive && facts.length > 1) {
@@ -577,13 +543,13 @@ export function buildContextPrompt(context: PromptContext): string {
   }
   const conflicts = memory.detectConflicts(facts);
   // 联觉：检索到的记忆（含图像行）各带哪几条"眼前闪过 / 顺带想起"
-  const hints = memory.associationsOf(facts.map((f) => f.id), personalOptions);
+  const hints = memory.associationsOf(facts.map((f) => f.id), readOptions);
   // 语义扩散（1~2 跳，概率）：印象分越高越容易被带出来；话题来源也作为激活源
   const spreadSeeds = [...new Set([
     ...facts.map((fact) => fact.id),
     ...(topic?.sourceMemoryIds ?? []),
   ])];
-  const related = memory.spread(spreadSeeds, now, personalOptions);
+  const related = memory.spread(spreadSeeds, now, readOptions);
 
   const blocks: string[] = [
     nowLine(now),
@@ -609,12 +575,7 @@ export function buildContextPrompt(context: PromptContext): string {
   const hasTimeRange = context.memoryCreatedFrom !== undefined || context.memoryCreatedTo !== undefined;
   blocks.push(buildMemoryBlock(facts, conflicts, now, hints, related, person, hasTimeRange));
 
-  const browseBlock = buildBrowseBlock(browseFacts, now, person);
-  if (browseBlock) {
-    blocks.push("", "---", "", browseBlock);
-  }
-
-  const directIds = new Set([...facts, ...browseFacts].map((f) => f.id));
+  const directIds = new Set([...facts].map((f) => f.id));
   // buildMemoryBlock 在没有直接命中时不渲染联想；只收实际展示的 id。
   const associatedIds = facts.length > 0
     ? new Set([
@@ -656,7 +617,7 @@ export function buildContextPrompt(context: PromptContext): string {
     scopeId: recallOptions.scopeId,
     includeLegacy: recallOptions.includeLegacy,
     topic: topic ? { id: topic.id, title: topic.title, query: topicQuery || null } : null,
-    direct: [...facts, ...browseFacts].map((fact) => ({
+    direct: facts.map((fact) => ({
       id: fact.id, kind: fact.kind, source: fact.source, text: fact.text,
     })),
     associated: associatedTrace,
@@ -670,12 +631,6 @@ export function buildContextPrompt(context: PromptContext): string {
 
   if (context.turnDirective) {
     blocks.push("", "---", "", context.turnDirective);
-  }
-
-  // 外部见闻：放在记忆之前、权重很低。
-  // spec §2.2 —— 外部只能轻轻影响状态，不能改变她是谁。
-  if (context.impressions) {
-    blocks.push("", "---", "", context.impressions);
   }
 
   // ★ 关键：她能查，就必须告诉她"不确定时去查，别直接断言没发生过"。

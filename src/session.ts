@@ -55,7 +55,6 @@ import {
 } from "./contacts.ts";
 import {
   aggregateMoodDelta,
-  describeImpressions,
   loadImpressions,
 } from "./impression.ts";
 import { Extractor, generateSelfNarrative } from "./extract.ts";
@@ -872,23 +871,17 @@ export class Session {
       ...(plan.createdFrom === undefined ? {} : { createdFrom: plan.createdFrom }),
       ...(plan.createdTo === undefined ? {} : { createdTo: plan.createdTo }),
     };
-    const personalSources = plan.sources.filter((source) => source !== "browse");
-    const browseSources = plan.sources.filter((source) => source === "browse");
-    const personalOptions = { ...baseOptions, sources: personalSources };
-    const browseOptions = { ...baseOptions, sources: browseSources };
-    if (personalSources.length > 0) await this.memory.prepareRetrieval(memoryQuery, personalOptions);
-    if (browseSources.length > 0) await this.memory.prepareRetrieval(memoryQuery, browseOptions);
+    const options = { ...baseOptions, sources: plan.sources };
+    if (plan.sources.length > 0) await this.memory.prepareRetrieval(memoryQuery, options);
     const memoryLimit = plan.createdFrom !== undefined || plan.createdTo !== undefined
       ? TIME_RANGE_MEMORY_LIMIT : 12;
-    const personal = personalSources.length > 0
-      ? this.memory.retrieve(memoryQuery, memoryLimit, now, personalOptions) : [];
-    const browse = browseSources.length > 0
-      ? this.memory.retrieve(memoryQuery, 4, now, browseOptions) : [];
-    const directIds = [...new Set([...personal, ...browse].map((fact) => fact.id))];
-    const hints = this.memory.associationsOf(personal.map((fact) => fact.id), personalOptions);
-    const related = this.memory.spread(personal.map((fact) => fact.id), now, personalOptions);
+    const direct = plan.sources.length > 0
+      ? this.memory.retrieve(memoryQuery, memoryLimit, now, options) : [];
+    const directIds = [...new Set(direct.map((fact) => fact.id))];
+    const hints = this.memory.associationsOf(direct.map((fact) => fact.id), options);
+    const related = this.memory.spread(direct.map((fact) => fact.id), now, options);
     const associatedIds = [...new Set([
-      ...personal.flatMap((fact) => (hints.get(fact.id) ?? []).map((hint) => hint.id)),
+      ...direct.flatMap((fact) => (hints.get(fact.id) ?? []).map((hint) => hint.id)),
       ...related.map((fact) => fact.id),
     ])].filter((id) => !directIds.includes(id));
     const turnId = conversationMemoryContext(input).episodeId;
@@ -1221,8 +1214,9 @@ export class Session {
       const cue = offeredThoughts.join("\n") || (lastUser ? messageText(lastUser) : "");
       // 主动搭话同样走 HNSW 主检索；缺了这一句会在 buildContextPrompt 里
       // 抛 "No database retrieval prepared"，且只在定时主动搭话时出现。
-      await this.memory.prepareRetrieval(cue, { scopeId, includeLegacy: this.includeLegacyMemory, sources: ["user", "inference"] });
-      await this.memory.prepareRetrieval(cue, { scopeId, includeLegacy: this.includeLegacyMemory, sources: ["browse"] });
+      await this.memory.prepareRetrieval(cue, {
+        scopeId, includeLegacy: this.includeLegacyMemory, sources: ["user", "inference", "browse"],
+      });
       const promptContext = {
         persona: this.persona,
         personaId: this.personaId,
@@ -1627,14 +1621,10 @@ export class Session {
       ...(plan.createdFrom === undefined ? {} : { createdFrom: plan.createdFrom }),
       ...(plan.createdTo === undefined ? {} : { createdTo: plan.createdTo }),
     };
-    const personalSources = plan.sources.filter((source) => source !== "browse");
-    const browseSources = plan.sources.filter((source) => source === "browse");
-    const retrievalPersonal = { ...retrievalBase, sources: personalSources };
-    const retrievalBrowse = { ...retrievalBase, sources: browseSources };
-    if (personalSources.length > 0) await this.memory.prepareRetrieval(memoryQuery, retrievalPersonal);
-    if (browseSources.length > 0) await this.memory.prepareRetrieval(memoryQuery, retrievalBrowse);
+    const retrievalOptions = { ...retrievalBase, sources: plan.sources };
+    if (plan.sources.length > 0) await this.memory.prepareRetrieval(memoryQuery, retrievalOptions);
     const topicQuery = activeTopicQuery(this.chatState);
-    if (topicQuery && personalSources.length > 0) await this.memory.prepareRetrieval(topicQuery, retrievalPersonal);
+    if (topicQuery && plan.sources.length > 0) await this.memory.prepareRetrieval(topicQuery, retrievalOptions);
 
     const memorySelection: MemorySelection = { directIds: [], associatedIds: [] };
     const promptContext = {
@@ -1656,7 +1646,6 @@ export class Session {
       ...(plan.createdTo === undefined ? {} : { memoryCreatedTo: plan.createdTo }),
       contactName: this.contactLabel,
       turnDirective: renderDirective(sample, this.behavior),
-      impressions: describeImpressions(loadImpressions(this.memoryDir), now),
       canRecall: this.chatlog !== null,
       recentTurns: CONTEXT_WINDOW_ROUNDS,
       thoughts: offeredThoughts,
