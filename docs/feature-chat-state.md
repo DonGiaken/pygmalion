@@ -93,7 +93,7 @@ Surreal 负责窗口外的长期记忆。三者不是替代关系。
 
 ## 6. 还没做 / 边界
 
-- 网页登录目前仍只接 host；host/guest 身份关系已落到 `contacts.sqlite3`，guest 通道和切换 UI 尚未做。
+- 网页登录已支持 host / guest 多账号：guest 由 host 创建，不开放注册；切换账号用右上角「退出」。host/guest 身份关系、会话映射落在 `contacts.sqlite3`，host 跨 guest 的管理视图仍未做（见 plan-multi-contact.md）。
 - 会话窗口已从 chatlog 按 conversationId 读取；跨会话的情绪传导走全局 mood + `virgo-state.json`。
 - 余念按会话存到 `memory/minds/<safe-conversation>.json`；旧 `mind.json` 只在 host 首次启动时迁入当前会话。
 - 话题摘要来自模型，是工作记忆，不是事实；它不写进 Surreal 的事实层。

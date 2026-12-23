@@ -23,7 +23,7 @@
 - 余弦相似只产生候选/联想，**不证明身份一致、事实成立或两句话矛盾**。不再按相似度拼接文本、提升置信度或自动“改口”。
 - `reviseFact` 是显式、有来源的新版本写入：保留旧表征，以 `revises` 边相连；即使新文本与另一条相同，也不借用那条的身份/版本。
 
-**这是记忆检索边界，不是全产品多联系人隔离已经完成。** 当前 Web 默认只接 host；后端已支持 host/guest 会话映射，原始窗口、聊天缓存、余念按 conversationId 分区，关系状态按（像、联系人）存 `contacts.sqlite3`。同像的人格仍共用物理目录，记忆 scope 暂保持 `personaId:conversationId`（切人格时的共享语义是另一个待定项）。
+**这是记忆检索边界，不是全产品多联系人隔离已经完成。** 当前 Web 已支持 host / guest 多账号登录（guest 由 host 创建、不开放注册）；host/guest 身份关系、原始窗口、聊天缓存、余念按 conversationId 分区，关系状态按（像、联系人）存 `contacts.sqlite3`。同像的人格仍共用物理目录，记忆 scope 暂保持 `personaId:conversationId`（切人格时的共享语义是另一个待定项）。双向确认合并、操作账本、注入防护、host 跨 guest 管理视图等仍未实现（见 plan-multi-contact.md）。
 
 旧记忆没有被猜测归属，也不会自动上传。`includeLegacy` 是显式兼容开关；现在只对 host 的当前会话启用，guest 永远不开启。未带 scope 的 MemoryStore API 保留为维护接口，不应当用作联系人访问控制。
 

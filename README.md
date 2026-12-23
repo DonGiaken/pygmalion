@@ -200,7 +200,7 @@ docs/                          设计文档（讨论结论的封存）
   spec-subject.md              主体：人格 / 状态 / 表达 / 守卫 / 主动性
   spec-expression-baseline.md  表达层基线（L1 通用 + L3 硬约束）
   feature-personality-init.md  人格初始化与大五问卷匹配
-  feature-social-browsing.md   社交浏览与外部接触（未实现）
+  feature-social-browsing.md   社交浏览与外部接触（已实现：只读浏览）
   feature-voice.md             语音（MiniMax TTS / 音色管理）与边界
 
 prompts/                       提示词（数据，不是代码）
@@ -312,12 +312,12 @@ src/
 - [x] CLI 对话链路 + 端到端冒烟测试（26 项全通过）
 - [ ] 守卫层（一致性检查）
 - [ ] L2 生成器接入大五问卷（目前是纯随机）
-- [ ] 社交浏览（见 `docs/feature-social-browsing.md`）
-- [ ] 印象条目（impressions）尚无生产者
+- [x] 社交浏览（B 站 / Hacker News 只读浏览 → 印象 + 低权重记忆；公开发言未实现，见 `docs/feature-social-browsing.md`）
+- [x] 印象条目（impressions）由社交浏览产生
 
 ## 已知限制
 
-- **印象层（impressions）只有 schema，没有生产者** —— 它来自社交互动，社交未实现
+- **社交浏览目前只读** —— B 站 / Hacker News 浏览已接入，产生印象与低权重记忆；公开发言 / quote / 回应回流未实现（未决问题见 `docs/feature-social-browsing.md` §6）
 - **大五问卷未接入** —— 目前人格是纯随机生成，`docs/feature-personality-init.md` 的匹配流程还没做
 - **记忆召回用 SurrealDB HNSW KNN** —— 自动召回与 `recall` 先走 HNSW，再按 scope/source/可及性重排；只有同模型/同维数的向量参与检索，embedding 失败会直接报错；写入与图事务仍由 owner 原子快照保证；暂未实现分页加载或大规模性能验证
 - **守卫层未实现** —— 没有"她今天不像她"的检测

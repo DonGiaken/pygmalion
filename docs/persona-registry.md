@@ -25,8 +25,7 @@
 
 1. prompts 里的代词「她」（afterthought / extract / self-narrative）——
    待给 PersonaConfig 加 `pronoun` 字段后模板化；
-2. 前端 `public/index.html`：mode `"virgo"/"mira"` 与房间逻辑写死、
-   不读人格列表 —— 后端 API 已就绪，UI 切换是下一轮；
+2. 前端 `public/index.html`：mode `"virgo"/"mira"` 与镜子房间逻辑写死（像内人格列表与切换 UI 已实现：顶栏下拉 + 人设面板）；
 3. 单人类参与者 `"chen"`（server / session.attachDefaultChatLog）——
    这是**多关系**问题，属 docs/plan-multi-contact.md 的范围，与多人格正交；
 4. virgo 专属 QA 脚本（virgo-humanlike / virgo-afterthought /
@@ -95,5 +94,4 @@ CREATE TABLE personas (
 
 ## 6. 非目标（明确不做）
 
-- 不做多人格的前端 UI（本轮）；不做多关系/多人类参与者（见
-  plan-multi-contact.md）；不改 virgo 专属 QA 脚本的指向。
+- 不做多关系/多人类参与者（见 plan-multi-contact.md）；不改 virgo 专属 QA 脚本的指向。像内人格列表与切换 UI 已实现（顶栏下拉 + 人设面板）。
