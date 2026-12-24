@@ -8,12 +8,12 @@
  *  - embeddings sidecar 注入与非法 id 拒绝
  */
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { importBundle } from "../src/persona-import.ts";
-import { personaDir, personaMemoryDir } from "../src/paths.ts";
-import { getPersonaRecord } from "../src/registry.ts";
+import { personaDir, personaMemoryDir, personasRoot } from "../src/paths.ts";
+import { getPersonaRecord, syncAllFromDisk } from "../src/registry.ts";
 import { memoryIdentity, CANONICAL_SCOPE_ID } from "../src/memory/repository.ts";
 import { bindingVisibleTo } from "../src/memory/graph.ts";
 import { createMemoryRepository } from "../src/memory/surreal.ts";
@@ -306,5 +306,16 @@ console.log(`\n═════════════════════�
 console.log(`  通过 ${pass} · 失败 ${fail}`);
 for (const dir of tmpRoots) {
   rmSync(dir, { recursive: true, force: true });
+}
+// ★ 共享测试数据根（tmpdir()/pygmalion-test-data）跨套件共用：
+//   清掉本次导入的人格目录并修剪注册表，不留脏数据给别的套件。
+try {
+  const root = personasRoot();
+  for (const name of readdirSync(root)) {
+    if (name.startsWith("imp-")) rmSync(join(root, name), { recursive: true, force: true });
+  }
+  syncAllFromDisk();
+} catch (error) {
+  console.log(`  ⚠ 清理共享测试根失败：${(error as Error).message}`);
 }
 if (fail > 0) process.exitCode = 1;
