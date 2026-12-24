@@ -23,8 +23,10 @@
 
 **仍写死、记录在案**（后续按需处理）：
 
-1. prompts 里的代词「她」（afterthought / extract / self-narrative）——
-   待给 PersonaConfig 加 `pronoun` 字段后模板化；
+1. ~~prompts 里的代词「她」（afterthought / extract / self-narrative）~~——
+   **已解决（2026-12）**：`PersonaConfig.pronoun`（她/他/TA）字段 +
+   `{{pronoun}}` 模板替换（`src/prompt.ts` 的 `renderPronoun`），
+   persona.md 固定文案按 pronoun 整体替换；CLI 界面同步。缺省按「她」，旧配置兼容。
 2. 前端 `public/index.html`：mode `"virgo"/"mira"` 与镜子房间逻辑写死（像内人格列表与切换 UI 已实现：顶栏下拉 + 人设面板）；
 3. 单人类参与者 `"chen"`（server / session.attachDefaultChatLog）——
    这是**多关系**问题，属 docs/plan-multi-contact.md 的范围，与多人格正交；

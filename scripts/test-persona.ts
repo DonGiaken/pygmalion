@@ -255,6 +255,25 @@ console.log("\n── 语言风格不进 persona.md ──");
   else bad("只含固定三节", `缺少：${missing.join(" / ")}`);
 }
 
+console.log("\n── 代词（pronoun）──");
+{
+  // 随机人格默认「她」
+  const she = generatePersonaConfig({ id: "t", seed: 7 });
+  eq("默认 pronoun = 她", she.pronoun ?? "她", "她");
+
+  // 男性人格：persona.md 的固定文案整体替换为「他」，不留「她」
+  const he: PersonaConfig = { ...she, pronoun: "他" };
+  const mdHe = renderPersonaMarkdown(he);
+  if (!mdHe.includes("她")) ok("pronoun=他 时 persona.md 不含「她」");
+  else bad("pronoun=他 替换完整", mdHe.split("\n").find((l) => l.includes("她")) ?? "");
+
+  // 缺省 pronoun 字段时渲染仍按「她」（老配置兼容）
+  const { pronoun: _omit, ...legacy } = she;
+  const mdLegacy = renderPersonaMarkdown(legacy);
+  if (mdLegacy.includes("她")) ok("无 pronoun 字段的旧配置按「她」渲染");
+  else bad("旧配置兼容", "渲染结果不含「她」");
+}
+
 console.log(`\n════════════════════════════`);
 console.log(`  通过 ${pass} · 失败 ${fail}`);
 if (fail > 0) process.exitCode = 1;

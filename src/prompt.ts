@@ -138,6 +138,15 @@ export function loadExpressionBaseline(): string {
   return readFileSync(join(PROJECT_ROOT, "prompts", "expression.md"), "utf8");
 }
 
+/**
+ * 把提示词模板里的 {{pronoun}} 替换为人格代词（她/他/TA）。
+ * 缺省按「她」，保持旧行为；男性角色由 PersonaConfig.pronoun 指定。
+ * 见 docs/persona-registry.md（原 TODO：prompts 硬编码「她」）。
+ */
+export function renderPronoun(text: string, pronoun?: string): string {
+  return text.replaceAll("{{pronoun}}", pronoun ?? "她");
+}
+
 export function loadSelfNarrative(personaId: string): string | null {
   const path = join(personaDir(personaId), "memory", "self_narrative.md");
   if (!existsSync(path)) return null;

@@ -470,7 +470,7 @@ export class Session {
     this.saveMindCache();
     this.chatState = loadChatState(this.memoryDir, this.stateConversationId(), now);
     this.virgoState = loadVirgoState(this.memoryDir, now);
-    this.extractor = new Extractor(llm);
+    this.extractor = new Extractor(llm, this.persona.config.pronoun ?? "她");
     this.rng = rngFromEnv();
     this.messages = [];
   }
@@ -1109,7 +1109,7 @@ export class Session {
           this.llm,
           [
             { role: "system", content: `${nowLine(this.clock())}\n\n${prompt}` },
-            { role: "user", content: `他：${userText}\n\n她：${agentText}` },
+            { role: "user", content: `他：${userText}\n\n${this.persona.config.pronoun ?? "她"}：${agentText}` },
           ],
           { temperature: 1.0 },
         );
@@ -1832,6 +1832,7 @@ export class Session {
   async refreshNarrative(): Promise<string | null> {
     const narrative = await generateSelfNarrative(this.llm, {
       now: this.clock(),
+      pronoun: this.persona.config.pronoun ?? "她",
       personaText: this.persona.personaText,
       facts: this.scopedTopFacts(10).map((f) =>
         f.binding ? `[${f.binding.epistemic}；主体${f.binding.subjectIds.length ? "已绑定" : "未确认"}] ${f.text}` : f.text,

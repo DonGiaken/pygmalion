@@ -61,6 +61,9 @@ const llm = readLlmConfig();
 const session = new Session(PERSONA_ID, llm);
 await session.ready();
 
+/** CLI 界面里指代人格的代词（她/他/TA）。 */
+const pronoun = session.persona.config.pronoun ?? "她";
+
 const state = session.stateSummary();
 stdout.write(
   `\n[pygmalion] ${state.personaId} · ${state.typeLabel} · ${state.chronotype} · ${state.model}\n` +
@@ -95,7 +98,7 @@ async function main(): Promise<void> {
       try {
         const messages = await session.reachOut();
         if (messages.length > 0) {
-          stdout.write("\n[她先开口了]\n");
+          stdout.write(`\n[${pronoun}先开口了]\n`);
           // 主动搭话时没有"用户刚说的话"，传空串
           await printAsHuman(messages, "");
         }
@@ -145,9 +148,9 @@ async function main(): Promise<void> {
       if (input === "/memory") {
         const facts = session.memorySummary();
         if (facts.length === 0) {
-          stdout.write("[她还不记得什么。]\n");
+          stdout.write(`[${pronoun}还不记得什么。]\n`);
         } else {
-          stdout.write(`[她记得的 ${session.stateSummary().factCount} 件事]\n`);
+          stdout.write(`[${pronoun}记得的 ${session.stateSummary().factCount} 件事]\n`);
           for (const fact of facts) {
             stdout.write(
               `  · ${fact.text}  ` +
@@ -169,7 +172,7 @@ async function main(): Promise<void> {
       }
 
       if (messages.length === 0) {
-        stdout.write(session.lastTurnSilent ? "\n[她没回]\n" : "\n[她没有任何输出]\n");
+        stdout.write(session.lastTurnSilent ? `\n[${pronoun}没回]\n` : `\n[${pronoun}没有任何输出]\n`);
         prompt();
         continue;
       }
@@ -180,7 +183,7 @@ async function main(): Promise<void> {
   } finally {
     rl.close();
     await session.shutdown();
-    stdout.write(`\n[已保存。她记得 ${session.memory.factCount} 件事。]\n`);
+    stdout.write(`\n[已保存。${pronoun}记得 ${session.memory.factCount} 件事。]\n`);
   }
 }
 

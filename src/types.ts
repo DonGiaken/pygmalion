@@ -14,6 +14,7 @@ export type {
   BigFive,
   Chronotype,
   PersonaConfig,
+  Pronoun,
   TraitBands,
   TraitKey,
   Traits,

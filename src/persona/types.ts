@@ -40,9 +40,14 @@ export interface BigFive {
 
 export type Chronotype = "morning" | "night";
 
+/** 人称代词（用于提示词模板与展示）。缺省按「她」。 */
+export type Pronoun = "她" | "他" | "TA";
+
 export interface PersonaConfig {
   id: string;
   displayName: string;
+  /** 人称代词；缺省按「她」。见 docs/persona-registry.md（原 TODO：prompts 硬编码） */
+  pronoun?: Pronoun;
   /** 大五原始分 0-100 */
   bigFive?: BigFive;
   traits: Traits;
