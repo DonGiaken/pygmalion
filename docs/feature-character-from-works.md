@@ -258,18 +258,20 @@ Pygmalion 已有一份**事实标准**（`PersonaConfig` + `BehaviorSpec` +
 
 ---
 
-## 10. 代码落点（随结构定案更新）
+## 10. 代码落点（pygmalion 侧进度）
 
 提取侧已独立为 **yanshi** 仓（管线方案见
 [`yanshi/docs/pipeline.md`](../../yanshi/docs/pipeline.md)：单角色、场景级事件、
-本地文件 + staging）。pygmalion 侧剩余工作：
+本地文件 + staging）。pygmalion 侧：
 
 ```
 （pygmalion 仓）
-- pronoun 支持          PersonaConfig.pronoun + prompts 去硬编码「她」
-- pnpm persona import   协议 bundle 导入器（seed/snapshot 两种模式，
-                        参考 scripts/import-legacy-memory.ts 的直写模式）
-- registry              personas.kind = "character"（导入时显式登记）
-- 渲染改造              canon 记忆（source="canonical"）不加主语、不降权
-- 召回扩展              canonical scope 重绑（改写 binding）+ 跨 scope 召回决策
+- [x] pronoun 支持        PersonaConfig.pronoun（她/他/TA）+ {{pronoun}} 模板化
+                           + persona.md 按代词渲染 + CLI 界面（2026-12 已实现）
+- [x] pnpm persona import  seed 目录形态导入器：校验（哈希/值域/引用闭合）、
+                           拒绝覆盖、canonical scope 全域可见、canon 豁免归档、
+                           sidecar 向量注入、失败回滚；12 项隔离测试
+- [x] registry            personas.kind = "character"（config.kind 或 generatedBy 推导）
+- [ ] snapshot 导入        活人快照（含 rebase）未实现，明确拒绝；.tgz/加密包同
+- [ ] 多关系/多会话验证     canon 记忆对每个会话可见的端到端验证（web/多联系人）
 ```

@@ -13,7 +13,7 @@ import { isTestMode } from "../paths.ts";
 import { traceEnabled, traceEvent } from "../llm.ts";
 import { errorSummary, logError, logWarn } from "../log.ts";
 import {
-  MEMORY_TABLES, MemoryConflictError, isId, isObject,
+  CANONICAL_SCOPE_ID, MEMORY_TABLES, MemoryConflictError, isId, isObject,
   memoryStoreId, testMemoryRepository,
   type MemoryCommit, type MemoryRecord, type MemoryMessageSearchInput,
   type MemoryRepository, type MemorySearchHit, type MemorySearchInput,
@@ -362,11 +362,13 @@ export class SurrealMemoryRepository implements MemoryRepository {
     let scopeClause = "";
     if (input.scopeId) {
       params["scope"] = input.scopeId;
+      params["canonical"] = CANONICAL_SCOPE_ID;
       const binding = memoryPhysicalTable("memory_binding");
+      // ★ canonical scope（人格协议出厂记忆）对该人格所有会话可见。
       scopeClause = input.includeLegacy
-        ? `AND (sourceId IN (SELECT VALUE sourceId FROM ${binding} WHERE storeId = $sid AND data.scopeId = $scope)
+        ? `AND (sourceId IN (SELECT VALUE sourceId FROM ${binding} WHERE storeId = $sid AND (data.scopeId = $scope OR data.scopeId = $canonical))
               OR sourceId NOT IN (SELECT VALUE sourceId FROM ${binding} WHERE storeId = $sid))`
-        : `AND sourceId IN (SELECT VALUE sourceId FROM ${binding} WHERE storeId = $sid AND data.scopeId = $scope)`;
+        : `AND sourceId IN (SELECT VALUE sourceId FROM ${binding} WHERE storeId = $sid AND (data.scopeId = $scope OR data.scopeId = $canonical))`;
     }
     const sql = `
       SELECT sourceId, vector::distance::knn() AS distance

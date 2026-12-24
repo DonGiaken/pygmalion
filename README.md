@@ -363,12 +363,33 @@ pnpm mira test            # 38 项端到端冒烟，不需要 key ✓
 
 ```bash
 pnpm new-persona 小满        # 随机生成一个新人格（或 mira build 从语料长一个）
+pnpm persona import <bundle-dir> --yes   # 导入人格协议 seed 包（yanshi 产出，见下）
 curl localhost:8787/api/personas            # 人格列表与 active
 curl -X POST localhost:8787/api/personas/active -d '{"id":"小满"}'   # 切换
 ```
 
 服务端按请求的 `persona` 字段路由到对应人格（每人独立的记忆/状态/对话），
 `PYGMALION_PERSONA` 环境变量仍是显式覆盖。
+
+### 人格协议导入（作品角色）
+
+[人格协议](../../persona-protocol/docs/persona-protocol.md)（v0.2）是"一个人"的
+跨项目交换标准；[yanshi](../../yanshi/docs/pipeline.md)（造像工厂）从文学/影视
+作品提取角色，产出 **seed 人格包**。导入：
+
+```bash
+pnpm persona import <bundle-dir>            # dry-run：校验 + 计划
+pnpm persona import <bundle-dir> --yes      # 真跑
+pnpm test:import                            # 导入隔离测试（11 项）
+```
+
+- v1 只导入 seed（出厂人格）的目录形态；snapshot（活人快照）与 .tgz/加密包
+  明确拒绝，不静默降级；
+- 出厂记忆（`source="canonical"`、scope `canonical`）对该人格**所有会话可见**，
+  豁免寿命归档（人格基底不遗忘）；文字向量缺省由运行时逐批补算；
+- 拒绝覆盖：注册表已有该人格/目录已存在/记忆 owner 非空 → 整体拒绝（人格不换）；
+- 导入即入注册表（`kind="character"`），重启后在网页顶栏下拉选择。
+  支持 `pronoun` 他/她/TA（提示词与 persona.md 按代词渲染）。
 
 ### 聊天
 

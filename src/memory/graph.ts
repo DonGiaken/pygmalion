@@ -3,7 +3,7 @@ import type {
   MemoryActivationRecord, MemoryBinding, MemoryEpisode, MemoryEvidence,
   MemoryRelation, MemoryWriteContext, RecallOptions,
 } from "./model.ts";
-import { sameMemoryValue, type MemoryChange, type MemoryRecord } from "./repository.ts";
+import { CANONICAL_SCOPE_ID, sameMemoryValue, type MemoryChange, type MemoryRecord } from "./repository.ts";
 
 export function memoryIdentity(parts: string[]): string {
   return createHash("sha256").update(JSON.stringify(parts)).digest("hex");
@@ -79,9 +79,7 @@ export class MemoryGraph {
   }
 
   visible(id: string, options: RecallOptions): boolean {
-    if (!options.scopeId) return true; // unscoped maintenance/debug API, not a contact boundary
-    const binding = this.bindings.get(id);
-    return binding ? binding.scopeId === options.scopeId : options.includeLegacy === true;
+    return bindingVisibleTo(this.bindings.get(id), options);
   }
 
   /** Identical event IDs must never be silently reused for a different source. */
@@ -182,4 +180,16 @@ export class MemoryGraph {
     for (const [key, activation] of this.activations) if (activation.memoryId === id) this.activations.delete(key);
     // Evidence belongs to the source-retention policy, not to cognitive forgetting.
   }
+}
+
+/**
+ * 绑定对某次召回是否可见。
+ * ★ canonical scope（人格协议出厂记忆）对该人格所有会话可见，不随会话隔离；
+ *   unscoped（无 scopeId）是维护/调试 API，不是联系人边界。
+ */
+export function bindingVisibleTo(binding: MemoryBinding | undefined, options: RecallOptions): boolean {
+  if (!options.scopeId) return true;
+  return binding
+    ? binding.scopeId === options.scopeId || binding.scopeId === CANONICAL_SCOPE_ID
+    : options.includeLegacy === true;
 }

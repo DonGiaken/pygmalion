@@ -6,6 +6,13 @@ import { logWarn } from "../log.ts";
 /** Durable domain records. Payloads are nested under data, so domain id/in/out are safe. */
 export type MemoryTable = "memory_trace" | "memory_evidence" | "memory_episode" |
   "memory_binding" | "memory_relation" | "memory_activation" | "memory_link";
+
+/**
+ * 出厂记忆（人格协议 L4）的 scope 占位符：绑定到 "canonical" 的记忆对该人格的
+ * **所有会话**可见（见 graph.recall 与 SurrealDB search 的 scope 子句），
+ * 不随会话隔离。仅由 persona import 写入。
+ */
+export const CANONICAL_SCOPE_ID = "canonical";
 export interface MemoryRecord {
   table: MemoryTable;
   id: string;

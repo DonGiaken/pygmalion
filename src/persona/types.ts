@@ -48,6 +48,8 @@ export interface PersonaConfig {
   displayName: string;
   /** 人称代词；缺省按「她」。见 docs/persona-registry.md（原 TODO：prompts 硬编码） */
   pronoun?: Pronoun;
+  /** 人格协议 L0 的 kind（persona/mira/character）透传；注册表优先取它，否则按 generatedBy 推导。 */
+  kind?: string;
   /** 大五原始分 0-100 */
   bigFive?: BigFive;
   traits: Traits;

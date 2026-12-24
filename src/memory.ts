@@ -1625,6 +1625,9 @@ export class MemoryStore {
         for (const row of draft.rows) {
           if (count >= 64) break;
           if (!["fact", "image", "image-detail", "image-element"].includes(row.kind) || row.archivedAt) continue;
+          // ★ 出厂记忆（人格协议，source=canonical）豁免寿命归档：人格基底不遗忘。
+          //   手动 /forget 仍可用于纠正记错的内容（豁免只针对时间衰减）。
+          if (row.source === "canonical") continue;
           if (draft.effectiveStrength(row, new Date(stamp * 1000)) < 0.02) {
             row.archivedAt = stamp;
             count++;
