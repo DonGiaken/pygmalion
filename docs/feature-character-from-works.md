@@ -211,6 +211,9 @@ mira build 已经是一条完整的「语料 → 可运行人格」管线：
 1. **提取侧独立项目**：放在 `agent/` 下与 pygmalion 平行，命名 **偃师（yanshi）**
    —— 取自《列子·汤问》"偃师造倡"，东方造人典故，与皮格马利翁造像互文。
 2. **协议独立成仓**：spec + JSON Schema + 校验器为第三个仓库，两个项目各自引用。
+   → 已建 [`persona-protocol`](../../persona-protocol/README.md)，首版草案
+   [`docs/persona-protocol.md`](../../persona-protocol/docs/persona-protocol.md)
+   已覆盖 L0–L7 分层、seed/snapshot 两种工件、迁移/克隆与时间 rebase 规则。
 3. **协议定义"活人快照"**：不只定义出厂人格，还覆盖一个人运行后的完整状态
    （含积累的记忆与关系状态）——人格包是"这个人此刻的全部"，可在宿主间
    搬迁。这是用户明确的选择，与"像可重建、人生不可复制"的顾虑做了取舍。
