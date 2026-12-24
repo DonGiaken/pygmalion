@@ -204,12 +204,16 @@ mira build 已经是一条完整的「语料 → 可运行人格」管线：
 
 ---
 
-## 9. 人格协议与项目结构（方向已定；协议内容为本对话当前议题）
+## 9. 人格协议与项目结构（方向已定；协议细节在独立仓讨论）
 
-用户拍板：**提取侧做成独立项目，放在 `agent/` 目录下与 pygmalion 平行**
-（项目名待定）。两者生成的**人格符合同一个标准 —— 人格协议
-（Persona Protocol）**。协议目前尚未定义，是接下来主要讨论的议题；
-协议定了之后再落项目骨架。
+用户拍板的三件事：
+
+1. **提取侧独立项目**：放在 `agent/` 下与 pygmalion 平行，命名 **偃师（yanshi）**
+   —— 取自《列子·汤问》"偃师造倡"，东方造人典故，与皮格马利翁造像互文。
+2. **协议独立成仓**：spec + JSON Schema + 校验器为第三个仓库，两个项目各自引用。
+3. **协议定义"活人快照"**：不只定义出厂人格，还覆盖一个人运行后的完整状态
+   （含积累的记忆与关系状态）——人格包是"这个人此刻的全部"，可在宿主间
+   搬迁。这是用户明确的选择，与"像可重建、人生不可复制"的顾虑做了取舍。
 
 ### 9.1 为什么这个方向是对的
 
@@ -219,20 +223,31 @@ mira build 已经是一条完整的「语料 → 可运行人格」管线：
   协议是唯一的耦合点 —— 先定协议，两边就不会漂移；
 - 作品素材（`data/works/`）与私人聊天数据（记忆库）本就该隔离。
 
-### 9.2 人格协议需要覆盖什么（草案范围，供协议讨论用）
+### 9.2 协议的两种工件形态（讨论结论）
+
+| 工件 | 谁产出 | 内容 | 语义 |
+|---|---|---|---|
+| **seed（出厂人格）** | 造像管道（yanshi / mira） | 身份 + 特质 + 表达 + 叙事 + 出厂记忆 | "这个人是谁"（新生儿） |
+| **snapshot（活人快照）** | 宿主导出 | seed 全部 + 积累记忆 + 运行状态（affect/mind）+ 世系元数据 | "这个人此刻的全部"（一生中的一刻） |
+
+同一套 schema、逐层可选，`artifactKind` 区分。快照带来的三个新议题
+（迁移 vs 克隆、含哪些状态、时间/衰减时钟）随协议讨论在独立仓展开。
+
+### 9.3 人格协议需要覆盖什么（草案范围）
 
 Pygmalion 已有一份**事实标准**（`PersonaConfig` + `BehaviorSpec` +
 `persona.md` + 记忆 schema `pyg_memory_v1_*`），协议把它正式化并加版本：
 
-| 部分 | 内容 | 现状 |
+| 层 | 内容 | 现状 |
 |---|---|---|
-| identity | id / displayName / kind / pronoun / generatedBy / provenance（作品与语料来源） | 已有，缺 `pronoun` 与 provenance 字段 |
-| traits | 大五 + 四维分数 + bands + typeLabel + chronotype + moodBaseline | 已是事实标准 |
-| behavior | BehaviorSpec（可测参数：条数/长度/标点/提问率/emoji/词表） | 已是事实标准 |
-| narrative | persona.md（人格说明书）+ self_narrative.md（第一人称） | 已是事实标准 |
-| memory | 记忆记录 schema（trace/evidence/episode/binding/relation/activation/link）+ 交换格式（导出 JSONL）+ 故事时间坐标 | 运行时是 SurrealDB；交换格式待定 |
-| appearance/voice | 像/音色引用（可空，v1 不含） | 已有注册表 |
-| version | 协议版本号，宿主拒绝不兼容产物 | 待加 |
+| L0 身份 | id / displayName / kind / pronoun / generatedBy / provenance | 缺 `pronoun` 与 provenance |
+| L1 特质 | 大五 + 四维分数 + bands + typeLabel + chronotype + moodBaseline | 已是事实标准 |
+| L2 表达 | BehaviorSpec（可测参数） | 已是事实标准 |
+| L3 叙事 | persona.md + self_narrative.md | 已是事实标准 |
+| L4 记忆 | 记忆记录 schema（trace/evidence/episode/binding/relation/link）+ 交换格式（JSONL）+ 故事时间坐标 | SurrealDB 运行时；交换格式待定 |
+| L5 外观/声音 | 像/音色引用（v1 留空） | 已有注册表，预留 |
+| L6 状态（仅 snapshot） | affect/mind 等运行状态 | 待定（会话级状态不含） |
+| L7 世系（仅 snapshot） | takenAt / sourceHost / forkedFrom / lineage | 待定 |
 
 ---
 
