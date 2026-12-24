@@ -18,8 +18,8 @@
 
 > 模型名以 [官方文档](https://api-docs.deepseek.com/zh-cn/) 为准：
 > `deepseek-flash`（快、便宜，对话够用）或 `deepseek-v4-pro`（更强、更贵）。
-> V4 系默认开思考模式，本服务默认关掉（`LLM_THINKING=off`）——
-> 实测回复一个"好"字要花 28 个 reasoning token，对聊天是纯负担。
+> V4 系模型的思考模式默认启用。思考会增加延迟和输出计费，
+> 是否关闭由部署者自己取舍：`LLM_THINKING=off` 可显式关闭。
 
 ---
 
