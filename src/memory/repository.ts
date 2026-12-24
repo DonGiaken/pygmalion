@@ -57,6 +57,12 @@ export interface MemoryRepository {
   readonly storeId: string;
   load(): Promise<MemorySnapshot>;
   commit(commit: MemoryCommit): Promise<number>;
+  /**
+   * 批量写入（与 commit 同语义，但把多条 UPSERT 合并进少量网络往返）。
+   * 导入/重建等一次写入上千条记录的场景必须用它 —— 逐条 commit 在本机
+   * 实测 ≈1 秒/条，2082 条要一个小时（见 persona-import 的教训）。
+   */
+  commitBulk?(commit: MemoryCommit): Promise<number>;
   /** Optional cheap revision probe; lets readers skip a full snapshot when unchanged. */
   getRevision?(): Promise<number>;
   /** Database-side HNSW/KNN search. Repositories that omit it use the test-only fallback. */
@@ -130,6 +136,10 @@ export class InMemoryMemoryRepository implements MemoryRepository {
     this.snapshot = { revision: this.snapshot.revision + 1, records: [...records.values()] };
     this.commits.set(commit.operationId, { payload, revision: this.snapshot.revision });
     return this.snapshot.revision;
+  }
+  /** 测试替身：与 commit 同路径（同一套校验），只差一个名字。 */
+  commitBulk(commit: MemoryCommit): Promise<number> {
+    return this.commit(commit);
   }
 }
 export const MEMORY_TABLES: readonly MemoryTable[] = ["memory_trace", "memory_evidence", "memory_episode",

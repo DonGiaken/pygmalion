@@ -232,6 +232,44 @@ async function commitChanges(db: Surreal, storeId: string, input: MemoryCommit):
   return input.expectedRevision + 1;
 }
 
+/** 每条语句合并进一次 RPC 的条数上限（导入 2082 条时逐条 ≈1 小时 → 约 21 次 RPC）。 */
+const BULK_STATEMENT_BATCH = 100;
+
+async function commitBulkChanges(db: Surreal, storeId: string, input: MemoryCommit): Promise<number> {
+  const total = input.changes.length;
+  for (let start = 0; start < input.changes.length; start += BULK_STATEMENT_BATCH) {
+    const batch = input.changes.slice(start, start + BULK_STATEMENT_BATCH);
+    const statements: string[] = [];
+    const params: Record<string, unknown> = {};
+    batch.forEach((change, j) => {
+      const table = memoryPhysicalTable(change.table);
+      if (change.data === null) {
+        statements.push(`DELETE ${table} WHERE storeId = $sid AND sourceId = $id${j};`);
+        params[`id${j}`] = change.id;
+      } else {
+        statements.push(`UPSERT ${table} CONTENT { storeId: $sid, sourceId: $id${j}, data: $data${j} } WHERE storeId = $sid AND sourceId = $id${j};`);
+        params[`id${j}`] = change.id;
+        params[`data${j}`] = change.data;
+      }
+    });
+    const sql = statements.join("\n");
+    await tracedQuery(
+      {
+        op: "write", stage: "commit-bulk", storeId, table: "bulk", action: "upsert",
+        index: start, total, sql: `${statements[0] ?? ""}\n…（本批 ${statements.length} 条语句）`, params,
+      },
+      () => db.query(sql, { sid: storeId, ...params }).requestTimeout(QUERY_TIMEOUT_MS).collect(),
+    );
+  }
+  const ownerSql = `UPSERT ${MEMORY_PREFIX}owner CONTENT { storeId: $sid, data: { revision: $rev } } WHERE storeId = $sid;`;
+  const ownerParams = { sid: storeId, rev: input.expectedRevision + 1 };
+  await tracedQuery(
+    { op: "write", stage: "commit-bulk", storeId, table: `${MEMORY_PREFIX}owner`, action: "upsert", index: total, total, revision: input.expectedRevision + 1, sql: ownerSql, params: ownerParams },
+    () => db.query(ownerSql, ownerParams).requestTimeout(QUERY_TIMEOUT_MS).collect(),
+  );
+  return input.expectedRevision + 1;
+}
+
 export class SurrealMemoryRepository implements MemoryRepository {
   readonly storeId: string;
   readonly #options: RemoteSurrealOptions;
@@ -473,6 +511,18 @@ export class SurrealMemoryRepository implements MemoryRepository {
       if (error instanceof MemoryConflictError) throw error;
       reportMemoryFailure("commit", error);
       fail("unavailable", "SurrealDB memory commit failed; reload before further writes.");
+    }
+  }
+
+  /** 批量写入：多条语句合并进少量 RPC（导入/重建上千条记录时逐条 commit 要几十分钟）。 */
+  async commitBulk(input: MemoryCommit): Promise<number> {
+    const db = await this.#conn();
+    try {
+      return await commitBulkChanges(db, this.storeId, input);
+    } catch (error: unknown) {
+      if (error instanceof MemoryConflictError) throw error;
+      reportMemoryFailure("commitBulk", error);
+      fail("unavailable", "SurrealDB memory bulk commit failed; reload before further writes.");
     }
   }
 }

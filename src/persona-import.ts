@@ -286,12 +286,18 @@ async function checkTarget(id: string, ctx: ImportContext, hard: boolean): Promi
   }
 }
 
+/** 批量提交入口：优先 commitBulk（上千条记录逐条 commit 要几十分钟，见 repository 注释）。 */
+function bulkCommit(repository: MemoryRepository, input: { expectedRevision: number; operationId: string; changes: Array<{ table: MemoryTable; id: string; data: Record<string, unknown> | null }> }): Promise<number> {
+  if (repository.commitBulk) return repository.commitBulk(input);
+  return repository.commit(input);
+}
+
 /** 记忆提交失败后的尽力清理：删除本次写入的记录，保证可重试。 */
 async function cleanupRecords(repository: MemoryRepository, records: MemoryRecord[]): Promise<void> {
   try {
     const revision = await repository.getRevision?.().catch(() => null);
     if (revision === null || revision === undefined) return;
-    await repository.commit({
+    await bulkCommit(repository, {
       expectedRevision: revision,
       operationId: randomUUID(),
       changes: records.map((r) => ({ table: r.table, id: r.id, data: null })),
@@ -367,7 +373,7 @@ export async function importBundle(bundleDir: string, options: ImportOptions): P
   //    本地文件随后；注册表最后。任何一步失败都尽力回滚，保证可重试。
   const repository = createMemoryRepository(personaMemoryDir(personaId));
   try {
-    await repository.commit({
+    await bulkCommit(repository, {
       expectedRevision: expectedRevision ?? 0,
       operationId: randomUUID(),
       changes: records.map((r) => ({ table: r.table, id: r.id, data: r.data })),
