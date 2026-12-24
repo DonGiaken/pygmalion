@@ -236,10 +236,14 @@ mira build 已经是一条完整的「语料 → 可运行人格」管线：
 同一套 schema、逐层可选，`artifactKind` 区分。快照带来的三个新议题
 （迁移 vs 克隆、含哪些状态、时间/衰减时钟）随协议讨论在独立仓展开。
 
-### 9.3 人格协议需要覆盖什么（草案范围）
+### 9.3 人格协议需要覆盖什么（草案范围，权威定义见协议仓 v0.2）
 
 Pygmalion 已有一份**事实标准**（`PersonaConfig` + `BehaviorSpec` +
-`persona.md` + 记忆 schema `pyg_memory_v1_*`），协议把它正式化并加版本：
+`persona.md` + 记忆 schema `pyg_memory_v1_*`），协议把它正式化并加版本。
+下表仅为当时讨论的草案范围，**现行权威**在
+[`persona-protocol/docs/persona-protocol.md`](../../persona-protocol/docs/persona-protocol.md)
+（含评审修正：meta 为 JSON 字符串、moodBaseline ∈ [−0.25,+0.25]、rebase
+正/负面清单、加密 v1 必选、canon 记忆豁免归档、记录 id 不变量等）。
 
 | 层 | 内容 | 现状 |
 |---|---|---|
@@ -254,15 +258,18 @@ Pygmalion 已有一份**事实标准**（`PersonaConfig` + `BehaviorSpec` +
 
 ---
 
-## 10. 代码落点（草案，随协议结论调整；暂不落地，等新项目骨架）
+## 10. 代码落点（随结构定案更新）
+
+提取侧已独立为 **yanshi** 仓（管线方案见
+[`yanshi/docs/pipeline.md`](../../yanshi/docs/pipeline.md)：单角色、场景级事件、
+本地文件 + staging）。pygmalion 侧剩余工作：
 
 ```
-src/character/            角色域模块（纯函数，自持，仿 src/persona、src/mira-persona.ts）
-  types.ts                作品/章节/事件/角色领域类型
-  work.ts                 章节切分、字幕解析、id 生成
-  events.ts               事件时间线 → 记忆投影（合成时间戳、视角过滤）
-scripts/character-build.ts  编排入口（仿 mira-build.ts）
-prompts/character-*.md      角色识别 / 人格反推 / 事件抽取 / 自我叙事
-data/works/<workId>/        用户自备素材（gitignored）
-registry：personas.kind = "character"（+ works 表，若选 §4 选项 B）
+（pygmalion 仓）
+- pronoun 支持          PersonaConfig.pronoun + prompts 去硬编码「她」
+- pnpm persona import   协议 bundle 导入器（seed/snapshot 两种模式，
+                        参考 scripts/import-legacy-memory.ts 的直写模式）
+- registry              personas.kind = "character"（导入时显式登记）
+- 渲染改造              canon 记忆（source="canonical"）不加主语、不降权
+- 召回扩展              canonical scope 重绑（改写 binding）+ 跨 scope 召回决策
 ```
