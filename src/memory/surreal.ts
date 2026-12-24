@@ -259,18 +259,25 @@ export class SurrealMemoryRepository implements MemoryRepository {
           // Surface SDK-level failures (transport, auth renewal, reconnect) in the log
           // instead of leaving them only on an unobserved event emitter.
           db.subscribe("error", (error: unknown) => logWarn("memory/surreal/sdk-error", error));
-          // Official SDK connection recipe: hand the static system credentials to
-          // connect() and let the SDK own reconnection and session renewal. No
-          // per-request credential resolver or app-level auth reconnect loop.
+          // Official SDK recipe for a long-lived service connection: resolve the
+          // database credentials per request. Static connect() credentials worked
+          // initially but became anonymous after the session expired (2026-12-24,
+          // every revision check), so use the SDK's documented resolver option.
+          // No custom auth retry/reset loop: the SDK owns reconnection and renewal.
+          const credentials = {
+            namespace: options.namespace,
+            database: options.database,
+            username: options.username,
+            password: options.password,
+          };
           await db.connect(options.url, {
             namespace: options.namespace,
             database: options.database,
             requestTimeout: QUERY_TIMEOUT_MS,
             authentication: {
-              namespace: options.namespace,
-              database: options.database,
-              username: options.username,
-              password: options.password,
+              resolve: () => credentials,
+              when: "request",
+              cache: "until-expiry",
             },
           });
           emitSurreal("surreal-connect", { ok: true, durationMs: Date.now() - startedAt, storeId: this.storeId });
