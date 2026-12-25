@@ -40,15 +40,26 @@ async function main(): Promise<void> {
     await db.use({ namespace: options.namespace, database: options.database });
     try {
       let changed = 0;
-      // 1) binding / evidence / episode：MERGE 只改 data.scopeId，其余字段不动
+      // 1) binding / evidence / episode：只改 data.scopeId。
+      //    ★ 分批 UPDATE（每批 500）：一次 UPDATE 全表会整批物化在数据库内存里，
+      //      实测把 512m 上限的库容器打 OOM 重启（数据库纪律：写路径分批）。
       for (const table of ["pyg_memory_v1_binding", "pyg_memory_v1_evidence", "pyg_memory_v1_episode"]) {
-        const sql = `UPDATE ${table} SET data.scopeId = $scope WHERE storeId = $sid AND data.scopeId NOT IN [$canonical, $scope] RETURN count();`;
-        const params = { sid: storeId, scope, canonical: CANONICAL_SCOPE_ID };
-        const [rows] = await db.query(sql, params).collect();
-        const count = Number((rows as Array<{ count: number }>)?.[0]?.count ?? 0);
-        if (count > 0) {
+        if (!yes) {
+          const countSql = `SELECT count() FROM ${table} WHERE storeId = $sid AND data.scopeId NOT IN [$canonical, $scope] GROUP ALL;`;
+          const [rows] = await db.query(countSql, { sid: storeId, scope, canonical: CANONICAL_SCOPE_ID }).collect();
+          const count = Number((rows as Array<{ count: number }>)?.[0]?.count ?? 0);
+          if (count > 0) console.log(`  ${avatar.id} ${table}：${count} 条（DRY-RUN）`);
           changed += count;
-          console.log(`  ${avatar.id} ${table}：${count} 条（${yes ? "已改" : "DRY-RUN"}）`);
+          continue;
+        }
+        for (;;) {
+          const sql = `UPDATE ${table} SET data.scopeId = $scope WHERE storeId = $sid AND data.scopeId NOT IN [$canonical, $scope] LIMIT 500 RETURN count();`;
+          const params = { sid: storeId, scope, canonical: CANONICAL_SCOPE_ID };
+          const [rows] = await db.query(sql, params).collect();
+          const count = Number((rows as Array<{ count: number }>)?.[0]?.count ?? 0);
+          if (count <= 0) break;
+          changed += count;
+          console.log(`  ${avatar.id} ${table}：+${count} 条`);
         }
       }
       // 2) relation：只取轻量字段（不含向量），重算 scope 派生的 id
