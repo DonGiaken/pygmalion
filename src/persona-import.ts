@@ -47,8 +47,8 @@ function deriveKey(passphrase: string, salt: Buffer): Buffer {
   return scryptSync(passphrase, salt, KEY_LEN, { N: SCRYPT_N, r: SCRYPT_R, p: SCRYPT_P, maxmem: 64 * 1024 * 1024 });
 }
 
-/** 目录 → 加密 tgz（tar.gz 内容为该目录下文件，不含顶层目录名）。宿主导出/未来 snapshot 用。 */
-export function packPersonaBundle(bundleDir: string, outPath: string, passphrase: string): string {
+/** 目录 → tgz：不传口令 = 明文 tar.gz；传口令 = AES-256-GCM 加密（协议 §7.1）。 */
+export function packPersonaBundle(bundleDir: string, outPath: string, passphrase?: string): string {
   if (!existsSync(bundleDir) || !lstatSync(bundleDir).isDirectory()) {
     throw new Error(`bundle 目录不存在：${bundleDir}`);
   }
@@ -56,6 +56,10 @@ export function packPersonaBundle(bundleDir: string, outPath: string, passphrase
   try {
     execFileSync("tar", ["-czf", tmpTar, "-C", bundleDir, "."], { stdio: "pipe" });
     const plain = readFileSync(tmpTar);
+    if (!passphrase) {
+      writeFileSync(outPath, plain);
+      return outPath;
+    }
     const salt = randomBytes(SALT_LEN);
     const nonce = randomBytes(NONCE_LEN);
     const cipher = createCipheriv("aes-256-gcm", deriveKey(passphrase, salt), nonce);
@@ -68,23 +72,33 @@ export function packPersonaBundle(bundleDir: string, outPath: string, passphrase
   }
 }
 
-/** 加密 tgz → 临时目录。口令错误抛错（GCM tag 校验失败），不留半成品。 */
-export function unpackPersonaBundle(tgzPath: string, passphrase: string): string {
+const GZIP_MAGIC = [0x1f, 0x8b];
+
+/** tgz → 临时目录：按 gzip 魔数自动识别明文/加密；加密需要口令，口令错误抛错。 */
+export function unpackPersonaBundle(tgzPath: string, passphrase?: string): string {
   if (!existsSync(tgzPath) || !lstatSync(tgzPath).isFile()) {
     throw new Error(`找不到包文件：${tgzPath}`);
   }
-  const envelope = readFileSync(tgzPath);
-  if (envelope.length < SALT_LEN + NONCE_LEN + TAG_LEN) {
-    throw new Error("包文件损坏：长度小于加密信封最小值");
+  const head = readFileSync(tgzPath);
+  let plain: Buffer;
+  if (head.length >= 2 && head[0] === GZIP_MAGIC[0] && head[1] === GZIP_MAGIC[1]) {
+    plain = head;
+  } else {
+    if (!passphrase) {
+      throw new Error("这是加密包，需要口令");
+    }
+    if (head.length < SALT_LEN + NONCE_LEN + TAG_LEN) {
+      throw new Error("包文件损坏：长度小于加密信封最小值");
+    }
+    const salt = head.subarray(0, SALT_LEN);
+    const nonce = head.subarray(SALT_LEN, SALT_LEN + NONCE_LEN);
+    const ctAndTag = head.subarray(SALT_LEN + NONCE_LEN);
+    const ciphertext = ctAndTag.subarray(0, ctAndTag.length - TAG_LEN);
+    const tag = ctAndTag.subarray(ctAndTag.length - TAG_LEN);
+    const decipher = createDecipheriv("aes-256-gcm", deriveKey(passphrase, salt), nonce);
+    decipher.setAuthTag(tag);
+    plain = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
   }
-  const salt = envelope.subarray(0, SALT_LEN);
-  const nonce = envelope.subarray(SALT_LEN, SALT_LEN + NONCE_LEN);
-  const ctAndTag = envelope.subarray(SALT_LEN + NONCE_LEN);
-  const ciphertext = ctAndTag.subarray(0, ctAndTag.length - TAG_LEN);
-  const tag = ctAndTag.subarray(ctAndTag.length - TAG_LEN);
-  const decipher = createDecipheriv("aes-256-gcm", deriveKey(passphrase, salt), nonce);
-  decipher.setAuthTag(tag);
-  const plain = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
   const dest = mkdtempSync(join(tmpdir(), "persona-unpack-"));
   const tmpTar = join(dest, "bundle.tar");
   try {
@@ -380,21 +394,17 @@ export async function importBundle(bundleDir: string, options: ImportOptions): P
   const ctx = new ImportContext();
   const yes = options.yes === true;
 
-  // ── 加密包：.persona.tgz → 解包到临时目录（口令错误/文件损坏明确报错）
+  // ── .persona.tgz → 解包到临时目录（明文包免口令；加密包口令错误/文件损坏明确报错）
   let resolvedDir = bundleDir;
   let unpackTemp: string | null = null;
   if (bundleDir.toLowerCase().endsWith(".tgz")) {
-    const passphrase = options.password?.trim() || process.env["PERSONA_PASSPHRASE"]?.trim();
-    if (!passphrase) {
-      ctx.fail("加密包需要口令：--password=… 或 PERSONA_PASSPHRASE 环境变量");
-      return finish(ctx, "", "", "", 0);
-    }
+    const passphrase = options.password?.trim() || process.env["PERSONA_PASSPHRASE"]?.trim() || undefined;
     try {
       unpackTemp = unpackPersonaBundle(bundleDir, passphrase);
       resolvedDir = unpackTemp;
     } catch (error) {
       logError("persona-import/unpack", error);
-      ctx.fail(`解包失败（口令错误或文件损坏）：${(error as Error).message}`);
+      ctx.fail(`解包失败：${(error as Error).message}`);
       return finish(ctx, "", "", "", 0);
     }
   }

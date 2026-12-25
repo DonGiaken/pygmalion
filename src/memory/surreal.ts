@@ -294,8 +294,8 @@ async function commitChanges(db: Surreal, storeId: string, input: MemoryCommit):
   return input.expectedRevision + 1;
 }
 
-/** 每条语句合并进一次 RPC 的条数上限（导入 2082 条时逐条 ≈1 小时 → 约 21 次 RPC）。 */
-const BULK_STATEMENT_BATCH = 100;
+/** 每条语句合并进一次 RPC 的条数上限（导入 9217 条 ≈ 19 次 RPC ≈ 半分钟）。 */
+const BULK_STATEMENT_BATCH = 500;
 
 async function commitBulkChanges(db: Surreal, storeId: string, input: MemoryCommit): Promise<number> {
   const total = input.changes.length;

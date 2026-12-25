@@ -324,9 +324,21 @@ console.log("\n── 加密包（.persona.tgz）──");
 
   const missing = await importBundle(tgz, { yes: true });
   if (!missing.ok && missing.errors.some((e) => e.includes("口令"))) {
-    ok("缺口令明确报错");
+    ok("加密包缺口令明确报错");
   } else {
-    bad("缺口令明确报错", JSON.stringify(missing.errors));
+    bad("加密包缺口令明确报错", JSON.stringify(missing.errors));
+  }
+
+  // 明文包（默认）：不设口令，导入也不需口令
+  const plainDir = temporaryDir("imp-plain-${UID}-");
+  makeBundle(plainDir, { id: `imp-plain-${UID}` });
+  const plainTgz = join(plainDir, `imp-plain-${UID}.persona.tgz`);
+  packPersonaBundle(plainDir, plainTgz);
+  const plainImported = await importBundle(plainTgz, { yes: true });
+  if (plainImported.ok && getPersonaRecord(`imp-plain-${UID}`)?.kind === "character") {
+    ok("明文包免口令导入成功");
+  } else {
+    bad("明文包免口令导入成功", JSON.stringify(plainImported.errors));
   }
 }
 

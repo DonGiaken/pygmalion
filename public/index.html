@@ -742,12 +742,15 @@
         <h4>添加像</h4>
         <div class="modal-row"><span>名字</span><input id="acAvatarName" maxlength="32" placeholder="新像的名字"></div>
         <button id="acCreateAvatar" class="ac-btn primary">创建像</button>
-        <div class="modal-row ac-gap"><span>选择文件</span><input type="file" id="acImportFile" accept=".persona.tgz,.tgz"></div>
-        <div class="modal-row ac-gap"><span>包口令</span><input id="acImportPassword" type="password" maxlength="200" placeholder=".persona.tgz 加密包的口令（目录形态留空）"></div>
-        <button id="acImportAvatar" class="ac-btn">导入像</button>
-        <p class="ac-hint">上传 .persona.tgz 加密包（人格协议 v0.2 seed），上传后自动解析并生成一个新像。</p>
-        <p class="ac-hint">高级：也可以用服务器上的目录——</p>
-        <div class="modal-row ac-gap"><span>目录路径</span><input id="acImportPath" maxlength="500" placeholder="服务器上的 bundle 目录路径（可选）"></div>
+      </section>
+      <section class="ac-section">
+        <h4>从文件导入一个像</h4>
+        <p class="ac-hint">选一个打包好的人格文件（.persona.tgz），点「导入像」，服务器会自动解析并生成一个新像。</p>
+        <div class="modal-row ac-gap"><span>人格文件</span><input type="file" id="acImportFile" accept=".tgz,.tar.gz"></div>
+        <p class="ac-hint" id="acImportFileName"></p>
+        <div class="modal-row ac-gap"><span>解压密码</span><input id="acImportPassword" type="password" maxlength="200" placeholder="打包时没设密码就不用填"></div>
+        <button id="acImportAvatar" class="ac-btn primary">导入像</button>
+        <p class="ac-hint" id="acImportStatus"></p>
       </section>
       <section class="ac-section" id="acHumanSection">
         <h4>添加真人</h4>
@@ -1123,31 +1126,35 @@
     const password = (document.getElementById("acImportPassword")?.value || "").trim();
     const fileInput = document.getElementById("acImportFile");
     const file = fileInput && fileInput.files && fileInput.files.length > 0 ? fileInput.files[0] : null;
+    const status = document.getElementById("acImportStatus");
+    const button = document.getElementById("acImportAvatar");
 
-    setAcMsg("正在导入…（记忆多时可能要等一会儿）");
+    if (!file) {
+      setAcMsg("先选一个 .persona.tgz 文件", true);
+      if (status) status.textContent = "还没选文件。点上面的「人格文件」选一个 .persona.tgz。";
+      return;
+    }
+    if (button) button.disabled = true;
+    if (status) status.textContent = "正在上传并解析…（记忆多的像需要一分钟左右，别关页面）";
     try {
-      if (file) {
-        // 上传形态：原始二进制 + 口令/文件名走请求头（口令不进 URL）
-        const headers = {
-          "Content-Type": "application/octet-stream",
-          "X-Persona-Filename": file.name,
-          ...(password ? { "X-Persona-Password": password } : {}),
-        };
-        const response = await fetch("api/avatars/import-upload", { method: "POST", headers, body: file });
-        const data = await response.json().catch(() => ({}));
-        if (!response.ok || !data.ok) {
-          throw new Error((data && data.error) || `HTTP ${response.status}`);
-        }
-        location.reload();
-        return;
+      // 上传形态：原始二进制 + 文件名/口令走请求头（口令不进 URL）
+      const headers = {
+        "Content-Type": "application/octet-stream",
+        "X-Persona-Filename": file.name,
+        ...(password ? { "X-Persona-Password": password } : {}),
+      };
+      const response = await fetch("api/avatars/import-upload", { method: "POST", headers, body: file });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok || !data.ok) {
+        throw new Error((data && data.error) || `HTTP ${response.status}`);
       }
-      const bundlePath = (document.getElementById("acImportPath")?.value || "").trim();
-      if (!bundlePath) { setAcMsg("先选择文件，或填服务器目录路径", true); return; }
-      await postJson("api/avatars/import", { path: bundlePath, password: password || undefined });
+      if (status) status.textContent = "导入成功，正在刷新…";
       location.reload();
     } catch (error) {
       console.error("导入像失败", error);
       setAcMsg(error.message, true);
+      if (status) status.textContent = "";
+      if (button) button.disabled = false;
     }
   }
 
@@ -1810,6 +1817,15 @@ setInterval(poll, 1000);
     if (acCreateAvatar) acCreateAvatar.addEventListener("click", () => void addAvatarFromModal());
     const acImportAvatar = document.getElementById("acImportAvatar");
     if (acImportAvatar) acImportAvatar.addEventListener("click", () => void importAvatarFromModal());
+    // 选了文件立刻显示文件名，给用户即时反馈
+    const acImportFile = document.getElementById("acImportFile");
+    if (acImportFile) {
+      acImportFile.addEventListener("change", () => {
+        const nameEl = document.getElementById("acImportFileName");
+        const file = acImportFile.files && acImportFile.files.length > 0 ? acImportFile.files[0] : null;
+        if (nameEl) nameEl.textContent = file ? `已选择：${file.name}（${(file.size / 1024 / 1024).toFixed(1)} MB）` : "";
+      });
+    }
     const acAddHuman = document.getElementById("acAddHuman");
     if (acAddHuman) acAddHuman.addEventListener("click", () => void addHumanFromModal());
     // 群成员弹窗
