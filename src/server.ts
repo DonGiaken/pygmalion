@@ -21,6 +21,7 @@ import { randomUUID } from "node:crypto";
 import { ChatLog, type Conversation, type Message, type Participant } from "./chatlog/index.ts";
 import {
   buildConversationView,
+  ensureDirectMembership,
   isConversationMember,
   sortConversationViews,
   type ConversationView,
@@ -357,21 +358,24 @@ function hostConversationIdFor(avatarId: string): string {
 /** 每个「像 × 联系人」一个 direct 会话；host 的 id 保持历史兼容。 */
 function conversationIdFor(avatarId: string, contactId: string): string {
   const mapped = avatarContact(avatarId, contactId);
-  if (mapped) return mapped.conversationId;
   const contact = getContact(contactId);
   if (!contact) throw new Error(`没有这个联系人：${contactId}`);
-  const conversationId = contact.role === "host"
-    ? hostConversationIdFor(avatarId)
-    : `dm:${avatarId}:${contactId}`;
+  const conversationId = mapped?.conversationId
+    ?? (contact.role === "host" ? hostConversationIdFor(avatarId) : `dm:${avatarId}:${contactId}`);
+  const account = accountForContact(contactId);
+  const humanParticipantId = account?.participantId ?? (contact.role === "host" ? chUser.id : null);
+  if (!humanParticipantId) throw new Error(`联系人没有可用的聊天账号：${contactId}`);
   if (!chatlog.listConversations().some((c) => c.id === conversationId)) {
-    const account = accountForContact(contactId);
-    const humanParticipantId = account?.participantId ?? (contact.role === "host" ? chUser.id : null);
-    if (!humanParticipantId) throw new Error(`联系人没有可用的聊天账号：${contactId}`);
     chatlog.createConversation({
       id: conversationId,
       title: "和她的对话",
       members: [humanParticipantId, botIdFor(avatarId)],
     });
+  } else {
+    // ★ 旧会话没有 members 行（多联系人改造前创建的 "main" 等）：懒补成员。
+    //   否则 /api/history 报 403「你不在这个会话里」，列表里也看不到旧对话。
+    //   addMember 是 INSERT OR IGNORE，幂等，每次访问补一次无副作用。
+    ensureDirectMembership(chatlog, conversationId, [humanParticipantId, botIdFor(avatarId)]);
   }
   ensureAvatarContact(avatarId, contactId, conversationId);
   return conversationId;

@@ -191,6 +191,20 @@ try {
   setWebAccountDisabled(guestWeb.id, true);
   assert.equal(auth.login("127.0.0.1", "alice", "alice-secret-123"), null, "被禁用的账号不能登录");
 
+  // ── 旧会话成员懒补（多联系人改造前的 "main" 没有 members 行 → 403/列表消失）
+  {
+    const { ensureDirectMembership } = await import("../src/conversations.ts");
+    const legacyUser = log.upsertParticipant({ handle: "legacy-chen", displayName: "你", kind: "human" });
+    const legacyBot = log.upsertParticipant({ handle: "legacy-virgo", displayName: "她", kind: "bot" });
+    log.createConversation({ id: "legacy-main", title: "默认会话", members: [] });
+    assert.equal(log.listMembers("legacy-main").length, 0, "改造前的旧会话没有成员行");
+    ensureDirectMembership(log, "legacy-main", [legacyUser.id, legacyBot.id]);
+    const repaired = log.listMembers("legacy-main");
+    assert.ok(repaired.length === 2 && repaired.some((m) => m.id === legacyUser.id) && repaired.some((m) => m.id === legacyBot.id), "懒补后成员齐全");
+    ensureDirectMembership(log, "legacy-main", [legacyUser.id, legacyBot.id]);
+    assert.equal(log.listMembers("legacy-main").length, 2, "重复补幂等");
+  }
+
   log.close();
   console.log("PASS: multi-contact host/guest isolation");
 } finally {

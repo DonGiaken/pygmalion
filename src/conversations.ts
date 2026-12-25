@@ -41,6 +41,22 @@ export function isConversationMember(
   return chatlog.listMembers(conversationId).some((member) => member.id === participantId);
 }
 
+/**
+ * 直聊会话懒补成员（幂等）：多联系人改造前创建的旧会话（如 "main"）没有
+ * conversation_members 行 —— 不补的话，历史接口 403「你不在这个会话里」，
+ * 列表里也看不到旧对话。只在会话已存在时补，不创建新会话。
+ */
+export function ensureDirectMembership(
+  chatlog: ChatLog,
+  conversationId: string,
+  memberIds: readonly string[],
+): void {
+  if (!chatlog.listConversations().some((c) => c.id === conversationId)) return;
+  for (const participantId of memberIds) {
+    chatlog.addMember(conversationId, participantId);
+  }
+}
+
 /** 会话列表里的一行预览：图片用占位，文字压成一行并截断。 */
 export function previewText(message: { type: string; content: string }): string {
   if (message.type === "image") return "[图片]";
