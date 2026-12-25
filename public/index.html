@@ -1137,11 +1137,12 @@
     if (button) button.disabled = true;
     if (status) status.textContent = "正在上传并解析…（记忆多的像需要一分钟左右，别关页面）";
     try {
-      // 上传形态：原始二进制 + 文件名/口令走请求头（口令不进 URL）
+      // 上传形态：原始二进制请求体。★ HTTP 头只能装 ASCII：
+      //   文件名不传（服务器用固定临时名，人格信息在包内 manifest 里）；
+      //   口令先 encodeURIComponent 编码，服务端解码。
       const headers = {
         "Content-Type": "application/octet-stream",
-        "X-Persona-Filename": file.name,
-        ...(password ? { "X-Persona-Password": password } : {}),
+        ...(password ? { "X-Persona-Password": encodeURIComponent(password) } : {}),
       };
       const response = await fetch("api/avatars/import-upload", { method: "POST", headers, body: file });
       const data = await response.json().catch(() => ({}));

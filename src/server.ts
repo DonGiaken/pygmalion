@@ -14,7 +14,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
-import { basename, join } from "node:path";
+import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { randomUUID } from "node:crypto";
 
@@ -3671,17 +3671,22 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     return;
   }
 
-  // 导入像（上传形态）：浏览器选文件上传加密 .persona.tgz → 解析 → 新像。
-  // 原始二进制请求体；口令走 X-Persona-Password 头（不进 URL、不落日志）。
+  // 导入像（上传形态）：浏览器选文件上传 .persona.tgz → 解析 → 新像。
+  // 原始二进制请求体；口令走 X-Persona-Password 头（前端已 encodeURIComponent，这里解码）。
   if (req.method === "POST" && url.pathname === "/api/avatars/import-upload") {
     if (!requireHost(res)) return;
     await (async () => {
       const passwordHeader = req.headers["x-persona-password"];
-      const password = typeof passwordHeader === "string" && passwordHeader.trim() !== "" ? passwordHeader : undefined;
-      const filenameHeader = req.headers["x-persona-filename"];
-      const filename = (typeof filenameHeader === "string" && filenameHeader.trim() !== ""
-        ? basename(filenameHeader.trim())
-        : "upload.persona.tgz") || "upload.persona.tgz";
+      let password: string | undefined;
+      if (typeof passwordHeader === "string" && passwordHeader.trim() !== "") {
+        try {
+          password = decodeURIComponent(passwordHeader);
+        } catch {
+          password = passwordHeader; // 非法编码序列按原文处理
+        }
+      }
+      // 文件名不依赖客户端：人格信息在包内 manifest 里，临时名固定即可。
+      const filename = "upload.persona.tgz";
       const tmpDir = mkdtempSync(join(tmpdir(), "persona-upload-"));
       try {
         const buf = await readBodyBuffer(req);
