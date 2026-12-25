@@ -201,7 +201,7 @@ export class ChatLog {
       .prepare(
         `SELECT p.id, p.handle, p.display_name, p.kind
          FROM participants p JOIN conversation_members m ON m.participant_id = p.id
-         WHERE m.conversation_id = ? ORDER BY m.joined_at, p.id`,
+         WHERE m.conversation_id = ? ORDER BY m.joined_at, m.rowid`,
       )
       .all(conversationId) as Array<{ id: string; handle: string; display_name: string | null; kind: string }>;
     return rows.map((r) => ({

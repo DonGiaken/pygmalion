@@ -803,6 +803,11 @@ export class Session {
 
   // ------------------------------------------------------------ 抽取
 
+  /** 这个 Session 实际读写的聊天会话 id（群聊 / 直聊不同）。 */
+  get conversationId(): string | null {
+    return this.chatlogConversationId;
+  }
+
   private get memoryScopeId(): string {
     return `${this.personaId}:${this.chatlogConversationId ?? "local"}`;
   }

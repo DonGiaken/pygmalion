@@ -152,7 +152,7 @@ const COMMANDS: Record<string, Command> = {
   },
   pagetest: {
     script: "test-page.mjs",
-    summary: "页面脚本运行测试（42 项）：白屏 / 立刻显示 / 按 id 去重 / 任何时候都能发送 / seq 游标 / 两间房 / 发图片 / 语音提示",
+    summary: "页面脚本运行测试（58 项）：白屏 / 立刻显示 / 按 id 去重 / 会话切换 / 建群拉人 / seq 游标 / 两间房 / 发图片 / 语音提示",
     note: "用 DOM 桩子真跑一遍页面脚本；不需要浏览器和服务器",
   },
   voicetest: {
@@ -169,6 +169,11 @@ const COMMANDS: Record<string, Command> = {
     script: "test-chatlog.ts",
     summary: "聊天记录库单元测试（18 项）：并发不丢 / 搜索 / 软删除 / 导出",
     note: "独立组件，不认识人格与记忆",
+  },
+  conversationstest: {
+    script: "test-conversations.ts",
+    summary: "会话列表与群成员（17 项）：成员映射 / 默认群名 / 预览 / 排序",
+    note: "只测纯逻辑；谁能看哪个会话由 server 按请求身份决定",
   },
   socialtest: {
     script: "test-social.ts",

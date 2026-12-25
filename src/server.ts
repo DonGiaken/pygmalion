@@ -17,7 +17,14 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 
-import { ChatLog } from "./chatlog/index.ts";
+import { ChatLog, type Conversation, type Message, type Participant } from "./chatlog/index.ts";
+import {
+  buildConversationView,
+  isConversationMember,
+  sortConversationViews,
+  type ConversationView,
+  type MemberDescriptor,
+} from "./conversations.ts";
 import { chatlogPath } from "./paths.ts";
 import {
   accountForContact,
@@ -213,6 +220,8 @@ function parseImage(
 
 /** 当前正在把回复发出去的联系人（含多条之间的间隔）；按联系人隔离。 */
 const sendingContacts = new Set<string>();
+/** 正在输出回复的会话 id（群聊 / 直聊都按会话报"正在输入"）。 */
+const sendingConversations = new Set<string>();
 
 // ---------------------------------------------------------------- 回合队列
 //
@@ -224,22 +233,37 @@ const sendingContacts = new Set<string>();
 
 /** 每个联系人还在队列里等着的回合数（含正在跑的那一轮）。 */
 const queuedTurnsByContact = new Map<string, number>();
+/** 每个会话还在队列里等着的回合数（前端按会话显示"正在输入"）。 */
+const queuedTurnsByConversation = new Map<string, number>();
 let turnChain: Promise<void> = Promise.resolve();
 let shuttingDown = false;
 
-function enqueueTurn(run: () => Promise<void>, contactId: string = HOST_CONTACT_ID): void {
+function enqueueTurn(
+  run: () => Promise<void>,
+  contactId: string = HOST_CONTACT_ID,
+  conversationId?: string,
+): void {
   if (shuttingDown) return;
   queuedTurnsByContact.set(contactId, (queuedTurnsByContact.get(contactId) ?? 0) + 1);
+  if (conversationId) {
+    queuedTurnsByConversation.set(conversationId, (queuedTurnsByConversation.get(conversationId) ?? 0) + 1);
+  }
   turnChain = turnChain
     .then(run)
     .catch((error) => {
       sendingContacts.delete(contactId);
+      if (conversationId) sendingConversations.delete(conversationId);
       reportProblem((error as Error).message);
     })
     .finally(() => {
       const left = (queuedTurnsByContact.get(contactId) ?? 1) - 1;
       if (left <= 0) queuedTurnsByContact.delete(contactId);
       else queuedTurnsByContact.set(contactId, left);
+      if (conversationId) {
+        const leftConv = (queuedTurnsByConversation.get(conversationId) ?? 1) - 1;
+        if (leftConv <= 0) queuedTurnsByConversation.delete(conversationId);
+        else queuedTurnsByConversation.set(conversationId, leftConv);
+      }
     });
 }
 
@@ -247,6 +271,7 @@ function enqueueTurn(run: () => Promise<void>, contactId: string = HOST_CONTACT_
 function enqueueTurnResult<T>(
   run: () => Promise<T>,
   contactId: string = HOST_CONTACT_ID,
+  conversationId?: string,
 ): Promise<T> {
   return new Promise<T>((resolve, reject) => {
     if (shuttingDown) {
@@ -260,7 +285,7 @@ function enqueueTurnResult<T>(
         reject(error);
         throw error;
       }
-    }, contactId);
+    }, contactId, conversationId);
   });
 }
 
@@ -350,6 +375,180 @@ function conversationIdFor(avatarId: string, contactId: string): string {
 /** 当前请求联系人的会话 id；无请求上下文（后台定时任务）时退回 host。 */
 function convIdFor(avatarId: string): string {
   return conversationIdFor(avatarId, currentContactId());
+}
+
+/** 反向找：聊天库里的 bot 参与者对应哪个像。 */
+function avatarIdForBotParticipant(participantId: string): string | null {
+  for (const [avatarId, pid] of botIds) {
+    if (pid === participantId) return avatarId;
+  }
+  for (const avatar of listAvatars()) {
+    if (botIdFor(avatar.id) === participantId) return avatar.id;
+  }
+  return null;
+}
+
+/** 把聊天库参与者映射成界面认识的成员（像 / 人）。 */
+function describeConversationMember(participant: Participant): MemberDescriptor | null {
+  if (participant.kind === "bot") {
+    const avatarId = avatarIdForBotParticipant(participant.id);
+    if (!avatarId) return null;
+    const avatar = getAvatar(avatarId);
+    return {
+      kind: "avatar",
+      name: avatar?.name ?? participant.displayName ?? avatarId,
+      avatarId,
+    };
+  }
+  if (participant.kind === "human") {
+    const contact = contactForParticipant(participant.id);
+    return {
+      kind: "human",
+      name: contact?.displayName ?? participant.displayName ?? participant.handle,
+      ...(contact ? { contactId: contact.id } : {}),
+    };
+  }
+  return null;
+}
+
+function conversationSenderName(participant: Participant): string {
+  return describeConversationMember(participant)?.name ?? participant.displayName ?? participant.handle;
+}
+
+/** 群聊窗口里每个发言人的名字（给 Session 带发言人标签用）。 */
+function conversationParticipantNames(
+  conversationId: string,
+  speaker?: { participantId: string; label: string },
+): Map<string, string> {
+  const names = new Map<string, string>();
+  for (const participant of chatlog.listMembers(conversationId)) {
+    names.set(participant.id, conversationSenderName(participant));
+  }
+  if (speaker) names.set(speaker.participantId, speaker.label);
+  return names;
+}
+
+/** 组装某个会话的界面视图（标题可由调用方指定，直聊用像名）。 */
+function conversationViewFor(
+  conversation: Conversation,
+  selfParticipantId: string,
+  title?: string | null,
+): ConversationView {
+  return buildConversationView(chatlog, {
+    conversation,
+    selfParticipantId,
+    resolveMember: describeConversationMember,
+    resolveName: conversationSenderName,
+    ...(title === undefined ? {} : { title }),
+  });
+}
+
+/** 直聊会话对应的像（用于按会话收发，不依赖全局"当前像"）。 */
+function directTargetForConversation(
+  identity: RequestIdentity,
+  conversationId: string,
+): { avatarId: string; personaId: string } | null {
+  for (const avatar of listAvatars()) {
+    if (conversationIdFor(avatar.id, identity.contactId) === conversationId) {
+      return { avatarId: avatar.id, personaId: avatar.currentPersona };
+    }
+  }
+  return null;
+}
+
+/** 群成员里的像：每个像按它当前人格回应。 */
+function avatarTargetsInConversation(
+  conversationId: string,
+): Array<{ avatarId: string; personaId: string }> {
+  const targets: Array<{ avatarId: string; personaId: string }> = [];
+  const seen = new Set<string>();
+  for (const participant of chatlog.listMembers(conversationId)) {
+    if (participant.kind !== "bot") continue;
+    const avatarId = avatarIdForBotParticipant(participant.id);
+    if (!avatarId || seen.has(avatarId)) continue;
+    const avatar = getAvatar(avatarId);
+    if (!avatar) continue;
+    seen.add(avatarId);
+    targets.push({ avatarId, personaId: avatar.currentPersona });
+  }
+  return targets;
+}
+
+/** 会话列表里一条消息的返回形状（含发言人，群聊需要）。 */
+function messageView(
+  message: Message,
+  selfParticipantId: string | null,
+  participants: Map<string, Participant>,
+): Record<string, unknown> {
+  const sender = participants.get(message.senderId);
+  return {
+    id: message.id,
+    at: message.createdAt,
+    seq: message.seq,
+    // 兼容旧前端：self = 这条是不是机器人说的
+    self: sender?.kind === "bot",
+    fromMe: selfParticipantId !== null && message.senderId === selfParticipantId,
+    senderId: message.senderId,
+    senderName: sender ? conversationSenderName(sender) : message.senderId,
+    senderKind: sender?.kind ?? "human",
+    text: message.content,
+    type: message.type,
+  };
+}
+
+function participantMap(): Map<string, Participant> {
+  return new Map(chatlog.listParticipants().map((participant) => [participant.id, participant]));
+}
+
+/** 把请求里可能是数组的字段收成去重后的非空字符串列表。 */
+function uniqueStrings(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const item of value) {
+    if (typeof item !== "string") continue;
+    const trimmed = item.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+  }
+  return out;
+}
+
+/**
+ * 读消息（历史 / 轮询）时解析目标会话。
+ *
+ * conv 参数可以是 mirror，也可以是任意本人是成员的会话 id；
+ * 不带 conv 时沿用旧行为：当前像的直聊会话。
+ */
+function resolveReadConversation(
+  url: URL,
+  identity: RequestIdentity,
+):
+  | { ok: true; conversationId: string; selfParticipant: string | null; mirror: boolean; explicit: boolean }
+  | { ok: false; status: number; error: string } {
+  const convParam = (url.searchParams.get("conv") ?? "").trim();
+  const selfParticipant = userParticipantForContact(identity.contactId);
+  if (convParam === "mirror") {
+    if (identity.role !== "host") return { ok: false, status: 403, error: "镜子房间只对 host 开放" };
+    return { ok: true, conversationId: CHATLOG_MIRROR_CONV, selfParticipant, mirror: true, explicit: true };
+  }
+  if (convParam) {
+    const conversation = chatlog.listConversations().find((item) => item.id === convParam);
+    if (!conversation) return { ok: false, status: 404, error: "没有这个会话" };
+    if (!selfParticipant) return { ok: false, status: 500, error: "当前登录账号没有可用的聊天身份" };
+    if (!isConversationMember(chatlog, convParam, selfParticipant)) {
+      return { ok: false, status: 403, error: "你不在这个会话里" };
+    }
+    return { ok: true, conversationId: convParam, selfParticipant, mirror: false, explicit: true };
+  }
+  return {
+    ok: true,
+    conversationId: convIdFor(currentAvatar.id),
+    selfParticipant,
+    mirror: false,
+    explicit: false,
+  };
 }
 
 function sessionFor(
@@ -793,25 +992,30 @@ async function maybeReachOut(): Promise<void> {
 async function pushMessages(messages: string[], sender: Session): Promise<void> {
   const energy = sender.energyNow();
   sendingContacts.add(sender.contactId);
+  const conversationId = sender.conversationId;
+  if (conversationId) sendingConversations.add(conversationId);
 
-  // ★ 先等他打完 —— 他还在敲的时候插话是最不像人的地方
-  if (SIMULATE_DELAY) await waitForUserToStopTyping(sender.contactId);
+  try {
+    // ★ 先等他打完 —— 他还在敲的时候插话是最不像人的地方
+    if (SIMULATE_DELAY) await waitForUserToStopTyping(sender.contactId);
 
-  const replyChars = messages.join("").length;
-  if (SIMULATE_DELAY) await sleep(
-    thinkDelayMs(energy, replyChars, lastUserTextByContact.get(sender.contactId) ?? ""),
-  );
+    const replyChars = messages.join("").length;
+    if (SIMULATE_DELAY) await sleep(
+      thinkDelayMs(energy, replyChars, lastUserTextByContact.get(sender.contactId) ?? ""),
+    );
 
-  for (const [index, message] of messages.entries()) {
-    if (index > 0 && SIMULATE_DELAY) {
-      await sleep(interMessageDelayMs(message));
+    for (const [index, message] of messages.entries()) {
+      if (index > 0 && SIMULATE_DELAY) {
+        await sleep(interMessageDelayMs(message));
+      }
+      // ★ 记录点在这里：真正"发出去"的那一刻，而不是生成完就写库。
+      //   这样界面轮询到的节奏，和她打字发出的节奏一致。
+      sender.logAgentMessage(message);
     }
-    // ★ 记录点在这里：真正"发出去"的那一刻，而不是生成完就写库。
-    //   这样界面轮询到的节奏，和她打字发出的节奏一致。
-    sender.logAgentMessage(message);
+  } finally {
+    sendingContacts.delete(sender.contactId);
+    if (conversationId) sendingConversations.delete(conversationId);
   }
-
-  sendingContacts.delete(sender.contactId);
 
   // 记忆抽取在后台跑；等它结束再让状态可查，
   // 否则界面上"她记得的事"要刷新页面才更新。
@@ -833,6 +1037,7 @@ async function handleSend(req: IncomingMessage, res: ServerResponse): Promise<vo
    *   前端生成 id 之后，认自己那句就是一次 Set 查找。
    */
   let clientId: string | null = null;
+  let conv = "";
   let image: { dataUrl: string; mime: string; name: string } | null = null;
   let imageInvalid = false;
   try {
@@ -841,6 +1046,7 @@ async function handleSend(req: IncomingMessage, res: ServerResponse): Promise<vo
       mode?: unknown;
       persona?: unknown;
       clientId?: unknown;
+      conv?: unknown;
       image?: unknown;
     };
     text = String(body.text ?? "").trim();
@@ -849,6 +1055,8 @@ async function handleSend(req: IncomingMessage, res: ServerResponse): Promise<vo
     persona = pid.length > 0 && pid.length <= 64 ? pid : PERSONA_ID;
     const cid = typeof body.clientId === "string" ? body.clientId.trim() : "";
     clientId = cid.length > 0 && cid.length <= 64 ? cid : null;
+    const convRaw = typeof body.conv === "string" ? body.conv.trim() : "";
+    conv = convRaw.length > 0 && convRaw.length <= 128 ? convRaw : "";
     if (body.image !== undefined && body.image !== null) {
       const parsed = parseImage(body.image as { dataUrl?: unknown; name?: unknown });
       if (parsed) image = parsed;
@@ -876,9 +1084,6 @@ async function handleSend(req: IncomingMessage, res: ServerResponse): Promise<vo
     json(res, 500, { error: "当前登录账号没有可用的聊天身份" });
     return;
   }
-  // guest 不能通过请求参数切换人格；host 仍可按原逻辑在已挂人格内切换。
-  if (identity.role !== "host") persona = currentAvatar.currentPersona;
-
   // ── 镜子模式：用你自己的说话方式回应你 ──
   if (mode === "mira") {
     if (identity.role !== "host") {
@@ -928,21 +1133,58 @@ async function handleSend(req: IncomingMessage, res: ServerResponse): Promise<vo
     return;
   }
 
+  // ── 指定会话：群聊 / 直聊都按会话收发，不再依赖全局「当前像」 ──
+  let turnAvatarId = currentAvatar.id;
+  let turnPersonaId = persona;
+  let turnConversationId = conversationIdFor(currentAvatar.id, identity.contactId);
+  if (conv) {
+    const conversation = chatlog.listConversations().find((c) => c.id === conv);
+    if (!conversation) {
+      json(res, 404, { error: "没有这个会话" });
+      return;
+    }
+    if (!isConversationMember(chatlog, conversation.id, actorParticipant)) {
+      json(res, 403, { error: "你不在这个会话里" });
+      return;
+    }
+    if (conversation.kind === "group") {
+      if (image) {
+        json(res, 400, { error: "群聊暂不支持发送图片" });
+        return;
+      }
+      await handleGroupSend({ res, identity, actorParticipant, conversationId: conversation.id, text, clientId });
+      return;
+    }
+    const target = directTargetForConversation(identity, conversation.id);
+    if (!target) {
+      json(res, 403, { error: "这个会话不属于当前账号" });
+      return;
+    }
+    turnAvatarId = target.avatarId;
+    turnPersonaId = target.personaId;
+    turnConversationId = conversation.id;
+  }
+
   // ── 指定人格：注册表里有才算数，否则 400（人格是数据，不接受猜 id） ──
-  const personaRec = getPersonaRecord(persona) ?? syncPersonaFromDisk(persona);
-  if (!personaRec) {
-    json(res, 400, { error: `没有这个人格：${persona}（可先 pnpm new-persona ${persona}）` });
+  if (!conv) {
+    // guest 不能通过请求参数切换人格；host 仍可按原逻辑在已挂人格内切换。
+    if (identity.role !== "host") turnPersonaId = currentAvatar.currentPersona;
+    const personaRec = getPersonaRecord(turnPersonaId) ?? syncPersonaFromDisk(turnPersonaId);
+    if (!personaRec) {
+      json(res, 400, { error: `没有这个人格：${turnPersonaId}（可先 pnpm new-persona ${turnPersonaId}）` });
+      return;
+    }
+    // ★ 像内切换人格：host 可以把已存在的人格挂到当前像下；guest 只能跟随当前人格。
+    if (identity.role === "host" && !currentAvatar.personas.includes(turnPersonaId)) {
+      addPersonaToAvatar(currentAvatar.id, turnPersonaId);
+    }
+  } else if (!getPersonaRecord(turnPersonaId) && !syncPersonaFromDisk(turnPersonaId)) {
+    json(res, 400, { error: `没有这个人格：${turnPersonaId}` });
     return;
   }
-  // ★ 像内切换人格：host 可以把已存在的人格挂到当前像下；guest 只能跟随当前人格。
-  if (identity.role === "host" && !currentAvatar.personas.includes(persona)) {
-    addPersonaToAvatar(currentAvatar.id, persona);
-  }
-  const s = sessionFor(persona, currentAvatar.id, false, identity.contactId);
+  const s = sessionFor(turnPersonaId, turnAvatarId, false, identity.contactId);
   // Capture request identity before a queued turn can outlive a UI avatar switch.
-  const turnAvatarId = currentAvatar.id;
-  const turnConversationId = conversationIdFor(turnAvatarId, identity.contactId);
-  const turnScopeId = `${persona}:${turnConversationId}`;
+  const turnScopeId = `${turnPersonaId}:${turnConversationId}`;
   await s.ready();
   if (shuttingDown) {
     json(res, 503, { error: "服务正在退出，本次消息尚未接收，请稍后重试" });
@@ -1026,7 +1268,7 @@ async function handleSend(req: IncomingMessage, res: ServerResponse): Promise<vo
         }, {
           evidence: {
             id: `${turnScopeId}:message:${logged?.id ?? fileName}:image`,
-            scopeId: turnScopeId, observerId: persona,
+            scopeId: turnScopeId, observerId: turnPersonaId,
             participantIds: [actorParticipant, botIdFor(turnAvatarId)],
             modality: "image", source: "user",
             sourceRef: logged ? `chatlog:${logged.id}` : `uploads/${fileName}`,
@@ -1088,7 +1330,7 @@ async function handleSend(req: IncomingMessage, res: ServerResponse): Promise<vo
         sendingContacts.delete(identity.contactId);
         reportProblem((error as Error).message);
       }
-    }, identity.contactId);
+    }, identity.contactId, turnConversationId);
     return;
   }
 
@@ -1125,7 +1367,75 @@ async function handleSend(req: IncomingMessage, res: ServerResponse): Promise<vo
       sendingContacts.delete(identity.contactId);
       reportProblem((error as Error).message);
     }
-  }, identity.contactId);
+  }, identity.contactId, turnConversationId);
+}
+
+/**
+ * 群聊里人类发了一句：原文只记一次，群里每个像各自回应。
+ *
+ * 每个像有自己的记忆目录与人格，共用同一个群会话；它们各自把这条消息
+ * 按"谁说的"归属，再按自己的关系状态生成回复。
+ */
+async function handleGroupSend(input: {
+  res: ServerResponse;
+  identity: RequestIdentity;
+  actorParticipant: string;
+  conversationId: string;
+  text: string;
+  clientId: string | null;
+}): Promise<void> {
+  const { res, identity, actorParticipant, conversationId, text, clientId } = input;
+  const targets = avatarTargetsInConversation(conversationId);
+
+  const logged = chatlog.appendMessage({
+    ...(clientId ? { id: clientId } : {}),
+    conversationId,
+    senderId: actorParticipant,
+    content: text,
+    type: "text",
+  });
+
+  lastUserTypingAtByContact.delete(identity.contactId);
+  json(res, 202, { ok: true });
+
+  if (targets.length === 0) return;
+
+  const contact = getContact(identity.contactId);
+  const speakerLabel = contact?.role === "host" ? "你" : (contact?.displayName ?? identity.displayName);
+  const speaker = {
+    contactId: identity.contactId,
+    userParticipantId: actorParticipant,
+    label: speakerLabel,
+    participantNames: conversationParticipantNames(conversationId, {
+      participantId: actorParticipant,
+      label: speakerLabel,
+    }),
+  };
+  lastUserTextByContact.set(identity.contactId, text);
+
+  enqueueTurn(async () => {
+    for (const target of targets) {
+      try {
+        const s = groupSessionFor(target.avatarId, target.personaId, conversationId, speaker);
+        await s.ready();
+        s.setGroupSpeaker(speaker);
+        const messages = await s.respond(text, {
+          messageId: logged.id,
+          logUserMessage: false,
+          recallBeforeAt: logged.createdAt,
+        });
+        if (messages.length === 0) {
+          if (!s.lastTurnSilent) reportProblem(`群聊里 ${target.avatarId} 这次没有输出`);
+          continue;
+        }
+        await pushMessages(messages, s);
+        traceEvent("sent", { messages, avatarId: target.avatarId, conversationId });
+      } catch (error) {
+        logError("server/group-send", error);
+        reportProblem(`群聊回复失败（${target.avatarId}）：${(error as Error).message}`);
+      }
+    }
+  }, identity.contactId, conversationId);
 }
 
 
@@ -1894,16 +2204,13 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
   if (req.method === "GET" && url.pathname === "/api/history") {
     // ★ 界面显示**全部**历史；但她只看到窗口内的那些（HISTORY_REPLAY）。
     //   这是两件事，不要混。
-    //   conv=mirror 时取镜子的会话；否则取**当前像**的会话 ——
-    //   像内换人格记录连贯，换像则记录也换。
-    const mirror = url.searchParams.get("conv") === "mirror";
-    if (mirror && currentIdentity().role !== "host") {
-      json(res, 403, { error: "镜子房间只对 host 开放" });
+    //   conv=mirror 取镜子的会话；conv=<会话id> 取本人是成员的任意会话
+    //   （群聊 / 直聊）；不带 conv 时取当前像的直聊。
+    const target = resolveReadConversation(url, currentIdentity());
+    if (!target.ok) {
+      json(res, target.status, { error: target.error });
       return;
     }
-    const conv = mirror
-      ? CHATLOG_MIRROR_CONV
-      : convIdFor(currentAvatar.id);
     const limitRaw = Number(url.searchParams.get("limit") ?? 50);
     const beforeRaw = url.searchParams.get("before");
     // ★ 翻页游标用 (before, beforeSeq) 复合：同毫秒写进的多条消息，
@@ -1911,20 +2218,14 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     const beforeSeqRaw = url.searchParams.get("beforeSeq");
     const beforeSeq = beforeSeqRaw === null ? undefined : Number(beforeSeqRaw);
     const messages = chatlog.listMessages({
-      conversationId: conv,
+      conversationId: target.conversationId,
       limit: Number.isFinite(limitRaw) ? limitRaw : 50,
       ...(beforeRaw !== null ? { before: Number(beforeRaw) } : {}),
       ...(Number.isFinite(beforeSeq) ? { beforeSeq } : {}),
     });
+    const participants = participantMap();
     json(res, 200, {
-      messages: messages.map((m) => ({
-        id: m.id,
-        at: m.createdAt,
-        seq: m.seq,
-        self: m.senderId === botIdFor(currentAvatar.id),
-        text: m.content,
-        type: m.type,
-      })),
+      messages: messages.map((m) => messageView(m, target.selfParticipant, participants)),
     });
     return;
   }
@@ -1934,15 +2235,13 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     //   为什么不用 SSE：Cloudflare 隧道会把 text/event-stream 缓冲住，
     //   本地正常、公网一个字节都不流（实测）。轮询任何代理都能过。
     //   ★ 游标优先用 afterSeq（写入序，严格单调，同毫秒也不漏不重）；
-    //   after 是旧客户端的回退。conv=mirror 取镜子的会话，否则取当前像。
-    const mirror = url.searchParams.get("conv") === "mirror";
-    if (mirror && currentIdentity().role !== "host") {
-      json(res, 403, { error: "镜子房间只对 host 开放" });
+    //   after 是旧客户端的回退。
+    const target = resolveReadConversation(url, currentIdentity());
+    if (!target.ok) {
+      json(res, target.status, { error: target.error });
       return;
     }
-    const conv = mirror
-      ? CHATLOG_MIRROR_CONV
-      : convIdFor(currentAvatar.id);
+    const conv = target.conversationId;
     const after = Number(url.searchParams.get("after") ?? 0);
     const afterSeqRaw = url.searchParams.get("afterSeq");
     const afterSeq = afterSeqRaw === null ? 0 : Number(afterSeqRaw);
@@ -1950,20 +2249,16 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     const fresh = Number.isFinite(afterSeq) && afterSeq > 0
       ? all.filter((m) => m.seq > afterSeq)
       : all.filter((m) => m.createdAt > after);
+    const participants = participantMap();
+    const typing = target.explicit && !target.mirror
+      ? sendingConversations.has(conv) || (queuedTurnsByConversation.get(conv) ?? 0) > 0
+      : sendingContacts.has(currentContactId()) ||
+        sessionFor(currentAvatar.currentPersona, currentAvatar.id).isBusy ||
+        (queuedTurnsByContact.get(currentContactId()) ?? 0) > 0;
 
     json(res, 200, {
-      messages: fresh.map((m) => ({
-        id: m.id,
-        at: m.createdAt,
-        seq: m.seq,
-        self: m.senderId === botIdFor(currentAvatar.id),
-        text: m.content,
-        type: m.type,
-      })),
-      typing:
-        sendingContacts.has(currentContactId()) ||
-        sessionFor(currentAvatar.currentPersona, currentAvatar.id).isBusy ||
-        (queuedTurnsByContact.get(currentContactId()) ?? 0) > 0,
+      messages: fresh.map((m) => messageView(m, target.selfParticipant, participants)),
+      typing,
       // 失败要让界面看见，否则"发了没回"变成无声的黑洞
       problem: lastProblem && lastProblem.at > after ? lastProblem : null,
     });
@@ -2418,6 +2713,205 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     }
     bindChannelAccount({ channel, externalId, contactId: contact.id, displayName });
     json(res, 200, { ok: true });
+    return;
+  }
+
+  // ── 会话列表 / 建群 / 拉人 ────────────────────────────────
+  if (req.method === "GET" && url.pathname === "/api/conversations") {
+    const identity = currentIdentity();
+    const selfParticipant = userParticipantForContact(identity.contactId);
+    if (!selfParticipant) {
+      json(res, 500, { error: "当前登录账号没有可用的聊天身份" });
+      return;
+    }
+    try {
+      // 直聊：每个像一条（按像的当前人格/记忆目录），会话不存在时顺手建好。
+      const directRows = listAvatars().map((avatar) => ({
+        avatar,
+        conversationId: conversationIdFor(avatar.id, identity.contactId),
+      }));
+      const allConversations = new Map(chatlog.listConversations().map((c) => [c.id, c]));
+      const views: ConversationView[] = [];
+      for (const row of directRows) {
+        const conversation = allConversations.get(row.conversationId);
+        if (conversation) views.push(conversationViewFor(conversation, selfParticipant, row.avatar.name));
+      }
+      // 群聊：只要是成员就能看到（含 QQ 群；host 也能看到自己参与的群）。
+      for (const conversation of allConversations.values()) {
+        if (conversation.kind !== "group") continue;
+        if (conversation.id === CHATLOG_MIRROR_CONV) continue;
+        if (!isConversationMember(chatlog, conversation.id, selfParticipant)) continue;
+        views.push(conversationViewFor(conversation, selfParticipant));
+      }
+      const candidates = [
+        ...listAvatars().map((avatar) => ({ kind: "avatar" as const, id: avatar.id, name: avatar.name })),
+        ...(identity.role === "host"
+          ? listContacts()
+              .filter((contact) => contact.id !== identity.contactId)
+              .map((contact) => ({ kind: "human" as const, id: contact.id, name: contact.displayName }))
+          : []),
+      ];
+      json(res, 200, {
+        conversations: sortConversationViews(views),
+        candidates,
+        currentAvatarId: currentAvatar.id,
+      });
+    } catch (error) {
+      logError("server/conversations", error);
+      json(res, 500, { error: (error as Error).message });
+    }
+    return;
+  }
+
+  if (req.method === "POST" && url.pathname === "/api/conversations/group") {
+    const identity = currentIdentity();
+    const selfParticipant = userParticipantForContact(identity.contactId);
+    if (!selfParticipant) {
+      json(res, 500, { error: "当前登录账号没有可用的聊天身份" });
+      return;
+    }
+    let body: Record<string, unknown> = {};
+    try {
+      body = JSON.parse(await readBody(req)) as Record<string, unknown>;
+    } catch (error) {
+      logWarn("server/request-body", error);
+      json(res, 400, { error: "请求体不是合法 JSON" });
+      return;
+    }
+    try {
+      const titleRaw = typeof body["title"] === "string" ? body["title"].trim().slice(0, 60) : "";
+      const avatarIds = uniqueStrings(body["avatarIds"]);
+      const contactIds = uniqueStrings(body["contactIds"]);
+      if (contactIds.length > 0 && identity.role !== "host") {
+        json(res, 403, { error: "只有 host 可以把其他人拉进群" });
+        return;
+      }
+      if (avatarIds.length + contactIds.length === 0) {
+        json(res, 400, { error: "群聊至少要拉一个像或一个人" });
+        return;
+      }
+      const avatars = new Map(listAvatars().map((avatar) => [avatar.id, avatar]));
+      for (const avatarId of avatarIds) {
+        if (!avatars.has(avatarId)) {
+          json(res, 400, { error: `没有这个像：${avatarId}` });
+          return;
+        }
+      }
+      const contacts = contactIds.map((contactId) => getContact(contactId));
+      for (const [index, contact] of contacts.entries()) {
+        if (!contact) {
+          json(res, 400, { error: `没有这个联系人：${contactIds[index]}` });
+          return;
+        }
+        if (!userParticipantForContact(contact.id)) {
+          json(res, 400, { error: `联系人没有可用的聊天身份：${contact.displayName}` });
+          return;
+        }
+      }
+      const memberIds = [selfParticipant];
+      for (const avatarId of avatarIds) memberIds.push(botIdFor(avatarId));
+      for (const contact of contacts) {
+        const participantId = contact ? userParticipantForContact(contact.id) : null;
+        if (participantId) memberIds.push(participantId);
+      }
+      const names: string[] = [
+        ...avatarIds.map((avatarId) => avatars.get(avatarId)?.name ?? avatarId),
+        ...contacts.map((contact) => contact?.displayName ?? ""),
+      ].filter((name) => name.length > 0);
+      const title = titleRaw || `${names.slice(0, 4).join("、")}${names.length > 4 ? " 等" : ""}`;
+      const conversationId = `group:${randomUUID()}`;
+      const conversation = chatlog.createConversation({
+        id: conversationId,
+        title: title || undefined,
+        kind: "group",
+        members: [...new Set(memberIds)],
+      });
+      json(res, 200, { ok: true, conversation: conversationViewFor(conversation, selfParticipant) });
+    } catch (error) {
+      logError("server/group-create", error);
+      json(res, 500, { error: (error as Error).message });
+    }
+    return;
+  }
+
+  if (req.method === "POST" && url.pathname === "/api/conversations/members") {
+    const identity = currentIdentity();
+    const selfParticipant = userParticipantForContact(identity.contactId);
+    if (!selfParticipant) {
+      json(res, 500, { error: "当前登录账号没有可用的聊天身份" });
+      return;
+    }
+    let body: Record<string, unknown> = {};
+    try {
+      body = JSON.parse(await readBody(req)) as Record<string, unknown>;
+    } catch (error) {
+      logWarn("server/request-body", error);
+      json(res, 400, { error: "请求体不是合法 JSON" });
+      return;
+    }
+    try {
+      const conversationId = typeof body["conversationId"] === "string" ? body["conversationId"].trim() : "";
+      const conversation = chatlog.listConversations().find((item) => item.id === conversationId);
+      if (!conversation) {
+        json(res, 404, { error: "没有这个会话" });
+        return;
+      }
+      if (conversation.kind !== "group") {
+        json(res, 400, { error: "只能在群聊里拉人" });
+        return;
+      }
+      if (!isConversationMember(chatlog, conversation.id, selfParticipant)) {
+        json(res, 403, { error: "你不在这个群里" });
+        return;
+      }
+      const avatarIds = uniqueStrings(body["avatarIds"]);
+      const contactIds = uniqueStrings(body["contactIds"]);
+      if (contactIds.length > 0 && identity.role !== "host") {
+        json(res, 403, { error: "只有 host 可以把其他人拉进群" });
+        return;
+      }
+      const avatars = new Map(listAvatars().map((avatar) => [avatar.id, avatar]));
+      for (const avatarId of avatarIds) {
+        if (!avatars.has(avatarId)) {
+          json(res, 400, { error: `没有这个像：${avatarId}` });
+          return;
+        }
+      }
+      const contacts = contactIds.map((contactId) => getContact(contactId));
+      for (const [index, contact] of contacts.entries()) {
+        if (!contact) {
+          json(res, 400, { error: `没有这个联系人：${contactIds[index]}` });
+          return;
+        }
+        if (!userParticipantForContact(contact.id)) {
+          json(res, 400, { error: `联系人没有可用的聊天身份：${contact.displayName}` });
+          return;
+        }
+      }
+      const added: string[] = [];
+      for (const avatarId of avatarIds) {
+        const participantId = botIdFor(avatarId);
+        if (isConversationMember(chatlog, conversation.id, participantId)) continue;
+        chatlog.addMember(conversation.id, participantId);
+        added.push(avatars.get(avatarId)?.name ?? avatarId);
+      }
+      for (const contact of contacts) {
+        if (!contact) continue;
+        const participantId = userParticipantForContact(contact.id);
+        if (!participantId) continue;
+        if (isConversationMember(chatlog, conversation.id, participantId)) continue;
+        chatlog.addMember(conversation.id, participantId);
+        added.push(contact.displayName);
+      }
+      json(res, 200, {
+        ok: true,
+        added,
+        conversation: conversationViewFor(conversation, selfParticipant),
+      });
+    } catch (error) {
+      logError("server/group-members", error);
+      json(res, 500, { error: (error as Error).message });
+    }
     return;
   }
 

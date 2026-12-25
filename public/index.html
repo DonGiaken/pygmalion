@@ -372,13 +372,168 @@
     padding: 5px 9px; font-size: 12px; cursor: pointer;
   }
   .mbti-toggles .pair button.on { background: var(--accent); color: #ffffff; font-weight: 700; }
+
+  /* ── 微信式双栏：左边会话列表，右边聊天 ── */
+  #app { display: flex; flex: 1 1 auto; min-height: 0; width: 100%; }
+  #mainPane { display: flex; flex-direction: column; flex: 1 1 auto; min-width: 0; min-height: 0; }
+  #sidebar {
+    flex: 0 0 260px;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    background: var(--bg-soft);
+    border-right: 1px solid var(--line);
+  }
+  #sidebarBackdrop { display: none; }
+  .side-head {
+    flex: 0 0 auto;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: max(12px, env(safe-area-inset-top)) 12px 10px;
+    border-bottom: 1px solid var(--line);
+  }
+  .side-title { font-size: 15px; font-weight: 600; }
+  .side-title small { font-size: 11px; color: var(--text-dim); font-weight: 400; margin-left: 6px; }
+  .side-new {
+    margin-left: auto;
+    width: 30px; height: 30px;
+    border-radius: 50%;
+    border: 1px solid var(--line);
+    background: var(--bg-soft);
+    color: var(--accent);
+    font-size: 18px; line-height: 1;
+    cursor: pointer;
+    box-shadow: var(--shadow);
+  }
+  .side-new:active { background: var(--accent-soft); }
+  .conv-list { flex: 1 1 auto; min-height: 0; overflow-y: auto; padding: 6px; }
+  .conv-empty { padding: 18px 10px; color: var(--text-dim); font-size: 12px; line-height: 1.7; }
+  .conv-item {
+    display: flex; align-items: center; gap: 10px;
+    padding: 9px 8px; border-radius: 12px; cursor: pointer;
+    -webkit-user-select: none; user-select: none;
+  }
+  .conv-item:hover { background: var(--accent-soft); }
+  .conv-item.active { background: var(--accent-soft); }
+  .conv-avatar {
+    flex: 0 0 auto;
+    width: 40px; height: 40px;
+    border-radius: 50%;
+    display: grid; place-items: center;
+    background: var(--bubble);
+    color: var(--accent);
+    font-size: 15px; font-weight: 600;
+  }
+  .conv-avatar.group { background: #dcfce7; color: #15803d; }
+  .conv-main { flex: 1 1 auto; min-width: 0; }
+  .conv-top { display: flex; align-items: baseline; gap: 8px; }
+  .conv-name {
+    flex: 1 1 auto; min-width: 0;
+    font-size: 14px; font-weight: 600;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .conv-time { flex: 0 0 auto; font-size: 11px; color: var(--text-dim); }
+  .conv-preview {
+    margin-top: 2px; font-size: 12px; color: var(--text-dim);
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  #menuBtn {
+    display: none;
+    width: 32px; height: 32px; flex: 0 0 auto;
+    border-radius: 10px;
+    border: 1px solid var(--line);
+    background: var(--bg-soft);
+    color: var(--text);
+    font-size: 15px; line-height: 1; cursor: pointer;
+    box-shadow: var(--shadow);
+  }
+  /* 群消息的发言人名字 */
+  .msg-col { display: flex; flex-direction: column; max-width: 78%; }
+  .msg-col .bubble { max-width: 100%; }
+  .msg-col .img-bubble { max-width: 100%; }
+  .sender { margin: 0 0 3px 6px; font-size: 11px; color: var(--text-dim); }
+
+  /* ── 建群 / 拉人弹窗 ── */
+  .modal[hidden] { display: none; }
+  .modal {
+    position: fixed; inset: 0; z-index: 60;
+    display: flex; align-items: center; justify-content: center;
+    padding: 16px; background: rgba(15,23,42,.35);
+  }
+  .modal-card {
+    width: min(420px, 94vw);
+    max-height: 82dvh;
+    display: flex; flex-direction: column;
+    background: var(--bg-soft);
+    border-radius: 16px;
+    box-shadow: 0 20px 50px rgba(15,23,42,.25);
+    overflow: hidden;
+  }
+  .modal-head { display: flex; align-items: center; padding: 14px 16px; border-bottom: 1px solid var(--line); }
+  .modal-head h3 { margin: 0; font-size: 15px; }
+  .modal-x {
+    margin-left: auto;
+    width: 28px; height: 28px; border-radius: 50%;
+    border: none; background: none; color: var(--text-dim);
+    font-size: 18px; line-height: 1; cursor: pointer;
+  }
+  .modal-body { padding: 12px 16px; overflow-y: auto; }
+  .modal-row { display: flex; align-items: center; gap: 10px; margin-bottom: 12px; font-size: 13px; }
+  .modal-row span { flex: 0 0 auto; color: var(--text-dim); }
+  .modal-row input {
+    flex: 1 1 auto; min-width: 0;
+    padding: 9px 11px;
+    border: 1px solid var(--line); border-radius: 10px;
+    font: inherit; font-size: 14px; outline: none;
+  }
+  .cand-list { display: flex; flex-direction: column; gap: 2px; }
+  .cand { display: flex; align-items: center; gap: 10px; padding: 8px 4px; border-radius: 8px; cursor: pointer; font-size: 14px; }
+  .cand:hover { background: var(--accent-soft); }
+  .cand-empty { padding: 10px 4px; font-size: 12px; color: var(--text-dim); }
+  .modal-foot { display: flex; gap: 8px; justify-content: flex-end; padding: 12px 16px; border-top: 1px solid var(--line); }
+  .modal-foot button {
+    border: 1px solid var(--line); background: var(--bg-soft); color: var(--text);
+    border-radius: 10px; padding: 8px 14px; font-size: 13px; cursor: pointer;
+  }
+  .modal-foot button.primary { background: var(--accent); color: #fff; border-color: transparent; }
+
+  @media (max-width: 720px) {
+    #sidebar {
+      position: fixed; left: 0; top: 0; bottom: 0;
+      width: min(82vw, 300px);
+      z-index: 40;
+      transform: translateX(-100%);
+      transition: transform .2s ease;
+      box-shadow: 0 0 30px rgba(15,23,42,.18);
+    }
+    #sidebar.open { transform: none; }
+    #menuBtn { display: inline-flex; align-items: center; justify-content: center; }
+    #sidebarBackdrop.on {
+      display: block; position: fixed; inset: 0; z-index: 35;
+      background: rgba(15,23,42,.3);
+    }
+  }
 </style>
 </head>
 <body>
 
+<div id="app">
+<aside id="sidebar">
+  <div class="side-head">
+    <span class="side-title">聊天<small id="sideMe"></small></span>
+    <button id="newGroupBtn" class="side-new" title="发起群聊">＋</button>
+  </div>
+  <div id="conversationList" class="conv-list"></div>
+</aside>
+<div id="sidebarBackdrop"></div>
+<div id="mainPane">
+
 <header>
+  <button id="menuBtn" title="聊天列表">☰</button>
   <i class="dot"></i>
   <span class="name" id="name">…</span>
+  <button id="addMemberBtn" title="拉人进群" style="display:none">＋拉人</button>
   <select id="avatarSel" title="像：记忆容器；像内可切换人格（记忆连贯）"></select>
   <button id="personaBtn" title="人设：看/换/建人格与像">人设</button>
   <span class="meta" id="meta"></span>
@@ -471,6 +626,29 @@
   <textarea id="input" rows="1" placeholder="说点什么" enterkeyhint="send"></textarea>
   <button id="send" aria-label="发送">↑</button>
 </footer>
+</div>
+</div>
+
+<div id="groupModal" class="modal" hidden>
+  <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="groupModalTitle">
+    <div class="modal-head">
+      <h3 id="groupModalTitle">发起群聊</h3>
+      <button id="groupModalClose" class="modal-x" title="关闭">×</button>
+    </div>
+    <div class="modal-body">
+      <label class="modal-row" id="groupTitleRow">
+        <span>群名</span>
+        <input id="groupTitleInput" maxlength="60" placeholder="留空用成员名字自动起">
+      </label>
+      <div id="groupCandidates" class="cand-list"></div>
+    </div>
+    <div class="modal-foot">
+      <button id="groupModalCancel">取消</button>
+      <button id="groupModalConfirm" class="primary">创建</button>
+    </div>
+  </div>
+</div>
+
 <div id="toast" class="toast" role="status" aria-live="polite"></div>
 
 <script>
@@ -498,7 +676,282 @@
     }
   }
 
-  function addBubble(text, role, proactive, mira, messageId) {
+  // ── 会话列表（微信式）：左侧联系人 / 群聊，点进去切换 ──
+  const convListEl = document.getElementById("conversationList");
+  const sidebarEl = document.getElementById("sidebar");
+  const sidebarBackdrop = document.getElementById("sidebarBackdrop");
+  const menuBtn = document.getElementById("menuBtn");
+  const newGroupBtn = document.getElementById("newGroupBtn");
+  const addMemberBtn = document.getElementById("addMemberBtn");
+  const sideMeEl = document.getElementById("sideMe");
+  const groupModal = document.getElementById("groupModal");
+  const convParam = new URLSearchParams(location.search).get("conv") || "";
+  let isHost = false;
+  let convState = { conversations: [], candidates: [], currentAvatarId: null };
+  let activeConv = null;
+  let headerTitleOverride = null;
+  let groupModalMode = null;
+  let groupModalConv = null;
+
+  function conversationAvatarId(conv) {
+    if (!conv || conv.kind !== "direct") return null;
+    const member = (conv.members || []).find((m) => m.kind === "avatar" && !m.isSelf);
+    return member ? member.avatarId : null;
+  }
+
+  function isGroupView() {
+    return Boolean(activeConv && activeConv.kind === "group");
+  }
+
+  function conversationTime(at) {
+    if (!at) return "";
+    const d = new Date(at);
+    const now = new Date();
+    if (d.toDateString() === now.toDateString()) {
+      return String(d.getHours()).padStart(2, "0") + ":" + String(d.getMinutes()).padStart(2, "0");
+    }
+    return (d.getMonth() + 1) + "/" + d.getDate();
+  }
+
+  function conversationPreview(conv) {
+    if (!conv.last) return "还没有消息";
+    const prefix = conv.kind === "group" && conv.last.senderName ? conv.last.senderName + "：" : "";
+    return prefix + conv.last.text;
+  }
+
+  function isActiveConversation(conv) {
+    if (convParam) return conv.id === convParam;
+    return conv.kind === "direct" && conversationAvatarId(conv) === convState.currentAvatarId;
+  }
+
+  function renderConversationList() {
+    if (!convListEl) return;
+    convListEl.innerHTML = "";
+    const list = convState.conversations || [];
+    if (!list.length) {
+      const empty = document.createElement("div");
+      empty.className = "conv-empty";
+      empty.textContent = "还没有联系人。\n去设置里建一个像，或点右上角 ＋ 发起群聊。";
+      convListEl.appendChild(empty);
+      return;
+    }
+    for (const conv of list) {
+      const item = document.createElement("div");
+      item.className = "conv-item" + (isActiveConversation(conv) ? " active" : "");
+      const avatar = document.createElement("div");
+      avatar.className = "conv-avatar" + (conv.kind === "group" ? " group" : "");
+      avatar.textContent = (conv.title || "?").trim().slice(0, 1) || "?";
+      const main = document.createElement("div");
+      main.className = "conv-main";
+      const top = document.createElement("div");
+      top.className = "conv-top";
+      const name = document.createElement("span");
+      name.className = "conv-name";
+      name.textContent = conv.title || "对话";
+      const time = document.createElement("span");
+      time.className = "conv-time";
+      time.textContent = conversationTime(conv.last && conv.last.at);
+      top.appendChild(name);
+      top.appendChild(time);
+      const preview = document.createElement("div");
+      preview.className = "conv-preview";
+      preview.textContent = conversationPreview(conv);
+      main.appendChild(top);
+      main.appendChild(preview);
+      item.appendChild(avatar);
+      item.appendChild(main);
+      item.addEventListener("click", () => openConversation(conv));
+      convListEl.appendChild(item);
+    }
+  }
+
+  function closeSidebar() {
+    if (sidebarEl) sidebarEl.classList.remove("open");
+    if (sidebarBackdrop) sidebarBackdrop.classList.remove("on");
+  }
+
+  function openConversation(conv) {
+    if (!conv) return;
+    closeSidebar();
+    if (conv.kind === "direct" && isHost) {
+      // 直聊切换 = 换当前像；服务端按当前像取直聊会话（设置页/记忆/状态一起跟上）
+      fetch("api/avatars/switch", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ avatarId: conversationAvatarId(conv) }),
+      }).then((res) => {
+        if (res.ok) { location.href = "./"; return; }
+        return res.json().catch(() => ({})).then((d) => { addSys(d.error || "切换失败", true); });
+      }).catch((error) => { console.error("切换像失败", error); addSys("切换失败", true); });
+      return;
+    }
+    location.href = "./?conv=" + encodeURIComponent(conv.id);
+  }
+
+  async function loadConversations() {
+    try {
+      const res = await fetch("api/conversations");
+      if (!res.ok) return;
+      const d = await res.json();
+      convState = {
+        conversations: Array.isArray(d.conversations) ? d.conversations : [],
+        candidates: Array.isArray(d.candidates) ? d.candidates : [],
+        currentAvatarId: d.currentAvatarId || null,
+      };
+      activeConv = convParam
+        ? (convState.conversations.find((c) => c.id === convParam) || null)
+        : (convState.conversations.find(isActiveConversation) || null);
+      applyActiveConversation();
+      renderConversationList();
+    } catch (error) {
+      console.error("读取会话列表失败", error);
+    }
+  }
+
+  function applyActiveConversation() {
+    if (convParam) {
+      headerTitleOverride = activeConv ? activeConv.title : "对话";
+      nameEl.textContent = headerTitleOverride;
+      meta.innerHTML = activeConv && activeConv.kind === "group"
+        ? activeConv.members.length + " 人"
+        : "";
+    } else {
+      headerTitleOverride = null;
+    }
+    const isGroup = activeConv && activeConv.kind === "group";
+    if (addMemberBtn) addMemberBtn.style.display = isGroup ? "" : "none";
+    const pic = document.getElementById("pic");
+    if (pic) pic.style.display = isGroup ? "none" : "";
+  }
+
+  // ── 建群 / 拉人弹窗 ──
+  function renderGroupCandidates() {
+    const wrap = document.getElementById("groupCandidates");
+    if (!wrap) return;
+    wrap.innerHTML = "";
+    const taken = new Set();
+    if (groupModalMode === "add" && groupModalConv) {
+      for (const m of groupModalConv.members || []) {
+        if (m.kind === "avatar" && m.avatarId) taken.add("avatar:" + m.avatarId);
+        if (m.kind === "human" && m.contactId) taken.add("human:" + m.contactId);
+      }
+    }
+    const list = (convState.candidates || []).filter((c) =>
+      c.kind === "avatar" ? !taken.has("avatar:" + c.id) : !taken.has("human:" + c.id));
+    if (!list.length) {
+      const empty = document.createElement("div");
+      empty.className = "cand-empty";
+      empty.textContent = groupModalMode === "add" ? "没有可以拉的人了" : "还没有可选的联系人";
+      wrap.appendChild(empty);
+      return;
+    }
+    for (const c of list) {
+      const row = document.createElement("label");
+      row.className = "cand";
+      const cb = document.createElement("input");
+      cb.type = "checkbox";
+      cb.value = c.kind + ":" + c.id;
+      const span = document.createElement("span");
+      span.textContent = (c.kind === "avatar" ? "像 · " : "人 · ") + c.name;
+      row.appendChild(cb);
+      row.appendChild(span);
+      wrap.appendChild(row);
+    }
+  }
+
+  function openGroupModal(mode, conv) {
+    if (!groupModal) return;
+    groupModalMode = mode;
+    groupModalConv = conv || null;
+    groupModal.hidden = false;
+    const titleEl = document.getElementById("groupModalTitle");
+    if (titleEl) titleEl.textContent = mode === "create" ? "发起群聊" : "拉人进群";
+    const titleRow = document.getElementById("groupTitleRow");
+    if (titleRow) titleRow.style.display = mode === "create" ? "flex" : "none";
+    const titleInput = document.getElementById("groupTitleInput");
+    if (titleInput) titleInput.value = "";
+    const confirm = document.getElementById("groupModalConfirm");
+    if (confirm) confirm.textContent = mode === "create" ? "创建" : "加进群聊";
+    renderGroupCandidates();
+  }
+
+  function closeGroupModal() {
+    if (groupModal) groupModal.hidden = true;
+    groupModalMode = null;
+    groupModalConv = null;
+  }
+
+  function selectedGroupCandidates() {
+    const avatarIds = [];
+    const contactIds = [];
+    const wrap = document.getElementById("groupCandidates");
+    if (!wrap) return { avatarIds, contactIds };
+    for (const row of wrap.children || []) {
+      const cb = row.children && row.children[0];
+      if (!cb || !cb.checked) continue;
+      const value = String(cb.value || "");
+      const sep = value.indexOf(":");
+      if (sep < 0) continue;
+      const kind = value.slice(0, sep);
+      const id = value.slice(sep + 1);
+      if (kind === "avatar") avatarIds.push(id);
+      else if (kind === "human") contactIds.push(id);
+    }
+    return { avatarIds, contactIds };
+  }
+
+  async function confirmGroupModal() {
+    const wasAdd = groupModalMode === "add";
+    const picked = selectedGroupCandidates();
+    if (!picked.avatarIds.length && !picked.contactIds.length) {
+      showToast("先选要拉的人");
+      return;
+    }
+    try {
+      const res = wasAdd && groupModalConv
+        ? await fetch("api/conversations/members", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ conversationId: groupModalConv.id, ...picked }),
+          })
+        : await fetch("api/conversations/group", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              title: (document.getElementById("groupTitleInput")?.value || "").trim(),
+              ...picked,
+            }),
+          });
+      const d = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        showToast(d.error || "操作失败");
+        return;
+      }
+      closeGroupModal();
+      if (wasAdd) location.reload();
+      else location.href = "./?conv=" + encodeURIComponent(d.conversation.id);
+    } catch (error) {
+      console.error("群聊操作失败", error);
+      showToast("操作失败");
+    }
+  }
+
+  function appendMessageContent(row, content, role, senderName) {
+    if (role === "agent" && senderName) {
+      const col = document.createElement("div");
+      col.className = "msg-col";
+      const label = document.createElement("div");
+      label.className = "sender";
+      label.textContent = senderName;
+      col.appendChild(label);
+      col.appendChild(content);
+      row.appendChild(col);
+    } else {
+      row.appendChild(content);
+    }
+  }
+
+  function addBubble(text, role, proactive, mira, messageId, senderName) {
     const row = document.createElement("div");
     row.className = "row " + role;
     const bubble = document.createElement("div");
@@ -510,7 +963,7 @@
       bubble.style.opacity = "0.85";
     }
     bubble.textContent = text;
-    row.appendChild(bubble);
+    appendMessageContent(row, bubble, role, senderName);
     if (role === "agent" && messageId) attachBubbleMenu(row, messageId);
     log.appendChild(row);
     scroll();
@@ -656,7 +1109,7 @@
    *   历史/别的设备发来的图（src 是服务端的 "uploads/<name>" 路径）。
    * ★ 你发的图可以点：让她回想（服务端从抽象记忆重绘 + 语义相似度打分）。
    */
-  function addImageBubble(src, role, messageId) {
+  function addImageBubble(src, role, messageId, senderName) {
     const row = document.createElement("div");
     row.className = "row " + role;
     const img = document.createElement("img");
@@ -664,7 +1117,7 @@
     img.src = src;
     img.alt = "";
     img.title = role === "user" ? "点一下：让她回忆这张图" : "";
-    row.appendChild(img);
+    appendMessageContent(row, img, role, senderName);
     if (role === "user" && messageId) {
       img.addEventListener("click", () => void recallImage(messageId, row, img));
     }
@@ -742,7 +1195,11 @@
       const res = await fetch("api/send", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ text: "", mode, clientId, image: { dataUrl, name } }),
+        body: JSON.stringify({
+          text: "", mode, clientId,
+          ...(mode !== "mira" && convParam ? { conv: convParam } : {}),
+          image: { dataUrl, name },
+        }),
       });
       void poll();
       if (!res.ok && res.status !== 202) {
@@ -794,7 +1251,10 @@
       const res = await fetch("api/send", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ text, mode, clientId }),
+        body: JSON.stringify({
+          text, mode, clientId,
+          ...(mode !== "mira" && convParam ? { conv: convParam } : {}),
+        }),
       });
       // 镜子没有语料时，服务端返回 200 + ok:false
       const bodyPeek = await res.clone().json().catch(() => ({}));
@@ -832,10 +1292,12 @@
   function renderState(s) {
     // ★ 镜子的房间不显示她的状态：那是她的房间的东西
     if (mode !== "virgo") return;
-    if (s.displayName) nameEl.textContent = s.displayName;
-    meta.innerHTML =
-      (s.typeLabel || "") + " · " + (s.chronotype || "") + "<br>" +
-      "精力 " + (s.energy ?? 0).toFixed(2);
+    if (!headerTitleOverride) {
+      if (s.displayName) nameEl.textContent = s.displayName;
+      meta.innerHTML =
+        (s.typeLabel || "") + " · " + (s.chronotype || "") + "<br>" +
+        "精力 " + (s.energy ?? 0).toFixed(2);
+    }
 
     const rows = [
       ["精力", (s.energy ?? 0).toFixed(2)],
@@ -960,7 +1422,9 @@ async function poll() {
     const r = await fetch(
       "api/since?after=" + lastSeenAt +
       "&afterSeq=" + lastSeenSeq +
-      (mode === "mira" ? "&conv=mirror" : ""),   // 主会话由服务端按当前像取
+      (mode === "mira"
+        ? "&conv=mirror"
+        : (convParam ? "&conv=" + encodeURIComponent(convParam) : "")),   // 主会话由服务端按当前像取
     );
     const d = await r.json();
     for (const m of d.messages || []) {
@@ -970,8 +1434,11 @@ async function poll() {
       if (seen.has(m.id)) continue;   // ← 渲染过就不再画
       seen.add(m.id);
 
-      if (m.type === "image") addImageBubble(m.text, m.self ? "agent" : "user", m.id);
-      else addBubble(m.text, m.self ? "agent" : "user", false, false, m.id);
+      const mine = typeof m.fromMe === "boolean" ? m.fromMe : !m.self;
+      const role = mine ? "user" : "agent";
+      const senderName = isGroupView() && !mine ? (m.senderName || "") : "";
+      if (m.type === "image") addImageBubble(m.text, role, m.id, senderName);
+      else addBubble(m.text, role, false, false, m.id, senderName);
       // 照见（镜子式提醒）只在她的房间出现
       if (m.self && mode === "virgo") {
         turnCount++;
@@ -1011,6 +1478,28 @@ setInterval(poll, 1000);
       console.error("读取账号角色失败（由后续请求的错误提示兜底）", error);
     }
     document.body.dataset.role = me?.role || "host";
+    isHost = (me?.role || "host") === "host";
+    if (sideMeEl) sideMeEl.textContent = me?.displayName ? " · " + me.displayName : "";
+    if (menuBtn) {
+      menuBtn.addEventListener("click", () => {
+        if (sidebarEl) sidebarEl.classList.toggle("open");
+        if (sidebarBackdrop) sidebarBackdrop.classList.toggle("on");
+      });
+    }
+    if (sidebarBackdrop) sidebarBackdrop.addEventListener("click", closeSidebar);
+    if (newGroupBtn) newGroupBtn.addEventListener("click", () => openGroupModal("create"));
+    if (addMemberBtn) addMemberBtn.addEventListener("click", () => openGroupModal("add", activeConv));
+    if (groupModal) {
+      groupModal.addEventListener("click", (event) => {
+        if (event.target === groupModal) closeGroupModal();
+      });
+    }
+    const modalClose = document.getElementById("groupModalClose");
+    if (modalClose) modalClose.addEventListener("click", closeGroupModal);
+    const modalCancel = document.getElementById("groupModalCancel");
+    if (modalCancel) modalCancel.addEventListener("click", closeGroupModal);
+    const modalConfirm = document.getElementById("groupModalConfirm");
+    if (modalConfirm) modalConfirm.addEventListener("click", () => void confirmGroupModal());
     const logoutBtn = document.getElementById("logoutBtn");
     if (!me || me.auth === "off") logoutBtn.style.display = "none";
     logoutBtn.addEventListener("click", async () => {
@@ -1089,6 +1578,7 @@ setInterval(poll, 1000);
 
     await pullState();
     await initVoice();
+    if (mode !== "mira") await loadConversations();
     await loadHistory();
 
     // 状态（精力、情绪）不用每秒拉，10 秒够了
@@ -1104,6 +1594,8 @@ setInterval(poll, 1000);
       picBtn.style.display = "none";   // 镜子还看不了图片
       voiceToggle.style.display = "none";
       settingsBtn.style.display = "none";
+      if (sidebarEl) sidebarEl.style.display = "none";
+      if (menuBtn) menuBtn.style.display = "none";
       addSys("这里是镜子：她用你的方式说话。");
     }
 
@@ -1420,7 +1912,9 @@ setInterval(poll, 1000);
         q += (q ? "&" : "?") + "beforeSeq=" + beforeSeq;
       }
       q += (q ? "&" : "?") + "limit=50";
-      q += mode === "mira" ? "&conv=mirror" : "";   // 主会话由服务端按当前像取
+      q += mode === "mira"
+        ? "&conv=mirror"
+        : (convParam ? "&conv=" + encodeURIComponent(convParam) : "");   // 主会话由服务端按当前像取
       let d;
       try {
         const r = await fetch("api/history" + q);
@@ -1438,28 +1932,31 @@ setInterval(poll, 1000);
       // 一次性渲染（历史在最前，所以 prepend 到 log 顶部）
       const frag = document.createDocumentFragment();
       for (const m of msgs) {
+        const mine = typeof m.fromMe === "boolean" ? m.fromMe : !m.self;
+        const role = mine ? "user" : "agent";
+        const senderName = isGroupView() && !mine ? (m.senderName || "") : "";
         if (m.type === "image") {
           const row = document.createElement("div");
-          row.className = "row " + (m.self ? "agent" : "user");
+          row.className = "row " + role;
           const img = document.createElement("img");
           img.className = "img-bubble";
           img.src = m.text;   // "uploads/<name>"
           img.alt = "";
-          if (!m.self && m.id) {
+          appendMessageContent(row, img, role, senderName);
+          if (mine && m.id) {
             img.title = "点一下：让她回忆这张图";
             img.addEventListener("click", () => void recallImage(m.id, row, img));
           }
-          row.appendChild(img);
           frag.appendChild(row);
           continue;
         }
         const row = document.createElement("div");
-        row.className = "row " + (m.self ? "agent" : "user");
+        row.className = "row " + role;
         const b = document.createElement("div");
         b.className = "bubble";
         b.textContent = m.text;
-        row.appendChild(b);
-        if (m.self && m.id) attachBubbleMenu(row, m.id);
+        appendMessageContent(row, b, role, senderName);
+        if (!mine && m.id) attachBubbleMenu(row, m.id);
         frag.appendChild(row);
       }
       log.insertBefore(frag, log.firstChild);

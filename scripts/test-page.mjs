@@ -73,6 +73,8 @@ function boot(search = "") {
     input: new El("input"),
     send: new El("button"),
     typing: new El("div"),
+    name: new El("span"),
+    meta: new El("span"),
     pic: new El("button"),
     picInput: new El("input"),
     voiceToggle: new El("button"),
@@ -99,6 +101,22 @@ function boot(search = "") {
     cfSave: new El("button"),
     cfSaveAsAvatar: new El("button"),
     cfCancel: new El("button"),
+    // 会话列表 / 群聊弹窗
+    conversationList: new El("div"),
+    sidebar: new El("aside"),
+    sidebarBackdrop: new El("div"),
+    menuBtn: new El("button"),
+    newGroupBtn: new El("button"),
+    addMemberBtn: new El("button"),
+    sideMe: new El("small"),
+    groupModal: new El("div"),
+    groupModalTitle: new El("h3"),
+    groupTitleRow: new El("label"),
+    groupTitleInput: new El("input"),
+    groupCandidates: new El("div"),
+    groupModalClose: new El("button"),
+    groupModalCancel: new El("button"),
+    groupModalConfirm: new El("button"),
   };
   for (const [k, v] of Object.entries(inputs)) els.set(k, v);
 
@@ -144,6 +162,7 @@ function boot(search = "") {
     created,
     qsa: [],
     avatars: { current: null, avatars: [] },
+    conversations: { conversations: [], candidates: [], currentAvatarId: null },
     voiceCurrent: { available: false, providerConfigured: true },
   };
   const posts = [];
@@ -170,6 +189,20 @@ function boot(search = "") {
     }
     if (u.startsWith("api/avatars")) {
       return { ok: true, json: async () => state.avatars };
+    }
+    if (u.startsWith("api/conversations/group")) {
+      posts.push({ __convPost: u, ...JSON.parse(opts.body || "{}") });
+      return {
+        ok: true,
+        json: async () => ({ ok: true, conversation: { id: "new-group", title: "新群", kind: "group", members: [] } }),
+      };
+    }
+    if (u.startsWith("api/conversations/members")) {
+      posts.push({ __convPost: u, ...JSON.parse(opts.body || "{}") });
+      return { ok: true, json: async () => ({ ok: true, conversation: { id: "g1", kind: "group", members: [] } }) };
+    }
+    if (u.startsWith("api/conversations")) {
+      return { ok: true, json: async () => state.conversations };
     }
     if (u.startsWith("api/history")) {
       return { ok: true, json: async () => ({ messages: state.history }) };
@@ -726,6 +759,191 @@ console.log("\n── 聊天背景头像 ──");
   const cssVar = b.state.cssVars?.get?.("--chat-avatar") ?? "";
   if (String(cssVar).includes("uploads/avatar-virgo-1.png")) ok("头像 URL 写进 CSS 变量");
   else bad("头像 URL 写进 CSS 变量", String(cssVar));
+}
+
+console.log("\n── 会话列表：多联系人 + 群聊，点进去切换 ──");
+{
+  const b = boot();
+  b.state.conversations = {
+    currentAvatarId: "virgo",
+    candidates: [],
+    conversations: [
+      {
+        id: "g1", kind: "group", title: "三人行",
+        members: [
+          { participantId: "u1", kind: "human", name: "你", isSelf: true },
+          { participantId: "b1", kind: "avatar", name: "Virgo", avatarId: "virgo", isSelf: false },
+          { participantId: "b2", kind: "avatar", name: "林夏", avatarId: "linxia", isSelf: false },
+        ],
+        last: { text: "周野：来了", at: Date.now(), senderName: "周野" },
+      },
+      {
+        id: "main", kind: "direct", title: "Virgo",
+        members: [
+          { participantId: "u1", kind: "human", name: "你", isSelf: true },
+          { participantId: "b1", kind: "avatar", name: "Virgo", avatarId: "virgo", isSelf: false },
+        ],
+        last: { text: "你好", at: Date.now() - 1000, senderName: "Virgo" },
+      },
+      {
+        id: "dm:linxia:host", kind: "direct", title: "林夏",
+        members: [
+          { participantId: "u1", kind: "human", name: "你", isSelf: true },
+          { participantId: "b2", kind: "avatar", name: "林夏", avatarId: "linxia", isSelf: false },
+        ],
+        last: null,
+      },
+    ],
+  };
+  new Function(b.js)();
+  await new Promise((r) => setTimeout(r, 50));
+
+  const items = b.inputs.conversationList.children;
+  if (items.length === 3) ok("会话列表列出联系人和群聊");
+  else bad("会话列表列出联系人和群聊", String(items.length));
+
+  const virgoItem = items[1];
+  if (virgoItem && String(virgoItem.className).includes("active")) ok("默认直聊（当前像）高亮");
+  else bad("默认直聊（当前像）高亮", String(virgoItem?.className));
+
+  // 点群聊 → 跳到 ?conv=g1
+  for (const fn of items[0].handlers["click"] || []) await fn();
+  await new Promise((r) => setTimeout(r, 10));
+  if (String(globalThis.location.href).includes("?conv=g1")) ok("点群聊切到该群会话");
+  else bad("点群聊切到该群会话", String(globalThis.location.href));
+
+  // 点别的像 → 换当前像
+  globalThis.location.href = "http://x/";
+  for (const fn of items[2].handlers["click"] || []) await fn();
+  await new Promise((r) => setTimeout(r, 10));
+  const sw = b.posts.find((p) => p.__avatarPost === "api/avatars/switch");
+  if (sw && sw.avatarId === "linxia") ok("点联系人切换当前像");
+  else bad("点联系人切换当前像", JSON.stringify(b.posts));
+}
+
+console.log("\n── 群消息：显示发言人，自己的消息靠右 ──");
+{
+  const b = boot("?conv=g1");
+  b.state.conversations = {
+    currentAvatarId: "virgo",
+    candidates: [],
+    conversations: [
+      {
+        id: "g1", kind: "group", title: "三人行",
+        members: [
+          { participantId: "u1", kind: "human", name: "你", isSelf: true },
+          { participantId: "b1", kind: "avatar", name: "Virgo", avatarId: "virgo", isSelf: false },
+        ],
+        last: null,
+      },
+    ],
+  };
+  b.state.history = [
+    { id: "h1", at: 1000, self: true, fromMe: false, senderName: "Virgo", text: "大家好" },
+    { id: "h2", at: 2000, self: false, fromMe: true, senderName: "你", text: "我来了" },
+  ];
+  new Function(b.js)();
+  await new Promise((r) => setTimeout(r, 60));
+
+  if (b.bubbles.includes("大家好") && b.bubbles.includes("我来了")) ok("群历史都渲染了");
+  else bad("群历史都渲染了", JSON.stringify(b.bubbles));
+
+  const rows = b.state.created.filter((el) => el.tag === "div" && String(el.className).startsWith("row"));
+  const theirs = rows.find((el) => String(el.className).includes("agent"));
+  const mine = rows.find((el) => String(el.className).includes("user"));
+  if (theirs && mine) ok("群聊里别人的消息在左、自己的在右");
+  else bad("群聊里别人的消息在左、自己的在右", JSON.stringify(rows.map((r) => r.className)));
+  if (theirs && theirs.children.some((c) => c.children?.some((x) => x.textContent === "Virgo"))) {
+    ok("群消息显示发言人名字");
+  } else {
+    bad("群消息显示发言人名字", "没找到名字标签");
+  }
+
+  const historyUrl = b.state.urls.find((u) => u.startsWith("api/history"));
+  if (historyUrl && historyUrl.includes("conv=g1")) ok("群历史按 conv 取");
+  else bad("群历史按 conv 取", String(historyUrl));
+}
+
+console.log("\n── 建群与拉人 ──");
+{
+  const b = boot();
+  b.state.conversations = {
+    currentAvatarId: "virgo",
+    candidates: [
+      { kind: "avatar", id: "linxia", name: "林夏" },
+      { kind: "human", id: "c-guest", name: "周野" },
+    ],
+    conversations: [{ id: "main", kind: "direct", title: "Virgo", members: [], last: null }],
+  };
+  new Function(b.js)();
+  await new Promise((r) => setTimeout(r, 50));
+
+  for (const fn of b.inputs.newGroupBtn.handlers["click"] || []) await fn();
+  if (b.inputs.groupModal.hidden === false) ok("点 ＋ 打开发起群聊");
+  else bad("点 ＋ 打开发起群聊", String(b.inputs.groupModal.hidden));
+  const rows = b.inputs.groupCandidates.children;
+  if (rows.length === 2) ok("弹窗列出可拉的联系人");
+  else bad("弹窗列出可拉的联系人", String(rows.length));
+  for (const row of rows) {
+    if (row.children?.[0]) row.children[0].checked = true;
+  }
+  b.inputs.groupTitleInput.value = "三人行";
+  for (const fn of b.inputs.groupModalConfirm.handlers["click"] || []) await fn();
+  await new Promise((r) => setTimeout(r, 20));
+  const created = b.posts.find((p) => p.__convPost === "api/conversations/group");
+  if (
+    created && created.title === "三人行" &&
+    created.avatarIds?.includes("linxia") && created.contactIds?.includes("c-guest")
+  ) {
+    ok("建群把像和人一起提交");
+  } else {
+    bad("建群把像和人一起提交", JSON.stringify(created));
+  }
+}
+
+console.log("\n── 已有群里拉人 ──");
+{
+  const b = boot("?conv=g1");
+  b.state.conversations = {
+    currentAvatarId: "virgo",
+    candidates: [
+      { kind: "avatar", id: "virgo", name: "Virgo" },
+      { kind: "avatar", id: "linxia", name: "林夏" },
+      { kind: "human", id: "c-guest", name: "周野" },
+    ],
+    conversations: [
+      {
+        id: "g1", kind: "group", title: "三人行",
+        members: [
+          { participantId: "u1", kind: "human", name: "你", isSelf: true },
+          { participantId: "b1", kind: "avatar", name: "Virgo", avatarId: "virgo", isSelf: false },
+        ],
+        last: null,
+      },
+    ],
+  };
+  new Function(b.js)();
+  await new Promise((r) => setTimeout(r, 50));
+
+  if (b.inputs.name.textContent === "三人行") ok("群聊标题显示群名");
+  else bad("群聊标题显示群名", String(b.inputs.name.textContent));
+
+  for (const fn of b.inputs.addMemberBtn.handlers["click"] || []) await fn();
+  const rows = b.inputs.groupCandidates.children;
+  if (rows.length === 2) ok("拉人弹窗排掉已在群里的人");
+  else bad("拉人弹窗排掉已在群里的人", String(rows.length));
+  for (const row of rows) row.children[0].checked = true;
+  for (const fn of b.inputs.groupModalConfirm.handlers["click"] || []) await fn();
+  await new Promise((r) => setTimeout(r, 20));
+  const added = b.posts.find((p) => p.__convPost === "api/conversations/members");
+  if (
+    added && added.conversationId === "g1" &&
+    added.avatarIds?.includes("linxia") && added.contactIds?.includes("c-guest")
+  ) {
+    ok("拉人提交到群成员接口");
+  } else {
+    bad("拉人提交到群成员接口", JSON.stringify(added));
+  }
 }
 
 console.log(`\n════════════════════════════`);
