@@ -267,6 +267,11 @@ export class MemoryStore {
     this.repository = repository ?? createMemoryRepository(dir);
   }
 
+  /** 是否已完成 load()（会话视图路径用：没加载就绝不为展示触发重载）。 */
+  get isLoaded(): boolean {
+    return this.loaded;
+  }
+
   /** Pure reads use the last acknowledged snapshot; only async boundaries talk to storage. */
   private assertLoaded(): void {
     if (!this.loaded) throw new Error("MemoryStore.load() must be awaited before use");

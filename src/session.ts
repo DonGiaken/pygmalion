@@ -511,11 +511,14 @@ export class Session {
   }
 
   /** 所有入口先等待权威快照；初始化失败不伪装成空记忆。 */
-  ready(): Promise<void> {
+  /** 轻量视图初始化：加载窗口/状态，**不碰长期记忆**（切换像、状态轮询用）。
+   *  长期记忆 owner 快照下载 + 向量补算是重操作——只是切换聊天对象/看面板
+   *  不应该把整个记忆图谱拉进内存。真正发消息时 ready() 再补记忆加载。 */
+  private viewInitPromise: Promise<void> | null = null;
+  readyView(): Promise<void> {
     if (this.initialization) return this.initialization;
+    if (this.viewInitPromise) return this.viewInitPromise;
     const init = (async () => {
-      await this.memory.load();
-      this.archived = await this.memory.applyForgetting(this.clock());
       await this.workingMemory.load();
       const now = this.clock();
       const conversation = await this.workingMemory.loadConversation(
@@ -530,6 +533,22 @@ export class Session {
       this.virgoState = global.virgoState;
       this.drives = global.drives;
       this.messages = this.recentWindowFromChatlog();
+    })();
+    this.viewInitPromise = init;
+    init.catch((error: unknown) => {
+      logError("session/init-view", error);
+      if (this.viewInitPromise === init) this.viewInitPromise = null;
+    });
+    return init;
+  }
+
+  ready(): Promise<void> {
+    if (this.initialization) return this.initialization;
+    const init = (async () => {
+      // 视图初始化若已跑过，先补记忆部分（记忆加载是重操作，只在真正需要时做）
+      if (!this.viewInitPromise) await this.readyView();
+      await this.memory.load();
+      this.archived = await this.memory.applyForgetting(this.clock());
     })();
     this.initialization = init;
     // 初始化失败不要永久缓存 rejected promise，允许后续请求在数据库恢复后重试。
@@ -770,6 +789,9 @@ export class Session {
     importance: number;
     source: string;
   }> {
+    // ★ 切换像/轮询面板时记忆可能还没加载（readyView 不碰记忆）——返回空，
+    //   等真正聊过一轮、记忆加载后再显示。绝不为看面板把整个图谱拉进内存。
+    if (!this.memory.isLoaded) return [];
     // ★ 面板要能看到全部记忆（含浏览见闻），单独列出 source 便于区分
     return this.memory.topByImportance(50, ["user", "inference", "browse"], {
       scopeId: this.memoryScopeId,

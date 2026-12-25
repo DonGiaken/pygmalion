@@ -939,7 +939,8 @@ function swapSessionTo(avatarId: string, personaId: string, avatarName: string):
     await old.flush();
     // 同人格编辑也必须新建；新快照准备成功前保留旧会话和缓存映射。
     const next = sessionFor(personaId, avatarId, true);
-    await next.ready();
+    // ★ 切换像不拉记忆图谱；第一条消息时 ready() 再加载
+    await next.readyView();
     next.rebaselineMood();
     sessions.set(`${avatarId}:${personaId}:${HOST_CONTACT_ID}`, next);
     currentAvatar.id = avatarId;
@@ -2345,7 +2346,8 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     // ?persona= 指定人格（默认当前像的当前人格）—— 每个人格的状态各自独立
     const pid = url.searchParams.get("persona") ?? currentAvatar.currentPersona;
     const s = sessionFor(pid, currentAvatar.id);
-    await s.ready();
+    // ★ 状态轮询/切换像只做轻量初始化：不下载记忆图谱（那是发消息时才需要的重操作）
+    await s.readyView();
     // State polling is every 10s per open page; do not re-read the whole owner snapshot here.
     // The session's in-memory store is kept current by its own writes; cross-session refresh
     // remains explicit where a fresh read is actually required.
