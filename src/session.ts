@@ -72,32 +72,36 @@ import { looksLikeQuestion } from "./expression.ts";
 import { buildUserMessage, chat, chatWithTools, messageText, traceEvent, type ChatMessage, type LlmConfig } from "./llm.ts";
 import {
   addThought,
-  consumeThought,
   dueThoughts,
-  loadMindForConversation,
+  markThoughtOffered,
+  resolveOfferedThoughts,
   sampleThoughtDelay,
-  saveMindForConversation,
   tickMind,
   type Mind,
+  type Thought,
 } from "./mind.ts";
 import { MemoryStore, type MemoryWriteContext } from "./memory.ts";
 import {
+  defaultChatState,
+  defaultVirgoState,
   activatePausedTopicForCue,
   activeTopicQuery,
   applyChatStateUpdate,
   carryIntoVirgoState,
   effectiveLengthBias,
-  loadChatState,
-  loadVirgoState,
-  saveChatState,
-  saveVirgoState,
   takeTopicSeeds,
   tickChatState,
-  tickVirgoState,
   type ChatState,
+  type TopicSeed,
   type VirgoState,
 } from "./chat-state.ts";
 import { conversationMemoryContext, rememberChatMessage, type ChatMemoryInput } from "./conversation-memory.ts";
+import {
+  bumpWorkingDrive,
+  defaultWorkingDrives,
+  WorkingMemoryStore,
+  type WorkingDrives,
+} from "./working-memory.ts";
 import { PROJECT_ROOT, personaMemoryDir } from "./paths.ts";
 import {
   buildContextPrompt,
@@ -327,6 +331,12 @@ export class Session {
   private chatState: ChatState;
   /** Virgo 自己的短期状态（跨会话，会衰减回基准） */
   private virgoState: VirgoState;
+  /** 短时工作记忆（Surreal 独立 owner）：余念、当前会话状态、话题候选 */
+  private workingMemory: WorkingMemoryStore;
+  /** 可能触发主动话题的候选（先落在工作记忆里，后续接触发链） */
+  private topicOpportunities: TopicSeed[];
+  /** 她自己的全局驱动力：表达欲 / 分享欲。跨会话共享。 */
+  private drives: WorkingDrives;
 
   /** 聊天记录库（注入才有"翻记录"能力；为 null 时她只能看窗口） */
   private chatlog: ChatLog | null = null;
@@ -445,6 +455,7 @@ export class Session {
     mkdirSync(this.memoryDir, { recursive: true });
 
     this.memory = new MemoryStore(this.memoryDir);
+    this.workingMemory = new WorkingMemoryStore(this.memoryDir);
 
     const now = new Date();
     this.affect = defaultAffect(this.persona.config.moodBaseline ?? 0.1, now);
@@ -464,12 +475,11 @@ export class Session {
         this.save();
       }
     }
-    this.mind = loadMindForConversation(this.memoryDir, this.stateConversationId(), now, {
-      legacyFallback: this.contactRole === "host",
-    });
-    this.saveMindCache();
-    this.chatState = loadChatState(this.memoryDir, this.stateConversationId(), now);
-    this.virgoState = loadVirgoState(this.memoryDir, now);
+    this.mind = { lastTick: now.toISOString(), thoughts: [] };
+    this.chatState = defaultChatState(this.stateConversationId(), now);
+    this.virgoState = defaultVirgoState(now);
+    this.topicOpportunities = [];
+    this.drives = defaultWorkingDrives(now);
     this.extractor = new Extractor(llm, this.persona.config.pronoun ?? "她");
     this.rng = rngFromEnv();
     this.messages = [];
@@ -505,6 +515,19 @@ export class Session {
     const init = (async () => {
       await this.memory.load();
       this.archived = await this.memory.applyForgetting(this.clock());
+      await this.workingMemory.load();
+      const now = this.clock();
+      const conversation = await this.workingMemory.loadConversation(
+        this.stateConversationId(),
+        now,
+        { legacyFallback: this.contactRole === "host" },
+      );
+      const global = await this.workingMemory.loadGlobal(now);
+      this.chatState = conversation.chatState;
+      this.mind = conversation.mind;
+      this.topicOpportunities = conversation.topicOpportunities;
+      this.virgoState = global.virgoState;
+      this.drives = global.drives;
       this.messages = this.recentWindowFromChatlog();
     })();
     this.initialization = init;
@@ -612,8 +635,37 @@ export class Session {
     return this.chatlogConversationId ?? "local";
   }
 
-  private saveMindCache(): void {
-    saveMindForConversation(this.memoryDir, this.stateConversationId(), this.mind);
+  /**
+   * 短时工作记忆写回。旧 chats/*.json、minds/*.json 的读写已全部停掉；
+   * 这里只写 SurrealDB 里的 working owner 文档。
+   */
+  private async persistConversationWorkingMemory(): Promise<void> {
+    await this.ready();
+    await this.workingMemory.saveConversation({
+      conversationId: this.stateConversationId(),
+      chatState: this.chatState,
+      mind: this.mind,
+      topicOpportunities: this.topicOpportunities,
+      updatedAt: this.clock().toISOString(),
+    });
+  }
+
+  private async persistGlobalWorkingMemory(): Promise<void> {
+    await this.ready();
+    await this.workingMemory.saveGlobal({
+      virgoState: this.virgoState,
+      drives: this.drives,
+      updatedAt: this.clock().toISOString(),
+    });
+  }
+
+  private async saveMindCache(): Promise<void> {
+    await this.persistConversationWorkingMemory();
+  }
+
+  /** 同步代码里要写回全局状态时用；失败进 trackEphemeral 日志，不阻断发送。 */
+  private saveGlobalSoon(): void {
+    this.trackEphemeral(this.persistGlobalWorkingMemory());
   }
 
   /**
@@ -657,12 +709,12 @@ export class Session {
     this.affect = composeAffect(global, relation);
   }
 
-  private saveChatStateCache(): void {
-    saveChatState(this.memoryDir, this.chatState);
+  private async saveChatStateCache(): Promise<void> {
+    await this.persistConversationWorkingMemory();
   }
 
-  private saveVirgoStateCache(): void {
-    saveVirgoState(this.memoryDir, this.virgoState);
+  private async saveVirgoStateCache(): Promise<void> {
+    await this.persistGlobalWorkingMemory();
   }
 
   /** 缓存是 short-lived 的：失败只记账，不影响长期记忆的失败语义。 */
@@ -985,6 +1037,7 @@ export class Session {
       ...recalled.map((fact) => fact.id),
       ...this.chatState.topics.flatMap((topic) => topic.sourceMemoryIds),
     ]);
+    const previousSeedIds = new Set(this.chatState.pendingTopicSeeds.map((seed) => seed.id));
     const next = applyChatStateUpdate(this.chatState, raw, {
       now: input.now,
       allowedMemoryIds,
@@ -993,8 +1046,17 @@ export class Session {
     });
     this.chatState = next;
     this.virgoState = carryIntoVirgoState(this.virgoState, next, input.now);
-    this.saveChatStateCache();
-    this.saveVirgoStateCache();
+    const freshSeeds = next.pendingTopicSeeds.filter((seed) => !previousSeedIds.has(seed.id));
+    if (freshSeeds.length > 0) {
+      this.drives = bumpWorkingDrive(
+        this.drives,
+        "expression",
+        Math.min(0.08, freshSeeds.length * 0.03),
+        input.now,
+      );
+    }
+    await this.saveChatStateCache();
+    await this.saveVirgoStateCache();
     traceEvent("chat-state-updated", {
       topics: next.topics.length,
       tone: next.tone,
@@ -1121,6 +1183,7 @@ export class Session {
         }
         this.afterthoughtStats.valid++;
 
+        const at = this.clock();
         this.mind = addThought(
           this.mind,
           {
@@ -1128,9 +1191,11 @@ export class Session {
             source: userText,
             delayMs: sampleThoughtDelay(this.rng),
           },
-          new Date(),
+          at,
         );
-        this.saveMindCache();
+        this.drives = bumpWorkingDrive(this.drives, "expression", 0.06, at);
+        await this.saveMindCache();
+        await this.persistGlobalWorkingMemory();
       } catch (error) {
         logWarn("session/offerThoughts", error);
         /* 余念生成失败不影响对话 */
@@ -1179,6 +1244,7 @@ export class Session {
     return shouldReachOut(this.affect, now, {
       energy: this.energyNow(),
       extraversion: this.persona.config.traits.extraversion,
+      talkDrive: Math.max(this.drives.expression, this.drives.sharing),
     });
   }
 
@@ -1193,6 +1259,10 @@ export class Session {
       //   由她决定要不要说。每条只提供一次。
       await this.flush();
       const reachNow = this.clock();
+      await this.workingMemory.refresh();
+      const globalWorking = await this.workingMemory.loadGlobal(reachNow);
+      this.virgoState = globalWorking.virgoState;
+      this.drives = globalWorking.drives;
       this.refreshAffectFromStorage(reachNow);
       const scopeId = this.memoryScopeId;
       const turnId = `${scopeId}:outreach:${randomUUID()}`;
@@ -1202,10 +1272,10 @@ export class Session {
       const offeredThoughts: string[] = [];
       for (const t of dueNow) {
         offeredThoughts.push(t.text);
-        this.mind = consumeThought(this.mind, t.id);
+        this.mind = markThoughtOffered(this.mind, t.id, reachNow);
       }
       if (offeredThoughts.length > 0) {
-        this.saveMindCache();
+        await this.saveMindCache();
         traceEvent("thoughts-offered", { texts: offeredThoughts, proactive: true });
       }
 
@@ -1230,6 +1300,11 @@ export class Session {
         now: reachNow,
         proactive: true,
         thoughts: offeredThoughts,
+        topicSeeds: [...this.chatState.pendingTopicSeeds, ...this.topicOpportunities]
+          .slice(0, 2).map((seed) => seed.text),
+        chatState: this.chatState,
+        ownState: this.virgoState,
+        drives: this.drives,
         contactName: this.contactLabel,
       };
       // ★ 三段式（docs/agent-architecture.md）：设定 / 本轮资料 / 纯对话
@@ -1256,6 +1331,26 @@ export class Session {
     }
   }
 
+  /** 她在外面看到了东西：分享欲会被点亮一点，之后能不能说还要过时机/关系门槛。 */
+  noteBrowsing(kept: number, memorized: number): void {
+    const delta = Math.min(0.2, Math.max(0, kept * 0.01 + memorized * 0.03));
+    if (delta <= 0) return;
+    const now = this.clock();
+    this.drives = bumpWorkingDrive(this.drives, "sharing", delta, now);
+    this.saveGlobalSoon();
+  }
+
+  /** 余念的只读快照：度量脚本/调试用，不参与生成。 */
+  afterthoughts(): readonly Thought[] {
+    return this.mind.thoughts;
+  }
+
+  /** 把当前余念都拉到到期（仅用于本地度量脚本；不写库，下一次生成时自然消费）。 */
+  forceAfterthoughtsDue(): void {
+    const at = this.clock().toISOString();
+    this.mind = { ...this.mind, thoughts: this.mind.thoughts.map((t) => ({ ...t, dueAt: at })) };
+  }
+
   /** 她主动搭话了，但用户始终没接 —— 记为"被无视" */
   markIgnoredOutreach(): boolean {
     if (!this.proactiveSent || this.userEngaged) return false;
@@ -1263,6 +1358,10 @@ export class Session {
     this.refreshAffectFromStorage(now);
     this.affect = applyIgnoredOutreach(this.affect, now);
     this.save();
+    // 想说的话没被接住：欲望反而更强一点，而不是被满足。
+    this.drives = bumpWorkingDrive(this.drives, "expression", 0.1, now);
+    this.drives = bumpWorkingDrive(this.drives, "sharing", 0.04, now);
+    this.saveGlobalSoon();
     return true;
   }
 
@@ -1329,6 +1428,10 @@ export class Session {
     this.refreshAffectFromStorage(new Date(at));
     this.affect = applyAgentTurn(this.affect, new Date(at));
     this.save();
+    // 说出来/分享出去，会满足一点；这是全局的，在别处也会降下来。
+    this.drives = bumpWorkingDrive(this.drives, "expression", -0.04, new Date(at));
+    this.drives = bumpWorkingDrive(this.drives, "sharing", -0.03, new Date(at));
+    this.saveGlobalSoon();
     if (message) this.rememberLoggedMessage(message);
     else {
       const input: ChatMemoryInput = {
@@ -1499,6 +1602,7 @@ export class Session {
     await this.flush();
     // 同一像的其它会话可能已写入；原文写回与行为取材前先刷新，不能等到构建 prompt 才刷新。
     await this.memory.refresh();
+    await this.workingMemory.refresh();
 
     const modelText = options.modelText ?? userText;
     const images = options.images ?? [];
@@ -1506,14 +1610,16 @@ export class Session {
     // 允许测试锚定时间，否则同样的配置在白天和半夜测出来的长度差一倍
     const now = this.clock();
     this.refreshAffectFromStorage(now);
-    // 工作状态是缓存：先按时间衰减/过期；用户这句如果 cue 到 paused 话题，先把它接回来
+    // 工作记忆是短时状态：先按时间衰减/过期；用户这句如果 cue 到 paused 话题，先把它接回来
     this.chatState = tickChatState(this.chatState, now);
-    // 自身短期状态是跨会话共享的：取磁盘上的最新值再衰减，避免一个会话覆盖另一个。
-    this.virgoState = tickVirgoState(loadVirgoState(this.memoryDir, now), now);
+    // 自身短期状态是跨会话共享的：取工作记忆里的最新值，避免一个会话覆盖另一个。
+    const globalWorking = await this.workingMemory.loadGlobal(now);
+    this.virgoState = globalWorking.virgoState;
+    this.drives = globalWorking.drives;
     const activatedTopic = activatePausedTopicForCue(this.chatState, userText, now);
     if (activatedTopic !== this.chatState) {
       this.chatState = activatedTopic;
-      this.saveChatStateCache();
+      await this.saveChatStateCache();
     }
     const memoryInput = this.userMemoryInput(userText, options, now);
     const userAt = new Date(memoryInput.createdAt);
@@ -1577,16 +1683,19 @@ export class Session {
     this.lastTurnBare = sample.barePunctuation;
 
     // ★ 余念 → 资料（2026-12 重新定义）：到点的念头不再强制发送，
-    //   写进本轮资料块，由模型自然决定提不提。每条只提供一次，错过就不再提。
+    //   写进本轮资料块，由模型自然决定提不提。提供后先保留，等用户回应/冲动衰减；
+    //   她也可以在主动搭话时自己把它提出来。
+    // 上一条用户消息已经接住了上一轮提供的余念：先让它们退出，再看新到期。
+    this.mind = resolveOfferedThoughts(this.mind);
     this.mind = tickMind(this.mind, now);
     const dueNow = dueThoughts(this.mind, now).slice(0, 3);
     const offeredThoughts: string[] = [];
     for (const t of dueNow) {
       offeredThoughts.push(t.text);
-      this.mind = consumeThought(this.mind, t.id);
+      this.mind = markThoughtOffered(this.mind, t.id, now);
     }
     if (offeredThoughts.length > 0) {
-      this.saveMindCache();
+      await this.saveMindCache();
       traceEvent("thoughts-offered", { texts: offeredThoughts });
     }
 
@@ -1606,7 +1715,7 @@ export class Session {
       this.chatState = taken.state;
       offeredTopicSeeds = taken.seeds.map((seed) => seed.text);
       if (offeredTopicSeeds.length > 0) {
-        this.saveChatStateCache();
+        await this.saveChatStateCache();
         traceEvent("topic-seeds-offered", { seeds: offeredTopicSeeds });
       }
     }
@@ -1652,6 +1761,7 @@ export class Session {
       topicSeeds: offeredTopicSeeds,
       chatState: this.chatState,
       ownState: this.virgoState,
+      drives: this.drives,
     };
     // ★ 三段式（docs/agent-architecture.md）：设定 / 本轮资料 / 纯对话，分开传
     const identityBlock = buildIdentityPrompt(promptContext);
@@ -1860,7 +1970,7 @@ export class Session {
     // 不再在退出时重新生成 self narrative（那是一次没有超时的 LLM 调用）。
     await this.flush();
     this.save();
-    this.saveMindCache();
+    await this.saveMindCache();
     await this.flush();
   }
 }

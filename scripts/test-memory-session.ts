@@ -34,7 +34,26 @@ try {
   const { defaultAffect } = await import("../src/affect.ts");
   const { defaultBehavior } = await import("../src/behavior.ts");
   const { defaultChatState, defaultVirgoState } = await import("../src/chat-state.ts");
+  const { defaultWorkingDrives } = await import("../src/working-memory.ts");
   const now = new Date(overrides.PYGMALION_NOW);
+  function makeWorkingMemory() {
+    return {
+      async load() {},
+      async refresh() {},
+      async flush() {},
+      async loadConversation() {
+        return { conversationId: "c", chatState: defaultChatState("c", now),
+          mind: { lastTick: now.toISOString(), thoughts: [] }, topicOpportunities: [],
+          updatedAt: now.toISOString() };
+      },
+      async saveConversation() {},
+      async loadGlobal() {
+        return { virgoState: defaultVirgoState(now), drives: defaultWorkingDrives(now),
+          updatedAt: now.toISOString() };
+      },
+      async saveGlobal() {},
+    };
+  }
   const binding = {
     scopeId: "p:c", observerId: "p", subjectIds: [], evidenceIds: ["ev"],
     episodeId: "episode", representation: "semantic" as const, epistemic: "reported" as const,
@@ -198,6 +217,7 @@ try {
     Object.assign(session, {
       personaId: "p", chatlog: log, chatlogConversationId: "window-a", selfParticipantId: bot.id,
       memory, includeLegacyMemory: false, initialization: null, memoryPlans: new Map(),
+      workingMemory: makeWorkingMemory(),
     });
     await session.ready();
     const window = (session as unknown as { messages: Array<{ role: string; content: string }> }).messages;
@@ -209,6 +229,7 @@ try {
     Object.assign(imageSession, {
       personaId: "p", chatlog: log, chatlogConversationId: "window-image", selfParticipantId: bot.id,
       memory, includeLegacyMemory: false, initialization: null, memoryPlans: new Map(),
+      workingMemory: makeWorkingMemory(),
     });
     await imageSession.ready();
     const imageWindow = (imageSession as unknown as { messages: Array<{ role: string; content: string }> }).messages;
@@ -237,6 +258,7 @@ try {
       initialization: Promise.resolve(), memoryWriteFailure: null, memoryPlans: new Map(),
       messages: [], mind: { lastTick: now.toISOString(), thoughts: [] }, behavior,
       chatState: defaultChatState("c", now), virgoState: defaultVirgoState(now),
+      drives: defaultWorkingDrives(now), topicOpportunities: [], workingMemory: makeWorkingMemory(),
       rng: () => 0.5, verbosity: 0.3, userTurns: 0, busy: false, proactiveSent: false, userEngaged: false,
       save() {}, scheduleAfterthought() {},
       async generateWithRecall() {

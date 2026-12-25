@@ -3079,6 +3079,7 @@ async function browseIfTime(): Promise<void> {
       episodeId: eventId, subjectIds: [], representation: "episodic", epistemic: "inferred",
     });
     await browsingSession.flush();
+    browsingSession.noteBrowsing(result.kept, result.memorized);
     if (result.kept > 0 || result.memorized > 0) {
       console.log(
         `[pygmalion] 她出去看了一圈：读到 ${result.fetched} 条，` +

@@ -6,7 +6,7 @@
 
 > **记忆存储已切换**：旧 `memories.sqlite3` 已一次性迁入 SurrealDB 并删除；运行时只读写 SurrealDB。每条聊天消息先保存，模型只评定初始 `strength`，不决定是否记住；提炼出的事实排在**回想之后**写入，带 `validFrom` / `validTo` 现实有效期（「我过去是程序员」不等于现在也是）。原 Qwen embedding 配置继续使用；自动召回和 `recall` 使用 SurrealDB HNSW KNN。见[部署与聊天重建指南](<docs/memory-surreal-migration.md>)与[事实提炼与时间有效性](<docs/feature-fact-extraction.md>)。开发测试不读取真实聊天或调用真实模型。
 
-> **当前聊天状态是缓存**：话题线、未说完的线索、短期语气/长度保存在 `memory/chats/` 与 `memory/virgo-state.json`，不是长期记忆；24 小时不聊会回基准。上下文窗口已从 12 轮扩到 24 轮。见[当前聊天状态](<docs/feature-chat-state.md>)。
+> **短时工作记忆**：话题线、未说完的线索、短期语气/长度、余念和表达欲/分享欲保存在 SurrealDB 的独立 `working` owner 中，和长期记忆分开，不参与语义召回；旧 `memory/chats/`、`memory/minds/`、`memory/virgo-state.json` 只作为首次迁移来源。24 小时不聊会话状态回基准，余念最长 7 天并随时间衰减。上下文窗口已从 12 轮扩到 24 轮。见[当前聊天状态](<docs/feature-chat-state.md>)。
 
 > **多账号与 QQ**：`.env` 的 `PYGMALION_USER/PASSWORD` 只在首次启动、数据库还没有 host 网页账号时引导一次；之后登录以数据库为准，不开放公开注册。host 用 `pnpm account` 创建 guest（聊天界面不提供新增用户入口）；切换账号时点右上角「退出」再用另一个账号登录。guest 只能聊天/看自己的状态，不能改人格、像、账号设置。QQ 官方机器人（WebSocket）通过 `QQ_BOT_APP_ID/QQ_BOT_APP_SECRET` 接入，QQ OpenID 映射到联系人；群聊默认只回 @，`QQ_BOT_GROUP_REPLY=all` 需先在平台开启接收所有群消息。
 

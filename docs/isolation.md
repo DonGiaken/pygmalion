@@ -14,11 +14,10 @@ pygmalion/
       virgo/
         config.json  persona.md  behavior.json
         memory/
-          affect.json  virgo-state.json  状态（affect.json 只保留全局 mood）
-          chats/                          每个会话的短期话题缓存
-          minds/                          每个会话的余念
+          affect.json                     关系/全局状态（affect.json 只保留全局 mood）
+          chats/ minds/ virgo-state.json  旧短时缓存；只在首次加载时迁移到 Surreal 的 working owner
           impressions.jsonl  self_narrative.md
-    memory-surreal/                    长期记忆主库（SurrealDB 服务；scope 隔离）
+    memory-surreal/                    SurrealDB 数据目录：长期 memory_* + 独立 working owner（短时工作记忆）
     chatlogs/
       chat.sqlite3                     聊天记录 + 搜索索引
     registry.sqlite3                   人格 / 像注册表

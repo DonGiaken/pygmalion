@@ -1572,6 +1572,54 @@ export class MemoryStore {
       .map((row) => this.rowToFact(row));
   }
 
+  /**
+   * 短时工作记忆文档。
+   *
+   * ★ 用独立的 working owner（WorkingMemoryStore）指向同一个 SurrealDB 时，
+   *   它只是 owner 内的一条 kind="working" 记录；不会进入 facts/retrieve/遗忘。
+   *   这样工作记忆和长期记忆共享数据库，但查询、语义检索、衰减完全分开。
+   */
+  getWorkingDocument(id: string): unknown | null {
+    this.assertLoaded();
+    const row = this.rowById.get(id);
+    if (!row || row.kind !== "working" || !row.meta) return null;
+    try {
+      return JSON.parse(row.meta) as unknown;
+    } catch (error) {
+      logWarn("memory/working-document", error);
+      return null;
+    }
+  }
+
+  async setWorkingDocument(id: string, value: unknown): Promise<void> {
+    const payload = JSON.stringify(value);
+    if (typeof payload !== "string") {
+      throw new Error("Working memory document must be JSON-serializable.");
+    }
+    await this.mutate((draft) => {
+      const now = Date.now() / 1000;
+      const row = draft.rows.find((candidate) => candidate.id === id && candidate.kind === "working");
+      if (row) {
+        row.meta = payload;
+        row.updatedAt = now;
+        return;
+      }
+      draft.insertRow({
+        id,
+        kind: "working",
+        text: "working-memory",
+        source: "working",
+        confidence: 1,
+        importance: 0.5,
+        strength: 1,
+        keywords: [],
+        meta: payload,
+        createdAt: now,
+        updatedAt: now,
+      });
+    });
+  }
+
   private rowToFact(row: Row): Fact {
     return {
       id: row.id,

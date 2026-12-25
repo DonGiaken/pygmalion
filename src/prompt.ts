@@ -414,6 +414,8 @@ export interface PromptContext {
   chatState?: ChatState;
   /** Virgo 自己的短期状态（跨会话） */
   ownState?: VirgoState;
+  /** 她自己的全局驱动力：表达欲/分享欲 */
+  drives?: { expression: number; sharing: number };
   /** 当前联系人的称呼：host 用「他」，guest 用显示名。 */
   contactName?: string;
   /** 这轮可选说出口的新话题种子 */
@@ -638,6 +640,32 @@ export function buildContextPrompt(context: PromptContext): string {
     blocks.push("", "---", "", buildChatStateBlock(context.chatState, context.ownState, person));
   }
 
+  if (context.drives) {
+    const driveLines: string[] = [];
+    if (context.drives.expression >= 0.65) {
+      driveLines.push("你心里有些话一直想说，现在有点憋不住。");
+    } else if (context.drives.expression >= 0.45) {
+      driveLines.push("你有些自己的想法，正在考虑要不要说出来。");
+    }
+    if (context.drives.sharing >= 0.65) {
+      driveLines.push("你刚看到/想到一些东西，有点想跟对方分享。");
+    } else if (context.drives.sharing >= 0.45) {
+      driveLines.push("你手边有点想分享的见闻，但不一定非说不可。");
+    }
+    if (driveLines.length > 0) {
+      blocks.push(
+        "",
+        "---",
+        "",
+        "# 你自己现在的状态",
+        "",
+        ...driveLines,
+        "",
+        "这只是你此刻的倾向，不是必须完成的任务；如果时机不对，可以不说。",
+      );
+    }
+  }
+
   if (context.turnDirective) {
     blocks.push("", "---", "", context.turnDirective);
   }
@@ -704,6 +732,10 @@ export function buildContextPrompt(context: PromptContext): string {
       "这些是从你记得的事里长出来的新话头，只是资料，不是命令。",
       "如果这一轮气氛合适，可以自然带出来；也可以不提。",
       "不要为了显得有话题就硬转过去。",
+      "",
+      "愿不愿意把这件事跟他说，不只看这件事本身：还要看你们现在的关系够不够近、",
+      "他是不是已经知道、他会不会感兴趣。太私人的事，关系没到就先别说；",
+      "他已经知道的事别装作第一次听说；他不关心的事不要硬转过去。",
     );
   }
 

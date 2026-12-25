@@ -48,7 +48,7 @@ messages = [
 | 层 | 实现 |
 |---|---|
 | 设定块 | `prompts/expression.md` + `<persona>/persona.md` + `memory/self_narrative.md` → [src/prompt.ts](../src/prompt.ts) `buildIdentityPrompt()` |
-| 本轮资料块 | 记忆检索 + 状态 + 当前聊天状态/话题种子 + 倾向 + 余念 + 见闻 + 时间 → `buildContextPrompt()` |
+| 本轮资料块 | 记忆检索 + 状态 + 当前聊天状态/话题种子 + 倾向 + 余念 + 表达欲/分享欲 + 见闻 + 时间 → `buildContextPrompt()` |
 | 纯对话流 | `Session.messages`（只含 user/assistant 真实对话，见 [src/session.ts](../src/session.ts)） |
 | 抓包验证 | `.env` 设 `LLM_TRACE=1` 并重启 → `tail -f logs/trace.log`，`req/chat-main` 里应看到恰好两个 system 消息 + 纯对话 |
 | SurrealDB 操作 | 同一个开关，同样写 `logs/trace.log`；失败同时写 `logs/errors.log` |

@@ -7,7 +7,7 @@ const scripts = [
   "test-memory.ts", "test-memory-architecture.ts",
   "test-memory-session.ts", "test-conversation-memory.ts", "test-chat-rebuild.ts",
   "test-prompt.ts", "test-recall.ts", "test-impression.ts", "test-chat-state.ts",
-  "test-memory-planner.ts", "test-multi-contact.ts",
+  "test-memory-planner.ts", "test-multi-contact.ts", "test-working-memory.ts",
 ];
 for (const script of scripts) {
   console.log(`\n=== ${script} ===`);
