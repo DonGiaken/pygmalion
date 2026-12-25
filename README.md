@@ -380,16 +380,18 @@ curl -X POST localhost:8787/api/personas/active -d '{"id":"小满"}'   # 切换
 ```bash
 pnpm persona import <bundle-dir>            # dry-run：校验 + 计划
 pnpm persona import <bundle-dir> --yes      # 真跑
-pnpm test:import                            # 导入隔离测试（11 项）
+pnpm persona import <file.persona.tgz> --password=… --yes   # 加密包（协议 §7.1）
+pnpm test:import                            # 导入隔离测试（15 项）
 ```
 
-- v1 只导入 seed（出厂人格）的目录形态；snapshot（活人快照）与 .tgz/加密包
-  明确拒绝，不静默降级；
+- 可迁移形态：**加密 `.persona.tgz`**（yanshi 侧 `pnpm pack-bundle <目录>` 产出，
+  AES-256-GCM + 口令，口令也可用 `PERSONA_PASSPHRASE` 环境变量）；目录形态仅限
+  本机可信通道。v1 只导入 seed（出厂人格）；snapshot（活人快照）明确拒绝，不静默降级；
 - 出厂记忆（`source="canonical"`、scope `canonical`）对该人格**所有会话可见**，
   豁免寿命归档（人格基底不遗忘）；文字向量缺省由运行时逐批补算；
 - 拒绝覆盖：注册表已有该人格/目录已存在/记忆 owner 非空 → 整体拒绝（人格不换）；
 - 导入即入注册表（`kind="character"`），重启后在网页顶栏下拉选择。
-  支持 `pronoun` 他/她/TA（提示词与 persona.md 按代词渲染）。
+  支持 `pronoun` 他/她/TA 与 `safeword` 安全词（用户说出时硬触发破壁）。
 
 ### 聊天
 
