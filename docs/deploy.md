@@ -131,6 +131,22 @@ docker compose logs -f surrealdb pygmalion
 curl http://127.0.0.1:8791/healthz
 ```
 
+### 代码更新（★ 铁律：不要 rebuild）
+
+compose 把**整个仓库目录挂载**进容器（`./:/app`），代码和人格文件就在宿主机上。
+**更新代码 = `git pull` + `docker compose restart pygmalion`，两步，没有第三步。**
+
+```bash
+cd <部署目录>
+git fetch && git checkout <分支> && git pull
+docker compose restart pygmalion
+# 确认跑的是新代码（看容器内的文件，不是宿主机）：
+docker compose exec -T pygmalion sh -c 'grep -c "特征字符串" /app/src/某文件.ts'
+```
+
+只有两种例外才需要 `docker compose up -d --build`：
+① 改了 `package.json` / 依赖（要装新 node_modules）；② 改了 Dockerfile / deploy/entrypoint.sh。
+
 **宿主机目录 `data/memory-surreal/` 就是记忆库，不能删除。**
 `docker compose down` 不会删除绑定目录；手动删它会丢记忆。数据库服务只把 HTTP
 端口发布到 `127.0.0.1:8000`，不直接暴露公网；应用只通过数据库服务访问记忆。
