@@ -24,6 +24,26 @@ const DUMP_DIR = process.env.MOCK_DUMP_DIR ?? "/tmp/pygmalion-mock";
 mkdirSync(DUMP_DIR, { recursive: true });
 let requestIndex = 0;
 
+/** OpenAI content 可能是字符串，也可能是 text/image_url 块数组。 */
+function contentText(content) {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  return content
+    .filter((part) => part && part.type === "text")
+    .map((part) => String(part.text ?? ""))
+    .join("\n");
+}
+
+/** dump 不落 base64 原图，只保留 image_url 块存在的事实。 */
+function dumpContent(content) {
+  if (!Array.isArray(content)) return content;
+  return content.map((part) =>
+    part && part.type === "image_url"
+      ? { type: "image_url", image_url: { ...(part.image_url ?? {}), url: "[image omitted]" } }
+      : part,
+  );
+}
+
 /** 测试用的确定性事实表 */
 const FACT_RULES = [
   { match: /团子/, fact: { text: "养了一只叫团子的猫", confidence: 0.95, importance: 0.6, keywords: ["猫", "团子", "宠物"] } },
@@ -91,9 +111,9 @@ const server = createServer((req, res) => {
     // ★ 三段式：设定与资料是两个 system 消息，分类必须看**全部** system
     const system = messages
       .filter((m) => m.role === "system")
-      .map((m) => m.content ?? "")
+      .map((m) => contentText(m.content))
       .join("\n");
-    const lastUser = [...messages].reverse().find((m) => m.role === "user")?.content ?? "";
+    const lastUser = contentText([...messages].reverse().find((m) => m.role === "user")?.content ?? "");
 
     // 把完整的 system prompt 落盘，便于检查组装结果
     requestIndex += 1;
@@ -105,7 +125,7 @@ const server = createServer((req, res) => {
     writeFileSync(
       join(DUMP_DIR, `${String(requestIndex).padStart(3, "0")}.messages.json`),
       JSON.stringify({
-        messages: messages.map((m) => ({ role: m.role, content: m.content })),
+        messages: messages.map((m) => ({ role: m.role, content: dumpContent(m.content) })),
       }),
       "utf8",
     );

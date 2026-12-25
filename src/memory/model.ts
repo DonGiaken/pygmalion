@@ -40,6 +40,9 @@ export interface RecallOptions {
   includeLegacy?: boolean;
   /** Only explicit self-reflection may recall without an external cue. */
   allowUncued?: boolean;
+  /** Optional event/message time window, epoch seconds; [from, to). */
+  createdFrom?: number;
+  createdTo?: number;
 }
 
 export interface MemoryActivation {

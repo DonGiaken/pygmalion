@@ -143,9 +143,14 @@ function readFromDisk(id: string): PersonaRecord | null {
   return {
     id,
     displayName: configRaw.displayName ?? id,
-    kind: typeof configRaw.generatedBy === "string" && configRaw.generatedBy.startsWith("mira-build")
-      ? "mira"
-      : "persona",
+    kind: typeof configRaw.kind === "string" && ["persona", "mira", "character"].includes(configRaw.kind)
+      ? configRaw.kind
+      : typeof configRaw.generatedBy === "string" && configRaw.generatedBy.startsWith("mira-build")
+        ? "mira"
+        : typeof configRaw.generatedBy === "string" &&
+            (configRaw.generatedBy.startsWith("yanshi-build") || configRaw.generatedBy.startsWith("character-build"))
+          ? "character"
+          : "persona",
     configJson: readFileSync(configPath, "utf8"),
     behaviorJson,
     personaMd: readFileSync(mdPath, "utf8"),

@@ -1,7 +1,7 @@
 # 现状报告
 
 > 本页保留历史测量与功能说明；历史数字不是本轮重测结果，也不代表当前测试数量。
-> **记忆存储更新**：来源/表征/激活、scope、typed episode 图和显式强化保留；记忆主库为**独立 SurrealDB 服务**（Compose 管理，可手动用 SurrealQL/Surrealist 访问），聊天记录和人格注册表仍为 SQLite。旧记忆 SQLite 导入工具已移除，现有记忆从聊天记录重建。部署、重建和验证边界见[SurrealDB 迁移指南](<memory-surreal-migration.md>)，领域行为见[联想式记忆](<feature-associative-memory.md>)。未读取或迁移真实记忆数据；旧 smoke 历史数字不适用于当前兼容包装器。
+> **记忆存储更新**：来源/表征/激活、scope、typed episode 图和显式强化保留；记忆主库为**独立 SurrealDB 服务**（Compose 管理，可手动用 SurrealQL/Surrealist 访问），聊天记录和人格注册表仍为 SQLite。旧 `memories.sqlite3` 已一次性迁入 SurrealDB 并删除；自动召回和 `recall` 使用 SurrealDB HNSW KNN，不再全表扫描。部署、重建和验证边界见[SurrealDB 迁移指南](<memory-surreal-migration.md>)，领域行为见[联想式记忆](<feature-associative-memory.md>)。旧 smoke 历史数字不适用于当前兼容包装器。
 > 其余历史内容最后更新：2026-11（第 34 轮，52 次提交）。
 
 ---
@@ -85,9 +85,9 @@ pnpm mira latency          # 端到端延迟（调用 vs 模拟延迟）
 | 无标点率 | 14–31% | 24% | |
 | 长目标达标率 | 86–100% | — | 强制 90 字，7 轮 |
 | 余念生成率 | attemptRate 0.4（基准）× 状态调制 × 打动门 | — | 只有打动她的才留；预期 10–20% |
-| 余念提出 | 到点后必进资料块一次 | — | 说不说由模型决定；绝不强制发送（2026-12-06 重新定义） |
+| 余念提出 | 到点后进资料块；提供后不立刻删，冲动衰减 | — | 说不说由模型决定；用户回应后退出，最长 7 天 |
 | 上下文窗口 | 24 轮，每轮裁剪 | — | 与提示词口径一致；2026-12 从 12 扩到 24 |
-| 当前聊天状态 | 会话缓存 + Virgo 自身状态 | — | 话题/open loops/短期语气与长度；缓存 24h TTL，见[当前聊天状态](feature-chat-state.md) |
+| 短时工作记忆 | Surreal `working` owner（会话 + 全局） | — | 话题/open loops/短期语气与长度/余念/表达欲与分享欲；不参与长期召回，见[当前聊天状态](feature-chat-state.md) |
 | **感知延迟** p50 | **4.5s** | — | 含模拟延迟；LLM 调用本身 1.7s |
 
 ### 时间维度

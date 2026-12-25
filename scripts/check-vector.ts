@@ -81,7 +81,7 @@ async function main(): Promise<void> {
     console.log(`  ✓ 单一向量空间：${[...models][0]}`);
   }
   const imageNulls = live.filter((r) => r.kind === "image" && r.embedding == null).length;
-  if (imageNulls > 0) console.log(`  ! ${imageNulls} 条图像记忆没有图向量（不可从已丢弃的原图补算，走概念文字兜底）`);
+  if (imageNulls > 0) console.log(`  ! ${imageNulls} 条图像记忆没有图向量（不可从已丢弃的原图补算，不参与语义检索）`);
   console.log(failed ? "\n  结论：有问题，退出码 1" : "\n  结论：健康");
   process.exitCode = failed ? 1 : 0;
 }

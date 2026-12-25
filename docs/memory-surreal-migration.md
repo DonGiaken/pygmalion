@@ -110,14 +110,15 @@ docker compose exec -T pygmalion \
 ## 2.1 语义检索（recall）
 
 `recall` 工具现在按语义检索 **SurrealDB 里的原始聊天记忆**，不再搜索 SQLite 关键词。
-查询文本会用 `EMBED_MODEL` 生成查询向量，再对当前 scope 下的 `pyg_memory_v1_trace`
-原始消息做余弦检索；`beforeAt` 仍然保证不会翻到当前或未来轮次。没有可用查询向量时才
-退化为文本相似度。`recall` 只读，不会强化记忆或改写数据库。
+查询文本会用 `EMBED_MODEL` 生成查询向量，再通过 HNSW 索引对当前 scope 下的
+`pyg_memory_v1_trace` 原始消息做 KNN；`beforeAt` 仍然保证不会翻到当前或未来轮次。
+没有可用查询向量时直接报错并写日志，不做文本相似度降级。`recall` 只读，不会强化
+记忆或改写数据库。
 
 - 当前 `EMBED_MODEL` 必须是 Qwen3-VL-Embedding 才会使用 Qwen3-VL 向量；线上可查
   `docker compose exec -T pygmalion sh -lc 'echo "$EMBED_MODEL"'`。
 - 文本记忆、图像记忆和 `recall` 查询共用同一个 embedding 空间。换模型后旧行的
-  `embeddingModel` 不同，应用会在加载/写入时自动补算；补算完成前旧行退化字面匹配。
+  `embeddingModel` 不同，应用会在加载/写入时自动补算；补算完成前旧行不参与语义检索。
 
 ### 手动向量查询
 
@@ -139,18 +140,26 @@ curl -sS "$EMBED_BASE_URL/embeddings" \
 LET $q = [这里粘贴查询向量];
 
 SELECT sourceId, data.text, data.source, data.importance,
-       vector::similarity::cosine($q, data.embedding) AS score
+       vector::distance::knn() AS distance
 FROM pyg_memory_v1_trace
 WHERE storeId = 'personas/virgo/memory'
-  AND data.embedding != NULL
+  AND data.embedding <|20, 40|> $q
   AND data.embeddingModel = 'Qwen/Qwen3-VL-Embedding-8B'
-  AND data.archivedAt = NULL
-ORDER BY score DESC
+  AND data.archivedAt == NULL
+ORDER BY distance ASC
 LIMIT 20;
 ```
 
-当前没有 HNSW 向量索引，这是全表扫描；对现有记忆规模足够。不同模型/维度的向量不能
-混用，查询前先用 `SELECT data.embeddingModel, count() ... GROUP BY` 确认实际模型。
+应用启动时会定义 HNSW 索引：
+
+```sql
+DEFINE INDEX IF NOT EXISTS trace_embedding_hnsw ON pyg_memory_v1_trace
+  FIELDS data.embedding HNSW DIMENSION 4096 DIST COSINE TYPE F32 EFC 150 M 12 M0 24;
+```
+
+查询用 `<|K, EF|>` 做 KNN，`vector::distance::knn()` 读取索引距离；不再全表取回后逐条
+算 cosine。不同模型/维度的向量不能混用，查询前先用
+`SELECT data.embeddingModel, array::len(data.embedding), count() ... GROUP BY` 确认实际模型。
 
 ## 3. 每条消息都记住，模型只评定强度
 
@@ -160,7 +169,7 @@ LIMIT 20;
    寒暄、问题、低价值细节不再由模型决定是否保留。
 2. 再让模型给初始 `strength` 评分。强度有正数下限；低分只是较难想起，不是“不保存”。
 3. 模型失败或响应不合法时保留已保存消息和默认强度并报告降级；数据库写失败则明确报错。
-4. 之后走原有时间衰减、显式回忆强化和检索；归档不删除原始聊天。
+4. 每条消息新写入后，立即以消息文本检索并写回相关记忆激活；之后继续走时间衰减与检索。归档不删除原始聊天。
 
 用户消息是 reported，助手消息是 generated；助手消息在实际发送时记入，不把未发送草稿
 记成对话。embedding 逻辑不变（`EMBED_BASE_URL`/`EMBED_API_KEY`/`EMBED_MODEL`，含 Qwen）。
@@ -184,6 +193,23 @@ docker compose up -d pygmalion
 人格与记忆宿主（像）不同的情况。重建调用现有 LLM 评分和 embedding。评分失败保留
 原文和默认强度；数据库提交失败则停止，修复后原命令重跑。重建只写原文和强度，
 **不会重新跑事实提炼**；已有的语义事实不会被删除或转换。
+
+### 4.1 旧 memories.sqlite3 一次性迁移
+
+旧 `memories.sqlite3` 运行时已经不再被读取；如果部署上还留着旧文件，先停应用，
+用脚本把所有 trace/evidence/episode/binding/relation/activation/link 记录迁入 SurrealDB：
+
+```bash
+docker compose stop pygmalion
+docker compose run --rm --no-deps pygmalion \
+  node --no-warnings --experimental-strip-types \
+  scripts/import-legacy-memory.ts --persona=virgo --apply
+# 校验通过后删除旧文件
+find data -type f -name 'memories.sqlite3*' -delete
+docker compose up -d pygmalion
+```
+
+脚本默认 dry-run，重复执行会跳过已存在的记录；旧 id 原样保留。迁移后旧文件不再需要。
 
 ## 5. 备份与维护
 
@@ -212,3 +238,28 @@ pnpm test:memory
 
 普通测试使用隔离仓储替身，不连接真实数据库；真实服务的持久化、owner 隔离和查询
 直接用上面的 `surreal sql` 验证。不要用生产库做开发测试。
+
+### 6.1 SurrealDB 读写调试 trace
+
+在 `.env` 设 `LLM_TRACE=1` 并重启后，每次 SurrealDB 查询都会追加到 `logs/trace.log` 的 `event=surreal-query`（与 LLM、记忆事件同一个文件、同一个开关）。事件形如：
+
+```json
+{"event":"surreal-query","data":{"op":"read","stage":"revision","table":"pyg_memory_v1_owner","action":"select","sql":"SELECT data FROM pyg_memory_v1_owner WHERE storeId = $sid;","params":{"sid":"personas/virgo/memory"},"result":[[{"data":{"revision":2764}}]],"ok":true,"durationMs":5,"rows":1}}
+{"event":"surreal-query","data":{"op":"write","stage":"commit","table":"pyg_memory_v1_trace","sourceId":"...","action":"upsert","index":0,"total":4,"sql":"UPSERT ...","params":{"sid":"...","id":"...","data":{"text":"...","embedding":{"vectorLength":4096,"head":[...]}}},"result":[],"ok":true,"durationMs":2}}
+```
+
+- `sql` / `params`：实际执行的 SurrealQL 和绑定参数；`result`：返回的全部行。为避免每行几 MB，向量只记长度和前 4 个数，字符串超过 4000 字符截断。
+- `op`：`read` / `write` / `schema`
+- `stage`：`load`（完整快照）/ `revision`（轻量检查）/ `search`（HNSW KNN 召回）/ `search-messages`（recall）/ `commit` / `schema`
+- 失败时 `ok:false` 带 `error`，同时仍写 `logs/errors.log` 的 `memory/SurrealDB/*`
+- 连接记 `surreal-connect`；连接、重连和会话续期由官方 `surrealdb` SDK 管理，不再有应用层认证重建事件。整个进程共享一个 SDK 客户端（`storeId: "shared"`），凭据按官方 `authentication` resolver（`when: "request"` + `cache: "until-expiry"`）逐请求解析：会话过期或被服务端失效时，由下一次请求自动重新签入，无需重启
+- 记忆召回的候选和排序另外记 `memory-retrieve`（query、candidateCount、returned、ranked 分数与文本）；`recall` 工具记 `memory-recall`；提示词最终注入记 `memory-retrieved`
+
+查看：
+
+```bash
+tail -f logs/trace.log | grep --line-buffered '"event":"surreal-query"'
+tail -f logs/errors.log | grep --line-buffered 'memory/SurrealDB'
+```
+
+唯一开关是 `LLM_TRACE=1`；错误日志 `logs/errors.log` 不依赖开关。

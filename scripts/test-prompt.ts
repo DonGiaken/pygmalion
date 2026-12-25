@@ -37,7 +37,7 @@ const eq = (name: string, actual: unknown, expected: unknown) =>
 
 try {
   const { defaultAffect } = await import("../src/affect.ts");
-  const { fallbackEmbedder } = await import("../src/embed.ts");
+  const { testEmbedder } = await import("../src/embed.ts");
   const { MemoryStore } = await import("../src/memory.ts");
   const { buildSystemPrompt, buildIdentityPrompt, buildContextPrompt, buildMemoryBlock } = await import("../src/prompt.ts");
   const { isSilenceReply, renderDirective } = await import("../src/behavior.ts");
@@ -83,7 +83,7 @@ try {
     topicSeeds?: string[];
   } = {}) {
     const dir = join(root, `memory-${fixtureNo++}`);
-    const memory = new MemoryStore(dir, fallbackEmbedder(), () => 0);
+    const memory = new MemoryStore(dir, testEmbedder(), () => 0);
     await memory.load();
     for (const [i, seed] of (opts.seeds ?? []).entries()) {
       const source = seed.source ?? "user";
@@ -208,19 +208,19 @@ try {
     check("空记忆明确不假装记得", (await build()).text.includes("不要假装记得"));
   }
 
-  console.log("\n── 浏览见闻与个人记忆分开 ──");
+  console.log("\n── 浏览见闻与普通记忆同一个召回池 ──");
   {
     const { text } = await build({ seeds: [
       { text: "最近经常失眠" },
       { text: "最近有款新游戏PV大家都在讨论", source: "browse", epistemic: "observed", subjectIds: [] },
     ], query: "游戏" });
-    check("相关浏览见闻有独立标题", text.includes("## 你在外面知道的事"));
-    check("浏览见闻原文进入资料块", text.includes("最近有款新游戏PV大家都在讨论"));
+    check("不再有独立的浏览标题", !text.includes("## 你在外面知道的事"));
+    check("浏览见闻原文进入普通记忆块",
+      text.includes("## 你此刻想起的事") && text.includes("最近有款新游戏PV大家都在讨论"));
     check("浏览见闻不补他主语", !text.includes("他最近有款新游戏PV"));
     check("浏览见闻标注认识边界", text.includes("observed · 观察所得"));
     check("不为了填用户块召回无关失眠事实", !text.includes("最近经常失眠"));
-    check("浏览见闻不是用户经历", text.includes("不是关于他"));
-    check("无浏览命中不出现该块", !(await build({ seeds: [{ text: "最近经常失眠" }] })).text.includes("## 你在外面知道的事"));
+    check("没有独立的最近见闻块", !text.includes("你最近在外面看到的"));
   }
 
   console.log("\n── 组装纯读，实际选择由调用方显式激活 ──");

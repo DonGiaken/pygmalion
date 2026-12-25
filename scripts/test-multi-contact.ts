@@ -15,7 +15,6 @@ const overrides = {
   PYGMALION_TEST: "1",
   PYGMALION_ENV_FILE: "/dev/null",
   LLM_TRACE: "0",
-  LLM_TRACE_FLAG: join(fixtureRoot, "no-trace"),
 };
 const oldEnv = new Map(Object.keys(overrides).map((key) => [key, process.env[key]]));
 Object.assign(process.env, overrides);

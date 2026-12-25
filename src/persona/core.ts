@@ -191,6 +191,7 @@ export function generatePersonaConfig(options: GenerateOptions): PersonaConfig {
   return {
     id: options.id,
     displayName: options.id,
+    pronoun: "她",
     bigFive,
     traits,
     bands,
@@ -235,7 +236,7 @@ export function renderPersonaMarkdown(config: PersonaConfig): string {
     profileLines.push(`- **神经质** ${NEUROTICISM_PROFILE[neuroticismBandOf(neuroticism)]}`);
   }
 
-  return `# ${config.displayName}
+  const markdown = `# ${config.displayName}
 
 > 由人格生成器（src/persona）生成。**不要手工编辑** —— 改人格应重新生成。
 > 类型标签：**${label}**（仅用于展示与调试；判断依据是下面的分数与底色）
@@ -255,6 +256,9 @@ ${profileLines.join("\n")}
 
 ${BOUNDARIES.map((line) => `- ${line}`).join("\n")}
 `;
+  // ★ 人格底色固定文案用「她」书写；按人格代词整体替换（她 → 他/TA）。
+  //   BOUNDARIES 与分数表不含代词，替换安全；pronoun 为「她」时是恒等变换。
+  return config.pronoun && config.pronoun !== "她" ? markdown.replaceAll("她", config.pronoun) : markdown;
 }
 
 export function generatePersona(options: GenerateOptions): {

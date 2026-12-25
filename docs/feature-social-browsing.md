@@ -73,14 +73,15 @@
 | 用户 | identity / facts / state | 高（仍需阈值与确认） |
 | 外部互动 | state（临时情绪） | 低 |
 | 外部互动 | interior 的"见闻" | 极低权重追加 |
-| 外部浏览 | facts（见闻类记忆） | 允许，但**永远低权重**：confidence ≤ 0.6、importance ≤ 0.5、独立分组渲染 |
+| 外部浏览 | facts（见闻类记忆） | 允许，但**永远低权重**：confidence ≤ 0.6、importance ≤ 0.5；与普通记忆同一个召回池 |
 | 外部互动 | identity | **禁止** |
 
 > ★ **2026-12 用户拍板（推翻旧版"外部禁写 facts"）：浏览也要有记忆。**
-> 实现：浏览见闻落进 `memories.sqlite3`（`source="browse"`），写入与合并都夹在低档
+> 实现：浏览见闻落进 SurrealDB 的 `pyg_memory_v1_trace`（`source="browse"`），写入与合并都夹在低档
 > （confidence 0.3–0.6 / importance 0.2–0.5，写死在 `memory.ts` 的 `BROWSE_*_RANGE`），
-> prompt 里与"关于他的事"**分开渲染**（"你在外面知道的事"，不补「他」主语、不进改口检测、
-> 不参与"在意话题"行为调制）。identity 依旧禁止。
+> prompt 里不再单独分块：浏览记忆和普通记忆走**同一个召回池**，检索命中就自然进入
+> "你此刻想起的事"（不补「他」主语、不进改口检测、不参与"在意话题"行为调制）。
+> 2026-12 进一步去掉独立的"最近见闻 / 你在外面知道的事"板块。identity 依旧禁止。
 
 **这一条同时解决两个问题**：
 - 她不会因为外面的互动而"变得不像她"（高权重层锁定）
@@ -160,9 +161,9 @@
 ```
 memory/
   impressions.jsonl     # 印象条目：有损、带情绪、会衰减、无原文
-  memories.sqlite3      # 长期记忆（sqlite）：
-                        #   用户事实 source=user/inference（高权重，补「他」主语渲染）
-                        #   浏览见闻 source=browse（confidence ≤ 0.6，独立分组渲染）
+  # 长期记忆已迁移到 SurrealDB 的 pyg_memory_v1_* 表：
+  #   用户事实 source=user/inference（高权重，补「他」主语渲染）
+  #   浏览见闻 source=browse（confidence ≤ 0.6，和普通记忆同一召回池）
   episodes/             # 极少数重要片段存略多细节
                         #   触发条件苛刻：情绪强度极高 + 与用户相关
   state.json            # 当前情绪状态，由 impressions 聚合
@@ -289,8 +290,8 @@ quote 在 Twitter 文化中是**带对抗性的动作**——reply 是"搭话"�
 两条路同时写：
 ├─ 印象 → impressions.jsonl（有损、带情绪、无原文）
 │        → 聚合 → state.json（情绪状态）
-└─ 记忆 → memories.sqlite3（source="browse"，confidence ≤ 0.6）
-         → 检索命中时以「你在外面知道的事」进入 prompt
+└─ 记忆 → SurrealDB pyg_memory_v1_trace（source="browse"，confidence ≤ 0.6）
+         → 检索命中时和普通记忆一起进入 prompt（不再单独板块）
     ↓
 影响主体在【主对话】中的表达层
     ├─ 语气

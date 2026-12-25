@@ -23,7 +23,6 @@ const overrides = {
   PYGMALION_NOW: "2026-01-01T07:00:00Z",
   PYGMALION_FORCE_CHARS: "20",
   LLM_TRACE: "0",
-  LLM_TRACE_FLAG: join(fixtureRoot, "no-trace"),
 };
 const oldEnv = new Map(Object.keys(overrides).map((key) => [key, process.env[key]]));
 Object.assign(process.env, overrides);
@@ -35,7 +34,26 @@ try {
   const { defaultAffect } = await import("../src/affect.ts");
   const { defaultBehavior } = await import("../src/behavior.ts");
   const { defaultChatState, defaultVirgoState } = await import("../src/chat-state.ts");
+  const { defaultWorkingDrives } = await import("../src/working-memory.ts");
   const now = new Date(overrides.PYGMALION_NOW);
+  function makeWorkingMemory() {
+    return {
+      async load() {},
+      async refresh() {},
+      async flush() {},
+      async loadConversation() {
+        return { conversationId: "c", chatState: defaultChatState("c", now),
+          mind: { lastTick: now.toISOString(), thoughts: [] }, topicOpportunities: [],
+          updatedAt: now.toISOString() };
+      },
+      async saveConversation() {},
+      async loadGlobal() {
+        return { virgoState: defaultVirgoState(now), drives: defaultWorkingDrives(now),
+          updatedAt: now.toISOString() };
+      },
+      async saveGlobal() {},
+    };
+  }
   const binding = {
     scopeId: "p:c", observerId: "p", subjectIds: [], evidenceIds: ["ev"],
     episodeId: "episode", representation: "semantic" as const, epistemic: "reported" as const,
@@ -71,6 +89,7 @@ try {
       activations: [] as MemoryActivation[],
       writes: [] as Array<{ facts: readonly Fact[]; context: MemoryWriteContext }>,
       flushes: 0,
+      prepared: 0,
       reads: [] as RecallOptions[],
     };
     const check = (options: RecallOptions) => {
@@ -81,11 +100,18 @@ try {
       retrieve(_query: string, _limit: number, _now: Date, options: RecallOptions) {
         check(options);
         state.reads.push(options);
-        return options.sources?.includes("browse") ? [browse] : [direct];
+        const sources = options.sources ?? [];
+        const out = [];
+        if (sources.includes("user") || sources.includes("inference")) out.push(direct);
+        if (sources.includes("browse")) out.push(browse);
+        return out;
       },
       associationsOf(_ids: readonly string[], options: RecallOptions) {
         check(options);
-        assert.deepEqual(options.sources, ["user", "inference"]);
+        assert.deepEqual(
+          [...(options.sources ?? [])].sort(),
+          ["browse", "inference", "user"],
+        );
         return new Map([
           ["direct", [hint]],
           ["unrendered", [{ ...hint, id: "not-rendered" }]],
@@ -93,7 +119,10 @@ try {
       },
       spread(_ids: readonly string[], _now: Date, options: RecallOptions) {
         check(options);
-        assert.deepEqual(options.sources, ["user", "inference"]);
+        assert.deepEqual(
+          [...(options.sources ?? [])].sort(),
+          ["browse", "inference", "user"],
+        );
         return [related, direct];
       },
       detectConflicts() { return []; },
@@ -102,10 +131,15 @@ try {
         return [direct];
       },
       async prepareQuery() {},
+      async prepareRetrieval() { state.prepared++; },
       get facts() { return [direct, hint, related, browse]; },
       async recordActivation(activation: MemoryActivation) {
-        state.activations.push(activation);
-        return activation.ids.length;
+        const seen = new Set(state.activations.flatMap((item) =>
+          item.ids.map((id) => `${item.turnId}\u0000${id}`)));
+        const ids = activation.ids.filter((id) => !seen.has(`${activation.turnId}\u0000${id}`));
+        if (ids.length === 0) return 0;
+        state.activations.push({ ...activation, ids });
+        return ids.length;
       },
       async addConversationMessage(input: { text: string; rawText: string; role: "user" | "assistant" }, context: MemoryWriteContext) {
         const old = state.writes.find((write) => write.context.evidence.id === context.evidence.id);
@@ -182,7 +216,8 @@ try {
     const session = Object.create(Session.prototype) as InstanceType<typeof Session>;
     Object.assign(session, {
       personaId: "p", chatlog: log, chatlogConversationId: "window-a", selfParticipantId: bot.id,
-      memory, includeLegacyMemory: false, initialization: null,
+      memory, includeLegacyMemory: false, initialization: null, memoryPlans: new Map(),
+      workingMemory: makeWorkingMemory(),
     });
     await session.ready();
     const window = (session as unknown as { messages: Array<{ role: string; content: string }> }).messages;
@@ -193,7 +228,8 @@ try {
     const imageSession = Object.create(Session.prototype) as InstanceType<typeof Session>;
     Object.assign(imageSession, {
       personaId: "p", chatlog: log, chatlogConversationId: "window-image", selfParticipantId: bot.id,
-      memory, includeLegacyMemory: false, initialization: null,
+      memory, includeLegacyMemory: false, initialization: null, memoryPlans: new Map(),
+      workingMemory: makeWorkingMemory(),
     });
     await imageSession.ready();
     const imageWindow = (imageSession as unknown as { messages: Array<{ role: string; content: string }> }).messages;
@@ -219,9 +255,10 @@ try {
       chatlogConversationId: "c", selfParticipantId: "real-bot", userParticipantId: "real-user",
       participantNames: new Map([["real-bot", "她"], ["real-user", "你"]]),
       pendingUserMessages: new Map(), pendingTasks: new Set(), includeLegacyMemory: false,
-      initialization: Promise.resolve(), memoryWriteFailure: null,
+      initialization: Promise.resolve(), memoryWriteFailure: null, memoryPlans: new Map(),
       messages: [], mind: { lastTick: now.toISOString(), thoughts: [] }, behavior,
       chatState: defaultChatState("c", now), virgoState: defaultVirgoState(now),
+      drives: defaultWorkingDrives(now), topicOpportunities: [], workingMemory: makeWorkingMemory(),
       rng: () => 0.5, verbosity: 0.3, userTurns: 0, busy: false, proactiveSent: false, userEngaged: false,
       save() {}, scheduleAfterthought() {},
       async generateWithRecall() {
@@ -277,6 +314,28 @@ try {
   await shortcut.session.flush();
   assert.equal(shortcut.state.writes.length, 2);
   assert.equal(shortcut.state.writes[1]!.context.epistemic, "generated");
+  // 图片轮：主对话消息里必须直接出现 image_url，而不是用 caption 文本替代。
+  const imageTurn = makeSession();
+  const imageDataUrl = "data:image/png;base64,AAAA";
+  await imageTurn.session.respond("（他发来一张图片）", { images: [imageDataUrl], modelText: "" });
+  const imageWindow = (imageTurn.session as unknown as { messages: Array<{ role: string; content: unknown }> }).messages;
+  const imageMessage = [...imageWindow].reverse().find((message) => message.role === "user");
+  const imageContent = imageMessage?.content;
+  assert.ok(Array.isArray(imageContent), "图片轮用户消息使用 content 块数组");
+  const imageParts = imageContent as Array<{ type: string; image_url?: { url?: string } }>;
+  assert.ok(
+    imageParts.some((part) => part.type === "image_url" && part.image_url?.url === imageDataUrl),
+    "主对话直接拿到原图",
+  );
+  assert.ok(
+    !JSON.stringify(imageParts).includes("你看到的是"),
+    "不再用 caption 替代原图",
+  );
+  assert.ok(
+    !JSON.stringify(imageParts).includes("（他发来一张图片）"),
+    "内部检索用文字不进入模型消息",
+  );
+  console.log("✓ 图片轮直接发送 image_url，不用 caption 代替");
   const bypass = makeSession();
   bypass.session.logAgentMessage("忽然想起你", "bypass-delivered");
   await bypass.session.flush();
@@ -317,6 +376,9 @@ try {
   assert.equal(flushed, false);
   success.release();
   await pending;
+  assert.equal(success.state.activations.length, 4, "助手实际发送也触发检索并激活相关记忆");
+  assert.notEqual(success.state.activations[2]!.turnId, success.state.activations[0]!.turnId,
+    "助手消息使用自己的回合身份");
   const sharedWrite = success.state.writes[1]!;
   assert.equal(sharedWrite.facts[0]!.source, "inference");
   assert.equal(sharedWrite.context.evidence.source, "agent");
@@ -371,12 +433,12 @@ try {
     const test = makeSession(options);
     if ("fails" in options) await assert.rejects(test.session.respond("小林换工作"), /mock generation failure/);
     else assert.deepEqual(await test.session.respond("小林换工作"), []);
-    assert.equal(test.state.activations.length, 0);
+    assert.equal(test.state.activations.length, 2, "用户消息到达即查询并激活相关记忆");
     assert.ok(test.state.flushes >= 1, "本轮开始必须等待已排队的持久化");
     await test.session.flush();
     assert.equal(test.state.writes.length, 1);
   }
-  console.log("✓ 沉默、空回复、生成失败均不强化、不抽取空回复");
+  console.log("✓ 沉默、空回复、生成失败不取消用户消息到达时的记忆强化，也不抽取空回复");
 
   const chatStateUpdate = {
     topics: [{
@@ -413,6 +475,7 @@ try {
   const proactive = makeSession();
   Object.assign(proactive.session, { messages: [{ role: "user", content: "小林换工作" }] });
   const proactiveReplies = await proactive.session.reachOut();
+  assert.ok(proactive.state.prepared >= 1, "主动搭话必须先准备 HNSW 检索，不能等 buildContextPrompt 才抛错");
   assert.equal(proactive.state.writes.length, 0, "未发送主动消息不入记忆");
   for (const reply of proactiveReplies) proactive.session.logAgentMessage(reply);
   assert.equal(proactive.state.activations.length, 2);
@@ -442,10 +505,10 @@ try {
   // 同一存储的另一个会话已提交：响应必须先刷新，再进行本轮预提取写回。
   const { MemoryStore: RealMemoryStore } = await import("../src/memory.ts");
   const { InMemoryMemoryRepository } = await import("../src/memory/repository.ts");
-  const { fallbackEmbedder } = await import("../src/embed.ts");
+  const { testEmbedder } = await import("../src/embed.ts");
   const sharedRepository = new InMemoryMemoryRepository("session-shared-store");
-  const liveMemory = new RealMemoryStore(join(fixtureRoot, "session-shared"), fallbackEmbedder(), () => 0.5, sharedRepository);
-  const siblingMemory = new RealMemoryStore(join(fixtureRoot, "session-shared"), fallbackEmbedder(), () => 0.5, sharedRepository);
+  const liveMemory = new RealMemoryStore(join(fixtureRoot, "session-shared"), testEmbedder(), () => 0.5, sharedRepository);
+  const siblingMemory = new RealMemoryStore(join(fixtureRoot, "session-shared"), testEmbedder(), () => 0.5, sharedRepository);
   await liveMemory.load();
   await siblingMemory.load();
   await siblingMemory.addFacts([{ text: "另一个会话刚记住的事" }], {
@@ -506,8 +569,8 @@ try {
   };
   await delayedFailure.session.respond("小林换工作");
   delayedFailure.session.logAgentMessage("实际送达后写回失败");
-  await assert.rejects(delayedFailure.session.flush(), /后台记忆未能确认持久化/);
-  await assert.rejects(delayedFailure.session.respond("再次聊天"), /后台记忆未能确认持久化/);
+  await assert.rejects(delayedFailure.session.flush(), /后台记忆任务失败/);
+  await assert.rejects(delayedFailure.session.respond("再次聊天"), /后台记忆任务失败/);
 
   const embeddingFailure = makeSession();
   embeddingFailure.session.memory.flushEmbeddings = async () => { throw new Error("synthetic vector commit failure"); };

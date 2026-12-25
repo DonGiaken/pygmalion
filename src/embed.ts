@@ -1,24 +1,24 @@
 /**
- * Embedding 客户端 —— OpenAI 兼容的 /embeddings 接口 + 本地确定性兜底。
+ * Embedding 客户端 —— OpenAI 兼容的 /embeddings 接口 + 测试专用确定性向量。
  *
  * 设计依据（与用户讨论确定）：
  *   - 云端 embedding（OpenAI 兼容接口），向量存储本机
- *   - 无 key 或测试模式（PYGMALION_TEST=1）→ 本地确定性兜底：
- *     二元组哈希向量。质量不如云端模型，但**零依赖、零外传、可复现**，
- *     保证单元测试永远不需要 API key，生产缺配置也能降级运行。
+ *   - 测试模式（PYGMALION_TEST=1）→ 测试向量：二元组哈希向量。
+ *     质量不如云端模型，但**零依赖、零外传、可复现**，仅供单元测试使用；
+ *     生产缺配置时不会退化为该向量，而是让检索明确报错。
  *
  * ★ 向量统一 L2 归一化：归一化后余弦相似度 = 点积。
  *
  * ★ 换模型 = 换向量空间。每条记忆记录自己的 embedding_model，
- *   检索时只对同模型向量做点积，其余回退到文本相似度（见 src/memory.ts）。
+ *   检索时只对同模型同维度的向量做点积；没有可比向量就不检索（见 src/memory.ts）。
  */
 
 import { logWarn } from "./log.ts";
 import { isTestMode } from "./paths.ts";
 
-/** 兜底模型的标识；云模型的标识用配置里的 EMBED_MODEL 原名 */
-export const FALLBACK_MODEL = "local-bigram-v1";
-export const FALLBACK_DIM = 384;
+/** 测试向量模型的标识；云模型的标识用配置里的 EMBED_MODEL 原名 */
+export const TEST_EMBEDDING_MODEL = "local-bigram-v1";
+export const TEST_EMBEDDING_DIM = 384;
 
 export interface Embedder {
   /** 该 embedder 产出的向量空间的唯一标识，会随每条记忆一起存盘 */
@@ -26,8 +26,8 @@ export interface Embedder {
   embed(texts: string[]): Promise<Float32Array[]>;
   /**
    * 图像批（base64 或 data URL）。云端多模态模型（如 Qwen3-VL-Embedding）
-   * 把图映射进与文本**同一个语义空间**；本地兜底看不懂图 → 返回 null 占位
-   * （记忆行向量置空，检索走概念文字，不瘫痪）。
+   * 把图映射进与文本**同一个语义空间**；测试 embedder 返回 null 占位
+   * （记忆行向量置空，不参与语义检索）。
    */
   embedImages(images: string[]): Promise<(Float32Array | null)[]>;
 }
@@ -55,7 +55,7 @@ export function cosine(a: Float32Array, b: Float32Array): number {
   return sum;
 }
 
-// ---------------------------------------------------------------- 本地兜底
+// ---------------------------------------------------------------- 测试专用向量
 
 /**
  * 二元组哈希向量。
@@ -65,7 +65,7 @@ export function cosine(a: Float32Array, b: Float32Array): number {
  * 符号由哈希位决定 —— 共享的 token 越多，余弦相似度越高。
  * 确定性：同一文本永远得到同一个向量。
  */
-export function bigramVector(text: string, dim = FALLBACK_DIM): Float32Array {
+export function bigramVector(text: string, dim = TEST_EMBEDDING_DIM): Float32Array {
   const normalized = text
     .toLowerCase()
     .replace(/[\s\p{P}]+/gu, " ")
@@ -104,16 +104,16 @@ export function bigramVector(text: string, dim = FALLBACK_DIM): Float32Array {
   return normalize(vec);
 }
 
-export function fallbackEmbedder(): Embedder {
+export function testEmbedder(): Embedder {
   return {
-    model: FALLBACK_MODEL,
+    model: TEST_EMBEDDING_MODEL,
     async embed(texts: string[]): Promise<Float32Array[]> {
       return texts.map((text) => bigramVector(text));
     },
     async embedImages(images: string[]): Promise<(Float32Array | null)[]> {
       // 测试专用（冒烟设 PYGMALION_TEST_IMAGE_EMBED=1）：给确定性伪向量，
       // 让"检测→裁剪→要素 embedding→图查要素"整条链路无 key 也能验证。
-      // 生产兜底模式看不懂图 → null（要素层不产生，检索走文字概念）。
+      // 测试向量看不懂图 → null（要素层不产生，图不参与语义检索）。
       const testVec = process.env["PYGMALION_TEST_IMAGE_EMBED"] === "1";
       return images.map((img) =>
         testVec ? bigramVector("img:" + img.slice(0, 128)) : null,
@@ -154,7 +154,7 @@ function cloudEmbedder(cfg: EmbedConfig): Embedder {
       method: "POST",
       headers,
       body: JSON.stringify({ model: cfg.model, input }),
-      // 检索路径等不起无限挂起：超时就降级
+      // 检索路径等不起无限挂起：超时直接失败，由上层明确报错
       signal: AbortSignal.timeout(timeoutMs),
     });
 
@@ -192,7 +192,7 @@ function cloudEmbedder(cfg: EmbedConfig): Embedder {
     async embedImages(images: string[]): Promise<(Float32Array | null)[]> {
       // 契约：硅基流动 VL Embedding 的 input 支持 {"image": base64或URL} 与文本混合。
       // 图片较大（base64 上传 + 视觉 token 化），超时放宽到 30s。
-      // 失败时上层按 null 处理（向量置空、检索走概念文字），不在这里吞。
+      // 失败时向上抛出；上层记录错误，不在这里吞，也不做文字兜底。
       const vecs = await requestVectors(
         images.map((img) => ({ image: img })),
         30_000,
@@ -215,9 +215,9 @@ function warnOnce(message: string): void {
 /**
  * 生产环境没配 key 时的 embedder：**不生成任何向量**。
  *
- * ★ 本地兜底向量与云端向量不同空间，不能以同一模型标识混写。
- *   生产缺配置 → 行保持 NULL（诚实的不存在），检索退化为字面匹配；
- *   配好 key 后 reindex 自动补算。本地兜底只留给测试模式（PYGMALION_TEST=1）。
+ * ★ 测试向量与云端向量不同空间，不能以同一模型标识混写。
+ *   生产缺配置 → 行保持 NULL（诚实的不存在），查询向量生成失败会直接报错；
+ *   配好 key 后 reindex 自动补算。测试向量只留给测试模式（PYGMALION_TEST=1）。
  */
 function unconfiguredEmbedder(): Embedder {
   return {
@@ -234,22 +234,22 @@ function unconfiguredEmbedder(): Embedder {
 /**
  * 当前进程用的 embedder。
  *
- * 测试模式（PYGMALION_TEST=1）→ 本地兜底（测试绝不打网络、绝不需要 key）；
+ * 测试模式（PYGMALION_TEST=1）→ 测试向量（绝不打网络、绝不需要 key）；
  * 生产配齐 EMBED_* → 云端（图/文看 EMBED_MODEL 是否多模态）；
- * 生产缺配置 → unconfigured（不生成向量，一次性告警），不写兜底脏数据。
+ * 生产缺配置 → unconfigured（不生成向量，一次性告警），不写脏向量。
  */
 export function getEmbedder(): Embedder {
   const cfg = readEmbedConfig();
-  if (isTestMode()) return fallbackEmbedder();
+  if (isTestMode()) return testEmbedder();
   if (cfg) return cloudEmbedder(cfg);
   warnOnce(
     "[memory] 未配置 EMBED_BASE_URL / EMBED_API_KEY / EMBED_MODEL：不生成向量，" +
-      "检索退化为字面匹配。配置后旧记忆会自动补算。",
+      "检索会明确报错。配置后旧记忆会自动补算。",
   );
   return unconfiguredEmbedder();
 }
 
-/** 兜底 embedder 的 embed 是纯本地计算，可以同步完成 */
-export function isSyncEmbedder(embedder: Embedder): boolean {
-  return embedder.model === FALLBACK_MODEL;
+/** 测试 embedder 的 embed 是纯本地计算，可以同步完成 */
+export function isTestEmbedder(embedder: Embedder): boolean {
+  return embedder.model === TEST_EMBEDDING_MODEL;
 }

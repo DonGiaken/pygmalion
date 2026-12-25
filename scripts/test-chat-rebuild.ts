@@ -10,7 +10,7 @@ import { fileURLToPath } from "node:url";
 import { DDL } from "../src/chatlog/schema.ts";
 import { ChatRebuildReader, MIRROR_CONVERSATION_ID, type RebuildMessage } from "../src/chatlog/rebuild-reader.ts";
 import { parseRebuildArgs, replayMessages } from "./data-rebuild.ts";
-import { fallbackEmbedder } from "../src/embed.ts";
+import { testEmbedder } from "../src/embed.ts";
 import type { Extractor } from "../src/extract.ts";
 import { InMemoryMemoryRepository, type MemoryCommit } from "../src/memory/repository.ts";
 
@@ -236,7 +236,7 @@ async function store(t: TestContext, repository = new InMemoryMemoryRepository("
   const dir = directory(t);
   const opened: InstanceType<typeof MemoryStore>[] = [];
   const open = async () => {
-    const memory = new MemoryStore(dir, fallbackEmbedder(), () => 0, repository);
+    const memory = new MemoryStore(dir, testEmbedder(), () => 0, repository);
     await memory.load();
     opened.push(memory);
     return memory;
