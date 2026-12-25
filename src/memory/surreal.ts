@@ -7,6 +7,15 @@
  * Record layout: auto-generated record IDs with `storeId`, `sourceId` and nested
  * `data`. Domain records stay { table, id, data }; MemoryStore/MemoryGraph are
  * transport-independent.
+ *
+ * Connection model: ONE SurrealDB client per process, shared by every
+ * repository. This is the official SDK pattern for a long-lived service —
+ * connect once with an `authentication` resolver and let the SDK own session
+ * renewal and (over WebSocket) reconnection. The previous per-repository
+ * clients plus a homemade connect cache multiplied sign-in storms at token
+ * expiry and, with static credentials, left the session anonymous forever
+ * after one failed renewal (2026-12-22 18:31 → 12-24 14:26 outage, reproduced
+ * live on 2026-12-25 without a restart). The per-request resolver self-heals.
  */
 import { Surreal } from "surrealdb";
 import { isTestMode } from "../paths.ts";
@@ -27,7 +36,7 @@ export const SURREAL_SUPPORTED_VERSION = "4.1.0";
 const MEMORY_VECTOR_DIMENSION = 4096;
 const MEMORY_VECTOR_INDEX = "trace_embedding_hnsw";
 const MEMORY_SEARCH_EF = 100;
-export type SurrealMemoryErrorCode = "configuration" | "record" | "conflict" | "unavailable" | "schema" | "transport" | "timeout" | "http" | "protocol" | "statement";
+export type SurrealMemoryErrorCode = "configuration" | "record" | "conflict" | "unavailable" | "schema" | "transport" | "timeout" | "http" | "protocol" | "statement" | "auth";
 
 export class SurrealMemoryError extends Error {
   readonly code: SurrealMemoryErrorCode;
@@ -270,11 +279,113 @@ async function commitBulkChanges(db: Surreal, storeId: string, input: MemoryComm
   return input.expectedRevision + 1;
 }
 
+// ------------------------------------------------------------ shared connection
+
+/** Connection-wide options for the single process-wide client. */
+interface SharedConnectionOptions {
+  url: string;
+  namespace: string;
+  database: string;
+  username: string;
+  password: string;
+}
+
+let sharedClient: Surreal | null = null;
+let sharedConnect: Promise<Surreal> | null = null;
+
+/** The one client every repository uses. A failed first connect is retried by the next call. */
+function sharedMemoryClient(options: SharedConnectionOptions): Promise<Surreal> {
+  if (sharedClient) return Promise.resolve(sharedClient);
+  if (!sharedConnect) {
+    sharedConnect = openSharedMemoryClient(options).catch((error: unknown) => {
+      sharedConnect = null;
+      throw error;
+    });
+  }
+  return sharedConnect;
+}
+
+async function openSharedMemoryClient(options: SharedConnectionOptions): Promise<Surreal> {
+  const db = new Surreal();
+  let stage = "connect";
+  const startedAt = Date.now();
+  try {
+    // Surface SDK-level failures (transport, auth renewal, reconnect) in the log
+    // instead of leaving them only on an unobserved event emitter.
+    db.subscribe("error", (error: unknown) => logWarn("memory/surreal/sdk-error", error));
+    // Official SDK recipe for a long-lived service connection: resolve the
+    // database credentials per request, so a session which expires (or is
+    // invalidated server-side) is signed in again by the next request.
+    // Static connect() credentials worked initially but became anonymous after
+    // the first failed renewal and never recovered without a process restart
+    // (reproduced live 2026-12-25); the resolver self-heals. The SDK owns
+    // reconnection and renewal — no custom retry/reset loop around it.
+    const credentials = {
+      namespace: options.namespace,
+      database: options.database,
+      username: options.username,
+      password: options.password,
+    };
+    await db.connect(options.url, {
+      namespace: options.namespace,
+      database: options.database,
+      requestTimeout: QUERY_TIMEOUT_MS,
+      authentication: {
+        resolve: () => credentials,
+        when: "request",
+        cache: "until-expiry",
+      },
+    });
+    emitSurreal("surreal-connect", { ok: true, durationMs: Date.now() - startedAt, storeId: "shared" });
+    stage = "schema";
+    // Ensure the schema exists on a fresh namespace. Idempotent, once per process
+    // (previously repeated for every repository instance, i.e. every session).
+    for (const table of MEMORY_TABLES) {
+      const sql = `DEFINE TABLE IF NOT EXISTS ${memoryPhysicalTable(table)} SCHEMALESS;`;
+      await tracedQuery(
+        { op: "schema", stage: "schema", storeId: "shared", table: memoryPhysicalTable(table), action: "define", sql },
+        () => db.query(sql).requestTimeout(QUERY_TIMEOUT_MS).collect(),
+      );
+    }
+    const ownerSchemaSql = `DEFINE TABLE IF NOT EXISTS ${MEMORY_PREFIX}owner SCHEMALESS;`;
+    await tracedQuery(
+      { op: "schema", stage: "schema", storeId: "shared", table: `${MEMORY_PREFIX}owner`, action: "define", sql: ownerSchemaSql },
+      () => db.query(ownerSchemaSql).requestTimeout(QUERY_TIMEOUT_MS).collect(),
+    );
+    const vectorIndexSql =
+      `DEFINE INDEX IF NOT EXISTS ${MEMORY_VECTOR_INDEX} ON ${memoryPhysicalTable("memory_trace")} ` +
+      `FIELDS data.embedding HNSW DIMENSION ${MEMORY_VECTOR_DIMENSION} DIST COSINE TYPE F32 EFC 150 M 12 M0 24;`;
+    await tracedQuery(
+      { op: "schema", stage: "schema", storeId: "shared", table: memoryPhysicalTable("memory_trace"), action: "define", sql: vectorIndexSql },
+      () => db.query(vectorIndexSql).requestTimeout(QUERY_TIMEOUT_MS).collect(),
+    );
+    sharedClient = db;
+    return db;
+  } catch (error: unknown) {
+    emitSurreal("surreal-connect", {
+      ok: false, durationMs: Date.now() - startedAt, stage, storeId: "shared", error: errorSummary(error),
+    });
+    try { await db.close(); } catch (error) { logWarn("memory/surreal/close", error); }
+    reportMemoryFailure(`connect/${stage}`, error);
+    fail("unavailable", `SurrealDB connect/${stage} failed.`);
+  }
+}
+
+/** Preserve the SDK's structured error kind instead of flattening everything to "unavailable". */
+function mapMemoryFailure(stage: string, error: unknown): never {
+  if (error instanceof SurrealMemoryError) throw error;
+  reportMemoryFailure(stage, error);
+  const name = error instanceof Error ? error.name : "";
+  if (name === "TimeoutError") fail("timeout", `SurrealDB memory ${stage} timed out.`);
+  if (name === "NotAllowedError" || name === "AuthenticationError" || name === "AuthResolverError") {
+    fail("auth", `SurrealDB memory ${stage} lost authentication; the next request signs in again.`);
+  }
+  fail("unavailable", `SurrealDB memory ${stage} failed.`);
+}
+
 export class SurrealMemoryRepository implements MemoryRepository {
   readonly storeId: string;
   readonly #options: RemoteSurrealOptions;
-  #db: Surreal | null = null;
-  #connecting: Promise<Surreal> | null = null;
 
   constructor(options: RemoteSurrealOptions) {
     if (!isId(options.storeId)) fail("configuration", "SurrealDB memory requires an explicit owner storeId.");
@@ -285,96 +396,26 @@ export class SurrealMemoryRepository implements MemoryRepository {
     this.#options = options;
   }
 
-  async #conn(): Promise<Surreal> {
-    if (this.#db) return this.#db;
-    if (!this.#connecting) {
-      const options = this.#options;
-      this.#connecting = (async () => {
-        const db = new Surreal();
-        let stage = "connect";
-        const startedAt = Date.now();
-        try {
-          // Surface SDK-level failures (transport, auth renewal, reconnect) in the log
-          // instead of leaving them only on an unobserved event emitter.
-          db.subscribe("error", (error: unknown) => logWarn("memory/surreal/sdk-error", error));
-          // Official SDK recipe for a long-lived service connection: resolve the
-          // database credentials per request. Static connect() credentials worked
-          // initially but became anonymous after the session expired (2026-12-24,
-          // every revision check), so use the SDK's documented resolver option.
-          // No custom auth retry/reset loop: the SDK owns reconnection and renewal.
-          const credentials = {
-            namespace: options.namespace,
-            database: options.database,
-            username: options.username,
-            password: options.password,
-          };
-          await db.connect(options.url, {
-            namespace: options.namespace,
-            database: options.database,
-            requestTimeout: QUERY_TIMEOUT_MS,
-            authentication: {
-              resolve: () => credentials,
-              when: "request",
-              cache: "until-expiry",
-            },
-          });
-          emitSurreal("surreal-connect", { ok: true, durationMs: Date.now() - startedAt, storeId: this.storeId });
-          stage = "schema";
-          // Ensure the schema exists on a fresh namespace. Idempotent, once per connection.
-          for (const table of MEMORY_TABLES) {
-            const sql = `DEFINE TABLE IF NOT EXISTS ${memoryPhysicalTable(table)} SCHEMALESS;`;
-            await tracedQuery(
-              { op: "schema", stage: "schema", storeId: this.storeId, table: memoryPhysicalTable(table), action: "define", sql },
-              () => db.query(sql).requestTimeout(QUERY_TIMEOUT_MS).collect(),
-            );
-          }
-          const ownerSchemaSql = `DEFINE TABLE IF NOT EXISTS ${MEMORY_PREFIX}owner SCHEMALESS;`;
-          await tracedQuery(
-            { op: "schema", stage: "schema", storeId: this.storeId, table: `${MEMORY_PREFIX}owner`, action: "define", sql: ownerSchemaSql },
-            () => db.query(ownerSchemaSql).requestTimeout(QUERY_TIMEOUT_MS).collect(),
-          );
-          const vectorIndexSql =
-            `DEFINE INDEX IF NOT EXISTS ${MEMORY_VECTOR_INDEX} ON ${memoryPhysicalTable("memory_trace")} ` +
-            `FIELDS data.embedding HNSW DIMENSION ${MEMORY_VECTOR_DIMENSION} DIST COSINE TYPE F32 EFC 150 M 12 M0 24;`;
-          await tracedQuery(
-            { op: "schema", stage: "schema", storeId: this.storeId, table: memoryPhysicalTable("memory_trace"), action: "define", sql: vectorIndexSql },
-            () => db.query(vectorIndexSql).requestTimeout(QUERY_TIMEOUT_MS).collect(),
-          );
-          this.#db = db;
-          return db;
-        } catch (error: unknown) {
-          emitSurreal("surreal-connect", {
-            ok: false, durationMs: Date.now() - startedAt, stage, storeId: this.storeId, error: errorSummary(error),
-          });
-          try { await db.close(); } catch (error) { logWarn("memory/surreal/close", error); }
-          reportMemoryFailure(`connect/${stage}`, error);
-          fail("unavailable", `SurrealDB connect/${stage} failed.`);
-        }
-      })().catch((error: unknown) => { this.#connecting = null; throw error; });
-    }
-    return this.#connecting;
+  #db(): Promise<Surreal> {
+    return sharedMemoryClient(this.#options);
   }
 
   async load(): Promise<MemorySnapshot> {
     try {
-      const db = await this.#conn();
+      const db = await this.#db();
       return await loadSnapshot(db, this.storeId);
     }
     catch (error: unknown) {
-      if (error instanceof SurrealMemoryError) throw error;
-      reportMemoryFailure("load", error);
-      fail("unavailable", "SurrealDB memory load failed.");
+      mapMemoryFailure("load", error);
     }
   }
 
   async getRevision(): Promise<number> {
     try {
-      const db = await this.#conn();
+      const db = await this.#db();
       return await readRevision(db, this.storeId);
     } catch (error: unknown) {
-      if (error instanceof SurrealMemoryError) throw error;
-      reportMemoryFailure("revision", error);
-      fail("unavailable", "SurrealDB memory load failed.");
+      mapMemoryFailure("revision", error);
     }
   }
 
@@ -432,7 +473,7 @@ export class SurrealMemoryRepository implements MemoryRepository {
       LIMIT ${limit};
     `;
     try {
-      const db = await this.#conn();
+      const db = await this.#db();
       const [rows] = await tracedQuery(
         { op: "read", stage: "search", storeId: this.storeId, table: memoryPhysicalTable("memory_trace"), action: "select", sql, params },
         () => db.query(sql, params).requestTimeout(QUERY_TIMEOUT_MS).collect(),
@@ -440,9 +481,7 @@ export class SurrealMemoryRepository implements MemoryRepository {
       );
       return resultHits(rows);
     } catch (error: unknown) {
-      if (error instanceof SurrealMemoryError) throw error;
-      reportMemoryFailure("search", error);
-      fail("unavailable", "SurrealDB memory search failed.");
+      mapMemoryFailure("search", error);
     }
   }
 
@@ -487,7 +526,7 @@ export class SurrealMemoryRepository implements MemoryRepository {
       LIMIT ${limit};
     `;
     try {
-      const db = await this.#conn();
+      const db = await this.#db();
       const [rows] = await tracedQuery(
         { op: "read", stage: "search-messages", storeId: this.storeId, table: memoryPhysicalTable("memory_trace"), action: "select", sql, params },
         () => db.query(sql, params).requestTimeout(QUERY_TIMEOUT_MS).collect(),
@@ -495,34 +534,30 @@ export class SurrealMemoryRepository implements MemoryRepository {
       );
       return resultHits(rows);
     } catch (error: unknown) {
-      if (error instanceof SurrealMemoryError) throw error;
-      reportMemoryFailure("search-messages", error);
-      fail("unavailable", "SurrealDB memory search failed.");
+      mapMemoryFailure("search-messages", error);
     }
   }
 
   async commit(input: MemoryCommit): Promise<number> {
-    const db = await this.#conn();
+    const db = await this.#db();
     try {
       return await commitChanges(db, this.storeId, input);
     } catch (error: unknown) {
       // A commit is not retried blindly: it may have been partially applied before the
       // failure. The caller must reload/reconcile; the official SDK owns reconnection.
       if (error instanceof MemoryConflictError) throw error;
-      reportMemoryFailure("commit", error);
-      fail("unavailable", "SurrealDB memory commit failed; reload before further writes.");
+      mapMemoryFailure("commit", error);
     }
   }
 
   /** 批量写入：多条语句合并进少量 RPC（导入/重建上千条记录时逐条 commit 要几十分钟）。 */
   async commitBulk(input: MemoryCommit): Promise<number> {
-    const db = await this.#conn();
+    const db = await this.#db();
     try {
       return await commitBulkChanges(db, this.storeId, input);
     } catch (error: unknown) {
       if (error instanceof MemoryConflictError) throw error;
-      reportMemoryFailure("commitBulk", error);
-      fail("unavailable", "SurrealDB memory bulk commit failed; reload before further writes.");
+      mapMemoryFailure("commitBulk", error);
     }
   }
 }

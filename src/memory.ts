@@ -328,8 +328,14 @@ export class MemoryStore {
       // sync point. When the repository can cheaply confirm the revision, avoid downloading
       // the entire owner snapshot (including every vector) just to discover nothing changed.
       if (!this.writeBlocked && this.repository.getRevision) {
-        const remote = await this.repository.getRevision();
-        if (remote === this.revision) return;
+        try {
+          const remote = await this.repository.getRevision();
+          if (remote === this.revision) return;
+        } catch (error) {
+          // Cheap probe failed (transport/auth blip). Fall back to a full reload instead of
+          // propagating: it clears writeBlocked as soon as the repository is healthy again.
+          logWarn("memory/refresh-revision", error);
+        }
       }
       await this.reload();
     });
@@ -382,7 +388,8 @@ export class MemoryStore {
         if (error instanceof MemoryConflictError) {
           try { await this.reload(); } catch (error) { logError("memory/conflict-reload", error); this.writeBlocked = true; }
         } else {
-          // Transport rejection may mean a committed transaction with a lost ACK. No blind retry.
+          // Transport rejection may mean a committed transaction with a lost ACK. No blind retry:
+          // writes stay blocked until the caller explicitly refreshes/reconciles.
           this.writeBlocked = true;
         }
         throw error;
