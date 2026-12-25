@@ -41,26 +41,40 @@ export type SurrealMemoryErrorCode = "configuration" | "record" | "conflict" | "
 
 /**
  * 瞬态连接故障——用 SDK 官方 `.retry()` 机制自动重放，而不是自造重试循环。
- * 覆盖 2026-12-25 服务器上出现的 `TypeError: fetch failed`（HTTP 连接中途断掉）
- * 与客户端超时：这类错误再来一次通常就成功，重放只适用于幂等请求。
+ * 覆盖 2026-12-25 服务器上出现的 `TypeError: fetch failed`（HTTP 连接中途断掉）。
+ * 注意**不**重试 TimeoutError：查询本身慢说明服务器在挣扎，重试只会雪上加霜，
+ * 把对话队列拖死（快速连发时尤其致命）。
  */
 function isTransientConnectionError(error: unknown): boolean {
   if (error instanceof TypeError && /fetch failed/i.test(error.message)) return true;
   const name = error instanceof Error ? error.name : "";
-  return name === "ConnectionUnavailableError" || name === "TimeoutError" || name === "HttpConnectionError";
+  return name === "ConnectionUnavailableError" || name === "HttpConnectionError";
 }
 
 /**
- * 官方重试参数：退避 250ms / 1s / 4s / 16s，总窗口约 21 秒 ——
- * 足以覆盖数据库容器被杀后 restart 的整段停机（2026-12-25 服务器
- * 实测检索把数据库打死，约 6~10 秒后写入恢复，旧窗口 1.3 秒必然
- * 错过）。只有连接真的失败才会等这么久，正常路径零开销。
+ * 读操作重试：窗口 ~3.3s（250ms/1s/2s），够覆盖短暂连接抖动；
+ * 数据库整体重启（10s+）时**快速失败**而不是让这一轮对话干等
+ * 30 秒 —— 卡顿比报错更糟糕，下一周期自然恢复。
  */
-const RETRY_TRANSIENT = {
-  attempts: 5,
+const RETRY_READ = {
+  attempts: 3,
   retryDelay: 250,
-  retryDelayMax: 16000,
+  retryDelayMax: 2000,
   retryDelayMultiplier: 4,
+  retryable: isTransientConnectionError,
+} as const;
+
+/**
+ * 写操作重试：只补发一次（250ms）应付毫秒级抖动，失败立即上抛。
+ * 提交失败有既定的恢复路径（writeBlocked → 下一次 refresh 重载对账），
+ * 逐条 RPC 大窗口重试会把一次数据库抖动放大成几十秒的对话卡死
+ * （一个提交有几十到上百条语句，每条挂 20 秒 = 几十分钟）。
+ */
+const RETRY_WRITE = {
+  attempts: 2,
+  retryDelay: 250,
+  retryDelayMax: 1000,
+  retryDelayMultiplier: 2,
   retryable: isTransientConnectionError,
 } as const;
 
@@ -212,7 +226,7 @@ async function loadSnapshot(db: Surreal, storeId: string): Promise<MemorySnapsho
   const ownerParams = { sid: storeId };
   const [owners] = await tracedQuery(
     { op: "read", stage: "load", storeId, table: `${MEMORY_PREFIX}owner`, action: "select", sql: ownerSql, params: ownerParams },
-    () => db.query(ownerSql, ownerParams).requestTimeout(QUERY_TIMEOUT_MS).retry(RETRY_TRANSIENT).collect(),
+    () => db.query(ownerSql, ownerParams).requestTimeout(QUERY_TIMEOUT_MS).retry(RETRY_READ).collect(),
     firstStatementRows,
   );
   const owner = Array.isArray(owners) ? (owners[0] as { data?: unknown } | undefined) : undefined;
@@ -223,7 +237,7 @@ async function loadSnapshot(db: Surreal, storeId: string): Promise<MemorySnapsho
     const params = { sid: storeId };
     const [rows] = await tracedQuery(
       { op: "read", stage: "load", storeId, table: memoryPhysicalTable(table), action: "select", sql, params },
-      () => db.query(sql, params).requestTimeout(QUERY_TIMEOUT_MS).retry(RETRY_TRANSIENT).collect(),
+      () => db.query(sql, params).requestTimeout(QUERY_TIMEOUT_MS).retry(RETRY_READ).collect(),
       firstStatementRows,
     );
     if (!Array.isArray(rows)) continue;
@@ -240,7 +254,7 @@ async function readRevision(db: Surreal, storeId: string): Promise<number> {
   const params = { sid: storeId };
   const [owners] = await tracedQuery(
     { op: "read", stage: "revision", storeId, table: `${MEMORY_PREFIX}owner`, action: "select", sql, params },
-    () => db.query(sql, params).requestTimeout(QUERY_TIMEOUT_MS).collect(),
+    () => db.query(sql, params).requestTimeout(QUERY_TIMEOUT_MS).retry(RETRY_READ).collect(),
     firstStatementRows,
   );
   const owner = Array.isArray(owners) ? (owners[0] as { data?: unknown } | undefined) : undefined;
@@ -256,7 +270,7 @@ async function commitChanges(db: Surreal, storeId: string, input: MemoryCommit):
       const params = { sid: storeId, id: change.id };
       await tracedQuery(
         { op: "write", stage: "commit", storeId, table, sourceId: change.id, action: "delete", index, total, sql, params },
-        () => db.query(sql, params).requestTimeout(QUERY_TIMEOUT_MS).retry(RETRY_TRANSIENT).collect(),
+        () => db.query(sql, params).requestTimeout(QUERY_TIMEOUT_MS).retry(RETRY_WRITE).collect(),
       );
     } else {
       const textPreview = isObject(change.data) && typeof change.data["text"] === "string"
@@ -267,7 +281,7 @@ async function commitChanges(db: Surreal, storeId: string, input: MemoryCommit):
       await tracedQuery(
         { op: "write", stage: "commit", storeId, table, sourceId: change.id, action: "upsert", index, total, sql, params,
           ...(textPreview === undefined ? {} : { textPreview }) },
-        () => db.query(sql, params).requestTimeout(QUERY_TIMEOUT_MS).retry(RETRY_TRANSIENT).collect(),
+        () => db.query(sql, params).requestTimeout(QUERY_TIMEOUT_MS).retry(RETRY_WRITE).collect(),
       );
     }
   }
@@ -275,7 +289,7 @@ async function commitChanges(db: Surreal, storeId: string, input: MemoryCommit):
   const ownerParams = { sid: storeId, rev: input.expectedRevision + 1 };
   await tracedQuery(
     { op: "write", stage: "commit", storeId, table: `${MEMORY_PREFIX}owner`, action: "upsert", index: total, total, revision: input.expectedRevision + 1, sql: ownerSql, params: ownerParams },
-    () => db.query(ownerSql, ownerParams).requestTimeout(QUERY_TIMEOUT_MS).retry(RETRY_TRANSIENT).collect(),
+    () => db.query(ownerSql, ownerParams).requestTimeout(QUERY_TIMEOUT_MS).retry(RETRY_WRITE).collect(),
   );
   return input.expectedRevision + 1;
 }
@@ -306,14 +320,14 @@ async function commitBulkChanges(db: Surreal, storeId: string, input: MemoryComm
         op: "write", stage: "commit-bulk", storeId, table: "bulk", action: "upsert",
         index: start, total, sql: `${statements[0] ?? ""}\n…（本批 ${statements.length} 条语句）`, params,
       },
-      () => db.query(sql, { sid: storeId, ...params }).requestTimeout(QUERY_TIMEOUT_MS).retry(RETRY_TRANSIENT).collect(),
+      () => db.query(sql, { sid: storeId, ...params }).requestTimeout(QUERY_TIMEOUT_MS).retry(RETRY_WRITE).collect(),
     );
   }
   const ownerSql = `UPSERT ${MEMORY_PREFIX}owner CONTENT { storeId: $sid, data: { revision: $rev } } WHERE storeId = $sid;`;
   const ownerParams = { sid: storeId, rev: input.expectedRevision + 1 };
   await tracedQuery(
     { op: "write", stage: "commit-bulk", storeId, table: `${MEMORY_PREFIX}owner`, action: "upsert", index: total, total, revision: input.expectedRevision + 1, sql: ownerSql, params: ownerParams },
-    () => db.query(ownerSql, ownerParams).requestTimeout(QUERY_TIMEOUT_MS).retry(RETRY_TRANSIENT).collect(),
+    () => db.query(ownerSql, ownerParams).requestTimeout(QUERY_TIMEOUT_MS).retry(RETRY_WRITE).collect(),
   );
   return input.expectedRevision + 1;
 }
@@ -528,7 +542,7 @@ export class SurrealMemoryRepository implements MemoryRepository {
       const db = await this.#db();
       const results = await tracedQuery(
         { op: "read", stage: "search", storeId: this.storeId, table: memoryPhysicalTable("memory_trace"), action: "select", sql, params },
-        () => db.query(sql, params).requestTimeout(QUERY_TIMEOUT_MS).retry(RETRY_TRANSIENT).collect(),
+        () => db.query(sql, params).requestTimeout(QUERY_TIMEOUT_MS).retry(RETRY_READ).collect(),
         lastStatementRows,
       );
       return resultHits(lastStatementResult(results));
@@ -582,7 +596,7 @@ export class SurrealMemoryRepository implements MemoryRepository {
       const db = await this.#db();
       const results = await tracedQuery(
         { op: "read", stage: "search-messages", storeId: this.storeId, table: memoryPhysicalTable("memory_trace"), action: "select", sql, params },
-        () => db.query(sql, params).requestTimeout(QUERY_TIMEOUT_MS).retry(RETRY_TRANSIENT).collect(),
+        () => db.query(sql, params).requestTimeout(QUERY_TIMEOUT_MS).retry(RETRY_READ).collect(),
         lastStatementRows,
       );
       return resultHits(lastStatementResult(results));
