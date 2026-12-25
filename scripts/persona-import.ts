@@ -23,7 +23,9 @@ async function main(): Promise<void> {
   const yes = args.includes("--yes");
   const passwordArg = args.find((a) => a.startsWith("--password="))?.slice("--password=".length);
 
+  console.log("① 解包 + 校验（大包需要一点时间，别急着以为卡死）…");
   const result = await importBundle(bundleArg, { yes, password: passwordArg });
+  console.log("② 校验/写入阶段完成。");
 
   if (result.plan.length > 0) {
     console.log(yes ? "\n执行内容：" : "\n计划（dry-run）：");

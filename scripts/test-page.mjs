@@ -997,12 +997,13 @@ console.log("\n── 新增联系人：创建像 / 导入像 / 添加真人 ─
   if (created && created.name === "林夏") ok("创建像提交名字");
   else bad("创建像提交名字", JSON.stringify(created));
 
-  b.inputs.acImportPath.value = "/tmp/persona-bundle";
+  // ★ 导入已改为纯文件上传（目录路径输入框已按用户要求删除）：
+  //   没选文件时点导入 → 显示提示、不发请求。
   for (const fn of b.inputs.acImportAvatar.handlers["click"] || []) await fn();
   await new Promise((r) => setTimeout(r, 20));
-  const imported = b.posts.find((p) => p.__avatarPost === "api/avatars/import");
-  if (imported && imported.path === "/tmp/persona-bundle") ok("导入像提交 bundle 路径");
-  else bad("导入像提交 bundle 路径", JSON.stringify(imported));
+  const imported = b.posts.find((p) => p.__avatarPost === "api/avatars/import-upload");
+  if (!imported) ok("未选文件点导入不发出请求（提示先选文件）");
+  else bad("未选文件点导入不发出请求", JSON.stringify(imported));
 
   b.inputs.acUsername.value = "zhouye";
   b.inputs.acPassword.value = "secret1";
