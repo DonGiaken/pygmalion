@@ -92,7 +92,9 @@ services:
       PYGMALION_HOST: 0.0.0.0
       PYGMALION_PORT: "8787"
       # 应用通过 SurrealDB 自己的网络服务访问，不再在 Node 进程内嵌数据库。
-      PYGMALION_MEMORY_SURREAL_URL: http://surrealdb:8000
+      # ★ WebSocket 传输：SDK 官方长连接模式，服务端重启/断连后 SDK 自动重连
+      #   （HTTP 模式无重连引擎，2026-12-25 服务器检索打崩数据库后连接即断）。
+      PYGMALION_MEMORY_SURREAL_URL: ws://surrealdb:8000
       PYGMALION_MEMORY_SURREAL_NS: pygmalion
       PYGMALION_MEMORY_SURREAL_DB: memory
     depends_on:

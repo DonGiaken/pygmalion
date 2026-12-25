@@ -35,7 +35,8 @@ export const SURREAL_SUPPORTED_VERSION = "4.1.0";
 /** Qwen3-VL-Embedding-8B output dimension; the HNSW index must match the query vectors. */
 const MEMORY_VECTOR_DIMENSION = 4096;
 const MEMORY_VECTOR_INDEX = "trace_embedding_hnsw";
-const MEMORY_SEARCH_EF = 100;
+/** HNSW 查询束宽：64 足够覆盖几千行的库，比 100 省约 1/3 的检索内存峰值。 */
+const MEMORY_SEARCH_EF = 64;
 export type SurrealMemoryErrorCode = "configuration" | "record" | "conflict" | "unavailable" | "schema" | "transport" | "timeout" | "http" | "protocol" | "statement" | "auth";
 
 /**
@@ -49,11 +50,16 @@ function isTransientConnectionError(error: unknown): boolean {
   return name === "ConnectionUnavailableError" || name === "TimeoutError" || name === "HttpConnectionError";
 }
 
-/** 官方重试参数：最多补发 3 次，250ms 起指数退避（250ms / 1000ms / 4000ms）。 */
+/**
+ * 官方重试参数：退避 250ms / 1s / 4s / 16s，总窗口约 21 秒 ——
+ * 足以覆盖数据库容器被杀后 restart 的整段停机（2026-12-25 服务器
+ * 实测检索把数据库打死，约 6~10 秒后写入恢复，旧窗口 1.3 秒必然
+ * 错过）。只有连接真的失败才会等这么久，正常路径零开销。
+ */
 const RETRY_TRANSIENT = {
-  attempts: 4,
+  attempts: 5,
   retryDelay: 250,
-  retryDelayMax: 4000,
+  retryDelayMax: 16000,
   retryDelayMultiplier: 4,
   retryable: isTransientConnectionError,
 } as const;
