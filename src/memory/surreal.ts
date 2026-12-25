@@ -215,6 +215,8 @@ export function memoryPhysicalTable(table: MemoryTable): string { return MEMORY_
 const NS = "pygmalion";
 const DB = "memory";
 const QUERY_TIMEOUT_MS = 15_000;
+/** schema/建索引专用超时：大表 DEFINE INDEX 可能远超 15s，建库阶段不能用查询超时卡死引导。 */
+const SCHEMA_TIMEOUT_MS = 120_000;
 
 export interface RemoteSurrealOptions {
   storeId: string;
@@ -411,29 +413,35 @@ async function openSharedMemoryClient(options: SharedConnectionOptions): Promise
       const sql = `DEFINE TABLE IF NOT EXISTS ${memoryPhysicalTable(table)} SCHEMALESS;`;
       await tracedQuery(
         { op: "schema", stage: "schema", storeId: "shared", table: memoryPhysicalTable(table), action: "define", sql },
-        () => db.query(sql).requestTimeout(QUERY_TIMEOUT_MS).collect(),
+        () => db.query(sql).requestTimeout(SCHEMA_TIMEOUT_MS).collect(),
       );
     }
     const ownerSchemaSql = `DEFINE TABLE IF NOT EXISTS ${MEMORY_PREFIX}owner SCHEMALESS;`;
     await tracedQuery(
       { op: "schema", stage: "schema", storeId: "shared", table: `${MEMORY_PREFIX}owner`, action: "define", sql: ownerSchemaSql },
-      () => db.query(ownerSchemaSql).requestTimeout(QUERY_TIMEOUT_MS).collect(),
+      () => db.query(ownerSchemaSql).requestTimeout(SCHEMA_TIMEOUT_MS).collect(),
     );
     // ★ 多像共用同一批物理表：storeId 是每次查询的第一个过滤键。
     //   没有索引时每次查询都扫全部像的行；普通索引让查询引擎按 owner 收窄。
+    //   best-effort：建索引失败（超时/资源不足）只记日志继续——它只是优化，
+    //   不能因为它把记忆子系统整体卡死（重启后大表建索引 >15s 曾导致引导失败、聊天全哑）。
     for (const table of MEMORY_TABLES) {
       const storeIndexSql = `DEFINE INDEX IF NOT EXISTS ${memoryPhysicalTable(table).slice("pyg_".length)}_store_idx ON ${memoryPhysicalTable(table)} FIELDS storeId;`;
-      await tracedQuery(
-        { op: "schema", stage: "schema", storeId: "shared", table: memoryPhysicalTable(table), action: "define", sql: storeIndexSql },
-        () => db.query(storeIndexSql).requestTimeout(QUERY_TIMEOUT_MS).collect(),
-      );
+      try {
+        await tracedQuery(
+          { op: "schema", stage: "schema", storeId: "shared", table: memoryPhysicalTable(table), action: "define", sql: storeIndexSql },
+          () => db.query(storeIndexSql).requestTimeout(SCHEMA_TIMEOUT_MS).collect(),
+        );
+      } catch (error) {
+        logWarn("memory/surreal/schema-index", `${memoryPhysicalTable(table)} storeId 索引未建成（best-effort，跳过）：${(error as Error).message}`);
+      }
     }
     const vectorIndexSql =
       `DEFINE INDEX IF NOT EXISTS ${MEMORY_VECTOR_INDEX} ON ${memoryPhysicalTable("memory_trace")} ` +
       `FIELDS data.embedding HNSW DIMENSION ${MEMORY_VECTOR_DIMENSION} DIST COSINE TYPE F32 EFC 150 M 12 M0 24;`;
     await tracedQuery(
       { op: "schema", stage: "schema", storeId: "shared", table: memoryPhysicalTable("memory_trace"), action: "define", sql: vectorIndexSql },
-      () => db.query(vectorIndexSql).requestTimeout(QUERY_TIMEOUT_MS).collect(),
+      () => db.query(vectorIndexSql).requestTimeout(SCHEMA_TIMEOUT_MS).collect(),
     );
     sharedClient = db;
     return db;
