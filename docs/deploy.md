@@ -176,6 +176,56 @@ Node，实测自造 SDK 全表导出把 512m 数据库容器打到 OOM 重启）
 - 恢复：官方 `surreal import` 导回记忆，SQLite/人格文件复制回去；
 - 手动跑一次：`sh deploy/backup-cron.sh`。
 
+## 四点七五、2026-12-25 会话部署清单（本轮全部改动的上线步骤）
+
+按顺序执行（feat/multi-contact 分支）：
+
+```bash
+# 1) pygmalion：本轮全部修复（像的模型定稿 / 记忆共通 / 远程召回下推 / 连接自愈 / 切换轻量 / 旧会话成员修复）
+cd /www/ubuntu/pygmalion
+git fetch && git checkout feat/multi-contact && git pull
+docker compose restart pygmalion
+
+# 2) 存量记忆 scope 迁移：旧「人格:会话」→ 像级（先 dry-run 看统计）
+docker compose exec -T pygmalion node --no-warnings --experimental-strip-types scripts/migrate-avatar-scope.ts
+docker compose exec -T pygmalion node --no-warnings --experimental-strip-types scripts/migrate-avatar-scope.ts --yes
+
+# 3) yanshi：主语修复管线 + re-subject 工具
+cd /www/ubuntu/yanshi && git pull
+pnpm re-subject outputs/耶稣.persona --yes      # 已有包改成第一人称「我」+ persona.md 第二人称
+pnpm re-subject outputs/让德雷.persona --yes
+
+# 4) 重新导入两个像（先清旧的，再网页「从文件导入一个像」上传新 tgz）：
+#    - 清：sqlite 删 personas/avatars/avatar_personas 行 + rm data/personas/<id> + SurrealDB 删该 owner 全部表
+#    - 传：outputs/<id>.persona.tgz（明文包，不填密码）
+
+# 5) 备份 crontab（每半天，官方流式导出 + 改动快照）：
+17 3,15 * * *  /www/ubuntu/pygmalion/deploy/backup-cron.sh >> /www/ubuntu/pygmalion/data/logs/backup-cron.log 2>&1
+```
+
+**验证清单**（每条都应通过）：
+
+```bash
+# 新代码在跑（挂载目录，restart 即生效）
+docker compose exec -T pygmalion sh -c 'grep -c avatarMemoryScope /app/src/memory/repository.ts'   # ≥1
+docker compose exec -T pygmalion sh -c 'grep -c ensureDirectMembership /app/src/server.ts'          # ≥2
+docker compose exec -T pygmalion sh -c 'grep -c fetchTracesByIds /app/src/memory/surreal.ts'        # ≥1
+
+# 记忆 scope 全是像级/canonical（不应再有「人格:会话」前缀）
+docker compose exec -T surrealdb /surreal sql --endpoint http://127.0.0.1:8000 --ns pygmalion --db memory --hide-welcome --pretty
+SELECT data.scopeId, count() FROM pyg_memory_v1_binding WHERE storeId='personas/耶稣/memory' GROUP BY data.scopeId;
+
+# 旧 Virgo 会话成员已补（两行）
+sqlite3 data/chatlogs/chat.sqlite3 "SELECT conversation_id, participant_id FROM conversation_members WHERE conversation_id='main';"
+
+# 人格专属约束生效（无跨像重复）
+sqlite3 data/registry.sqlite3 "SELECT persona_id, count(*) FROM avatar_personas GROUP BY persona_id HAVING count(*)>1;"
+
+# 发消息后：不再全量下载图谱（trace 里除 owner 外没有 stage=load 的记录查询）
+```
+
+**别忘了 nginx**：`chat-talk.conf` 里 upstream "chat" 解析不到会让 nginx 崩溃重启、掐断上传——修配置或启动那个容器。
+
 ## 五、nginx 反代到 /pygmalion 子路径
 
 证书和 server 块你那边已经有了，**只要在这个域名对应的 server 里加一段 location**：
