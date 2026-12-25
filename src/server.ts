@@ -12,9 +12,10 @@
  */
 
 import { AsyncLocalStorage } from "node:async_hooks";
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
-import { join } from "node:path";
+import { basename, join } from "node:path";
+import { tmpdir } from "node:os";
 import { randomUUID } from "node:crypto";
 
 import { ChatLog, type Conversation, type Message, type Participant } from "./chatlog/index.ts";
@@ -976,6 +977,19 @@ async function readBody(req: IncomingMessage): Promise<string> {
   const chunks: Buffer[] = [];
   for await (const chunk of req) chunks.push(chunk as Buffer);
   return Buffer.concat(chunks).toString("utf8");
+}
+
+/** 原始二进制请求体（上传用）；超限返回 null。 */
+async function readBodyBuffer(req: IncomingMessage, maxBytes = 512 * 1024 * 1024): Promise<Buffer | null> {
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for await (const chunk of req) {
+    const buf = chunk as Buffer;
+    total += buf.length;
+    if (total > maxBytes) return null;
+    chunks.push(buf);
+  }
+  return Buffer.concat(chunks);
 }
 
 /** 新接口共用：JSON 解析失败会留日志并回 400。 */
@@ -3598,7 +3612,42 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     return;
   }
 
-  // 导入像：persona 协议 seed bundle（目录或加密 .persona.tgz）→ 注册表 + 新像。
+  // ── 导入像（共用实现）：bundle 路径 → 解析/校验/落库 → 注册表 + 新像。
+  async function importAvatarFromPath(res: ServerResponse, bundlePath: string, password: string | undefined): Promise<void> {
+    try {
+      const result = await importBundle(bundlePath, { yes: true, password });
+      if (!result.ok) {
+        const detail = [...result.errors, ...result.warnings].slice(0, 6).join("；");
+        json(res, 400, {
+          error: `导入失败：${detail || "校验未通过"}`,
+          errors: result.errors,
+          warnings: result.warnings,
+        });
+        return;
+      }
+      const record = getPersonaRecord(result.personaId) ?? syncPersonaFromDisk(result.personaId);
+      if (!record) throw new Error(`导入后注册表里读不到人格：${result.personaId}`);
+      if (getAvatar(result.personaId)) {
+        throw new Error(`同名的像已经存在：${result.personaId}`);
+      }
+      // 像 id = 人格 id：导入时写入的记忆目录就是 personaMemoryDir(personaId)。
+      const avatar = createAvatarRow(result.personaId, record.displayName || result.personaId, [result.personaId], result.personaId);
+      console.log(`[pygmalion] 导入像「${avatar.name}」（${avatar.id}）：记忆 ${result.recordCount} 条`);
+      json(res, 200, {
+        ok: true,
+        avatarId: avatar.id,
+        personaId: result.personaId,
+        displayName: avatar.name,
+        recordCount: result.recordCount,
+        warnings: result.warnings,
+      });
+    } catch (error) {
+      logError("server/avatar-import", error);
+      json(res, 400, { error: (error as Error).message });
+    }
+  }
+
+  // 导入像（路径形态）：persona 协议 seed bundle（目录或加密 .persona.tgz）→ 注册表 + 新像。
   if (req.method === "POST" && url.pathname === "/api/avatars/import") {
     if (!requireHost(res)) return;
     await (async () => {
@@ -3617,36 +3666,37 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
         json(res, 400, { error: "缺 persona bundle 路径（目录或 .persona.tgz）" });
         return;
       }
+      await importAvatarFromPath(res, bundlePath, password);
+    })();
+    return;
+  }
+
+  // 导入像（上传形态）：浏览器选文件上传加密 .persona.tgz → 解析 → 新像。
+  // 原始二进制请求体；口令走 X-Persona-Password 头（不进 URL、不落日志）。
+  if (req.method === "POST" && url.pathname === "/api/avatars/import-upload") {
+    if (!requireHost(res)) return;
+    await (async () => {
+      const passwordHeader = req.headers["x-persona-password"];
+      const password = typeof passwordHeader === "string" && passwordHeader.trim() !== "" ? passwordHeader : undefined;
+      const filenameHeader = req.headers["x-persona-filename"];
+      const filename = (typeof filenameHeader === "string" && filenameHeader.trim() !== ""
+        ? basename(filenameHeader.trim())
+        : "upload.persona.tgz") || "upload.persona.tgz";
+      const tmpDir = mkdtempSync(join(tmpdir(), "persona-upload-"));
       try {
-        const result = await importBundle(bundlePath, { yes: true, password });
-        if (!result.ok) {
-          const detail = [...result.errors, ...result.warnings].slice(0, 6).join("；");
-          json(res, 400, {
-            error: `导入失败：${detail || "校验未通过"}`,
-            errors: result.errors,
-            warnings: result.warnings,
-          });
+        const buf = await readBodyBuffer(req);
+        if (!buf || buf.length === 0) {
+          json(res, 400, { error: "上传内容为空" });
           return;
         }
-        const record = getPersonaRecord(result.personaId) ?? syncPersonaFromDisk(result.personaId);
-        if (!record) throw new Error(`导入后注册表里读不到人格：${result.personaId}`);
-        if (getAvatar(result.personaId)) {
-          throw new Error(`同名的像已经存在：${result.personaId}`);
-        }
-        // 像 id = 人格 id：导入时写入的记忆目录就是 personaMemoryDir(personaId)。
-        const avatar = createAvatarRow(result.personaId, record.displayName || result.personaId, [result.personaId], result.personaId);
-        console.log(`[pygmalion] 导入像「${avatar.name}」（${avatar.id}）：记忆 ${result.recordCount} 条`);
-        json(res, 200, {
-          ok: true,
-          avatarId: avatar.id,
-          personaId: result.personaId,
-          displayName: avatar.name,
-          recordCount: result.recordCount,
-          warnings: result.warnings,
-        });
+        const filePath = join(tmpDir, filename);
+        writeFileSync(filePath, buf);
+        await importAvatarFromPath(res, filePath, password);
       } catch (error) {
-        logError("server/avatar-import", error);
+        logError("server/avatar-upload", error);
         json(res, 400, { error: (error as Error).message });
+      } finally {
+        rmSync(tmpDir, { recursive: true, force: true });
       }
     })();
     return;

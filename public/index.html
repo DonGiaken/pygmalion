@@ -742,10 +742,12 @@
         <h4>添加像</h4>
         <div class="modal-row"><span>名字</span><input id="acAvatarName" maxlength="32" placeholder="新像的名字"></div>
         <button id="acCreateAvatar" class="ac-btn primary">创建像</button>
-        <div class="modal-row ac-gap"><span>导入路径</span><input id="acImportPath" maxlength="500" placeholder="bundle 目录或 .persona.tgz 路径"></div>
-        <div class="modal-row ac-gap"><span>包口令</span><input id="acImportPassword" type="password" maxlength="200" placeholder=".tgz 加密包的口令（目录形态留空）"></div>
+        <div class="modal-row ac-gap"><span>选择文件</span><input type="file" id="acImportFile" accept=".persona.tgz,.tgz"></div>
+        <div class="modal-row ac-gap"><span>包口令</span><input id="acImportPassword" type="password" maxlength="200" placeholder=".persona.tgz 加密包的口令（目录形态留空）"></div>
         <button id="acImportAvatar" class="ac-btn">导入像</button>
-        <p class="ac-hint">导入 v0.2 seed 包（目录或加密 .persona.tgz）；导入后成为一个新像。路径是服务器上的路径：把文件放进 pygmalion 的 data/ 目录后，填 /app/data/文件名。</p>
+        <p class="ac-hint">上传 .persona.tgz 加密包（人格协议 v0.2 seed），上传后自动解析并生成一个新像。</p>
+        <p class="ac-hint">高级：也可以用服务器上的目录——</p>
+        <div class="modal-row ac-gap"><span>目录路径</span><input id="acImportPath" maxlength="500" placeholder="服务器上的 bundle 目录路径（可选）"></div>
       </section>
       <section class="ac-section" id="acHumanSection">
         <h4>添加真人</h4>
@@ -1118,11 +1120,29 @@
   }
 
   async function importAvatarFromModal() {
-    const bundlePath = (document.getElementById("acImportPath")?.value || "").trim();
     const password = (document.getElementById("acImportPassword")?.value || "").trim();
-    if (!bundlePath) { setAcMsg("先填 persona bundle 路径", true); return; }
+    const fileInput = document.getElementById("acImportFile");
+    const file = fileInput && fileInput.files && fileInput.files.length > 0 ? fileInput.files[0] : null;
+
     setAcMsg("正在导入…（记忆多时可能要等一会儿）");
     try {
+      if (file) {
+        // 上传形态：原始二进制 + 口令/文件名走请求头（口令不进 URL）
+        const headers = {
+          "Content-Type": "application/octet-stream",
+          "X-Persona-Filename": file.name,
+          ...(password ? { "X-Persona-Password": password } : {}),
+        };
+        const response = await fetch("api/avatars/import-upload", { method: "POST", headers, body: file });
+        const data = await response.json().catch(() => ({}));
+        if (!response.ok || !data.ok) {
+          throw new Error((data && data.error) || `HTTP ${response.status}`);
+        }
+        location.reload();
+        return;
+      }
+      const bundlePath = (document.getElementById("acImportPath")?.value || "").trim();
+      if (!bundlePath) { setAcMsg("先选择文件，或填服务器目录路径", true); return; }
       await postJson("api/avatars/import", { path: bundlePath, password: password || undefined });
       location.reload();
     } catch (error) {
