@@ -334,9 +334,12 @@ export class MemoryStore {
           const remote = await this.repository.getRevision();
           if (remote === this.revision) return;
         } catch (error) {
-          // Cheap probe failed (transport/auth blip). Fall back to a full reload instead of
-          // propagating: it clears writeBlocked as soon as the repository is healthy again.
+          // 轻量探测失败（数据库抖动）：记日志后**跳过本次重载**直接返回。
+          // 不能回退到完整 reload —— 全量快照下载是重活，数据库抖动时每条
+          // 消息都触发一次会把快速连发的对话队列拖死。writeBlocked 状态下的
+          // 对账恢复走下面既有的 reload 路径，不受影响。
           logWarn("memory/refresh-revision", error);
+          return;
         }
       }
       await this.reload();
