@@ -284,7 +284,6 @@
         <div class="actions">
           <button id="newPersonaBtn">＋ 随机人格（本像内，记忆保持）</button>
           <button id="openCustomBtn">＋ 自定义人格…</button>
-          <button id="newAvatarBtn">＋ 新像（独立人格与记忆）</button>
         </div>
 
         <div id="customForm" hidden>
@@ -324,7 +323,6 @@
           </div>
           <div class="actions">
             <button id="cfSave" class="primary">保存并切换（本像内，记忆保持）</button>
-            <button id="cfSaveAsAvatar">存为新像（独立记忆）</button>
             <button id="cfCancel">取消</button>
           </div>
         </div>
@@ -379,7 +377,12 @@
     emotionOptions: [],
     selectedVoiceId: null,
   };
-  let tab = localStorage.getItem("pyg-settings-tab") === "persona" ? "persona" : "voice";
+  const tabParam = new URLSearchParams(location.search).get("tab");
+  let tab = tabParam === "persona" || tabParam === "voice"
+    ? tabParam
+    : (localStorage.getItem("pyg-settings-tab") === "persona" ? "persona" : "voice");
+  // 设置按钮从聊天里进来会带 ?avatar=<像id>：只设置"当前项"的人格
+  const targetAvatarId = new URLSearchParams(location.search).get("avatar") || "";
   let editingVoiceId = null;
   const DEFAULT_PREVIEW = "你好，我是 Virgo。今天也在这里陪着你。";
 
@@ -451,7 +454,6 @@
     cf("cfMood").value = mood;
     cf("cfMoodV").textContent = (mood / 100).toFixed(2);
     cf("cfDesc").value = p && typeof p.personaMd === "string" ? p.personaMd : "";
-    cf("cfSaveAsAvatar").style.display = editingId ? "none" : "";
     $("customForm").hidden = false;
     refreshMbtiLetters();
   }
@@ -492,17 +494,21 @@
     return data;
   }
 
-  async function saveCustom(asAvatar) {
+  async function saveCustom() {
     const data = collectForm();
     if (!data.name) {
       setMsg("personaMsg", "名字不能为空", true);
       return;
     }
+    // 只加到"当前项"的这个像里；不再在这里新建像
+    const payload = editingId
+      ? { id: editingId, ...data }
+      : { ...data, ...(targetAvatarId ? { avatarId: targetAvatarId } : {}) };
     try {
       await api(editingId ? "api/personas/update" : "api/personas/custom", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(editingId ? { id: editingId, ...data } : { ...data, asAvatar }),
+        body: JSON.stringify(payload),
       });
       location.reload();
     } catch (error) {
@@ -511,15 +517,16 @@
   }
 
   $("openCustomBtn").addEventListener("click", () => openCustomForm(null));
-  $("cfSave").addEventListener("click", () => void saveCustom(false));
-  $("cfSaveAsAvatar").addEventListener("click", () => void saveCustom(true));
+  $("cfSave").addEventListener("click", () => void saveCustom());
   $("cfCancel").addEventListener("click", () => {
     $("customForm").hidden = true;
     editingId = null;
   });
 
   function renderPersonaPanel(d) {
-    const av = (d.avatars || []).find((a) => d.current && a.id === d.current.avatarId);
+    const wanted = targetAvatarId || (d.current && d.current.avatarId);
+    const av = (d.avatars || []).find((a) => a.id === wanted)
+      || (d.avatars || []).find((a) => d.current && a.id === d.current.avatarId);
     if (!av) return;
     $("personaAvatarName").textContent = av.name;
     const list = $("personaList");
@@ -552,7 +559,7 @@
             await api("api/avatars/switch", {
               method: "POST",
               headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ personaId: p.id }),
+              body: JSON.stringify({ avatarId: av.id, personaId: p.id }),
             });
             location.reload();
           } catch (error) {
@@ -565,6 +572,25 @@
       edit.textContent = "设定";
       edit.addEventListener("click", () => openCustomForm(p));
       row.appendChild(edit);
+      // 删除人格：像里至少留一个，所以只剩一个时不显示删除
+      if (av.personas.length > 1) {
+        const del = document.createElement("button");
+        del.textContent = "删除";
+        del.addEventListener("click", async () => {
+          if (!confirm("从像「" + av.name + "」里删掉人格「" + p.displayName + "」？")) return;
+          try {
+            await api("api/personas/delete", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ avatarId: av.id, personaId: p.id }),
+            });
+            location.reload();
+          } catch (error) {
+            setMsg("personaMsg", error.message, true);
+          }
+        });
+        row.appendChild(del);
+      }
       list.appendChild(row);
     }
   }
@@ -655,22 +681,7 @@
       await api("api/personas/create", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ name: name.trim() }),
-      });
-      location.reload();
-    } catch (error) {
-      setMsg("personaMsg", error.message, true);
-    }
-  });
-
-  $("newAvatarBtn").addEventListener("click", async () => {
-    const name = prompt("新像的名字：");
-    if (!name || !name.trim()) return;
-    try {
-      await api("api/avatars/create", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ name: name.trim() }),
+        body: JSON.stringify({ name: name.trim(), ...(targetAvatarId ? { avatarId: targetAvatarId } : {}) }),
       });
       location.reload();
     } catch (error) {

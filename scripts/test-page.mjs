@@ -117,7 +117,31 @@ function boot(search = "") {
     groupModalClose: new El("button"),
     groupModalCancel: new El("button"),
     groupModalConfirm: new El("button"),
+    // 左上角菜单 / 新增联系人 / 群成员
+    sideMenu: new El("div"),
+    menuAddContact: new El("button"),
+    menuNewGroup: new El("button"),
+    addContactModal: new El("div"),
+    addContactClose: new El("button"),
+    acAvatarName: new El("input"),
+    acImportPath: new El("input"),
+    acUsername: new El("input"),
+    acPassword: new El("input"),
+    acDisplayName: new El("input"),
+    acCreateAvatar: new El("button"),
+    acImportAvatar: new El("button"),
+    acAddHuman: new El("button"),
+    acMsg: new El("div"),
+    acHumanSection: new El("section"),
+    membersModal: new El("div"),
+    membersClose: new El("button"),
+    membersList: new El("div"),
   };
+  // 弹窗 / 菜单初始是 hidden（与真实 HTML 一致）
+  inputs.sideMenu.hidden = true;
+  inputs.groupModal.hidden = true;
+  inputs.addContactModal.hidden = true;
+  inputs.membersModal.hidden = true;
   for (const [k, v] of Object.entries(inputs)) els.set(k, v);
 
   const bubbles = [];
@@ -183,12 +207,16 @@ function boot(search = "") {
       posts.push(JSON.parse(opts.body || "{}"));
       return { ok: true, status: 202, clone: () => ({ json: async () => ({ ok: true }) }), json: async () => ({ ok: true }) };
     }
-    if (u.startsWith("api/avatars/switch") || u.startsWith("api/avatars/create") || u.startsWith("api/avatars/add-persona") || u.startsWith("api/personas/create") || u.startsWith("api/personas/custom") || u.startsWith("api/personas/update")) {
+    if (u.startsWith("api/avatars/switch") || u.startsWith("api/avatars/create") || u.startsWith("api/avatars/import") || u.startsWith("api/avatars/add-persona") || u.startsWith("api/personas/create") || u.startsWith("api/personas/custom") || u.startsWith("api/personas/update") || u.startsWith("api/personas/delete")) {
       posts.push({ __avatarPost: u, ...JSON.parse(opts.body || "{}") });
       return { ok: true, json: async () => ({ ok: true }) };
     }
     if (u.startsWith("api/avatars")) {
       return { ok: true, json: async () => state.avatars };
+    }
+    if (u.startsWith("api/accounts")) {
+      posts.push({ __accountPost: u, ...JSON.parse(opts.body || "{}") });
+      return { ok: true, json: async () => ({ ok: true, account: { username: "new" } }) };
     }
     if (u.startsWith("api/conversations/group")) {
       posts.push({ __convPost: u, ...JSON.parse(opts.body || "{}") });
@@ -879,8 +907,11 @@ console.log("\n── 建群与拉人 ──");
   await new Promise((r) => setTimeout(r, 50));
 
   for (const fn of b.inputs.newGroupBtn.handlers["click"] || []) await fn();
-  if (b.inputs.groupModal.hidden === false) ok("点 ＋ 打开发起群聊");
-  else bad("点 ＋ 打开发起群聊", String(b.inputs.groupModal.hidden));
+  if (b.inputs.sideMenu.hidden === false) ok("左上角 ＋ 打开菜单");
+  else bad("左上角 ＋ 打开菜单", String(b.inputs.sideMenu.hidden));
+  for (const fn of b.inputs.menuNewGroup.handlers["click"] || []) await fn();
+  if (b.inputs.groupModal.hidden === false) ok("菜单里点发起群聊打开建群");
+  else bad("菜单里点发起群聊打开建群", String(b.inputs.groupModal.hidden));
   const rows = b.inputs.groupCandidates.children;
   if (rows.length === 2) ok("弹窗列出可拉的联系人");
   else bad("弹窗列出可拉的联系人", String(rows.length));
@@ -944,6 +975,174 @@ console.log("\n── 已有群里拉人 ──");
   } else {
     bad("拉人提交到群成员接口", JSON.stringify(added));
   }
+}
+
+console.log("\n── 新增联系人：创建像 / 导入像 / 添加真人 ──");
+{
+  const b = boot();
+  new Function(b.js)();
+  await new Promise((r) => setTimeout(r, 50));
+
+  for (const fn of b.inputs.newGroupBtn.handlers["click"] || []) await fn();
+  for (const fn of b.inputs.menuAddContact.handlers["click"] || []) await fn();
+  if (b.inputs.addContactModal.hidden === false) ok("左上角菜单点「新增联系人」打开弹窗");
+  else bad("左上角菜单点「新增联系人」打开弹窗", String(b.inputs.addContactModal.hidden));
+  if (b.inputs.acHumanSection.hidden === false) ok("host 能看到添加真人");
+  else bad("host 能看到添加真人", String(b.inputs.acHumanSection.hidden));
+
+  b.inputs.acAvatarName.value = "林夏";
+  for (const fn of b.inputs.acCreateAvatar.handlers["click"] || []) await fn();
+  await new Promise((r) => setTimeout(r, 20));
+  const created = b.posts.find((p) => p.__avatarPost === "api/avatars/create");
+  if (created && created.name === "林夏") ok("创建像提交名字");
+  else bad("创建像提交名字", JSON.stringify(created));
+
+  b.inputs.acImportPath.value = "/tmp/persona-bundle";
+  for (const fn of b.inputs.acImportAvatar.handlers["click"] || []) await fn();
+  await new Promise((r) => setTimeout(r, 20));
+  const imported = b.posts.find((p) => p.__avatarPost === "api/avatars/import");
+  if (imported && imported.path === "/tmp/persona-bundle") ok("导入像提交 bundle 路径");
+  else bad("导入像提交 bundle 路径", JSON.stringify(imported));
+
+  b.inputs.acUsername.value = "zhouye";
+  b.inputs.acPassword.value = "secret1";
+  b.inputs.acDisplayName.value = "周野";
+  for (const fn of b.inputs.acAddHuman.handlers["click"] || []) await fn();
+  await new Promise((r) => setTimeout(r, 20));
+  const human = b.posts.find((p) => p.__accountPost === "api/accounts");
+  if (human && human.username === "zhouye" && human.password === "secret1" && human.displayName === "周野") {
+    ok("添加真人提交账号/密码/昵称");
+  } else {
+    bad("添加真人提交账号/密码/昵称", JSON.stringify(human));
+  }
+}
+
+console.log("\n── 设置按钮：直聊只进当前像的人格设置 ──");
+{
+  const b = boot();
+  b.state.conversations = {
+    currentAvatarId: "virgo",
+    candidates: [],
+    conversations: [
+      {
+        id: "main", kind: "direct", title: "Virgo",
+        members: [
+          { participantId: "u1", kind: "human", name: "你", isSelf: true },
+          { participantId: "b1", kind: "avatar", name: "Virgo", avatarId: "virgo", isSelf: false },
+        ],
+        last: null,
+      },
+    ],
+  };
+  new Function(b.js)();
+  await new Promise((r) => setTimeout(r, 50));
+  globalThis.location.href = "http://x/";
+  for (const fn of b.inputs.settingsBtn.handlers["click"] || []) await fn();
+  const href = String(globalThis.location.href);
+  if (href.includes("settings?avatar=virgo") && href.includes("tab=persona")) {
+    ok("设置进入当前像的人格页");
+  } else {
+    bad("设置进入当前像的人格页", href);
+  }
+}
+
+console.log("\n── 群聊设置：列出成员并可进某个人格设置 ──");
+{
+  const b = boot("?conv=g1");
+  b.state.conversations = {
+    currentAvatarId: "virgo",
+    candidates: [],
+    conversations: [
+      {
+        id: "g1", kind: "group", title: "三人行",
+        members: [
+          { participantId: "u1", kind: "human", name: "你", isSelf: true },
+          { participantId: "b1", kind: "avatar", name: "Virgo", avatarId: "virgo", isSelf: false },
+          { participantId: "b2", kind: "avatar", name: "林夏", avatarId: "linxia", isSelf: false },
+        ],
+        last: null,
+      },
+    ],
+  };
+  new Function(b.js)();
+  await new Promise((r) => setTimeout(r, 50));
+  globalThis.location.href = "http://x/";
+  for (const fn of b.inputs.settingsBtn.handlers["click"] || []) await fn();
+  if (b.inputs.membersModal.hidden === false) ok("群聊点设置打开成员列表");
+  else bad("群聊点设置打开成员列表", String(b.inputs.membersModal.hidden));
+  const rows = b.inputs.membersList.children;
+  const avatarRows = rows.filter((row) => row.children.some((c) => c.tag === "button"));
+  if (avatarRows.length === 2) ok("每个像成员都有一个人格设置按钮");
+  else bad("每个像成员都有一个人格设置按钮", String(avatarRows.length));
+  const btn = avatarRows[0] && avatarRows[0].children.find((c) => c.tag === "button");
+  if (btn) {
+    for (const fn of btn.handlers["click"] || []) await fn();
+    if (String(globalThis.location.href).includes("settings?avatar=virgo") &&
+        String(globalThis.location.href).includes("tab=persona")) {
+      ok("成员的人格设置跳到该像的人格页");
+    } else {
+      bad("成员的人格设置跳到该像的人格页", String(globalThis.location.href));
+    }
+  } else {
+    bad("成员的人格设置跳到该像的人格页", "没有按钮");
+  }
+}
+
+console.log("\n── 真人直聊：按会话切换，不换像、不显示设置 ──");
+{
+  const humanConv = {
+    id: "hm:host:c-guest", kind: "direct", title: "周野",
+    members: [
+      { participantId: "u1", kind: "human", name: "你", isSelf: true },
+      { participantId: "u2", kind: "human", name: "周野", contactId: "c-guest", isSelf: false },
+    ],
+    last: null,
+  };
+  const virgoConv = {
+    id: "main", kind: "direct", title: "Virgo",
+    members: [
+      { participantId: "u1", kind: "human", name: "你", isSelf: true },
+      { participantId: "b1", kind: "avatar", name: "Virgo", avatarId: "virgo", isSelf: false },
+    ],
+    last: null,
+  };
+  const b = boot();
+  b.state.conversations = {
+    currentAvatarId: "virgo",
+    candidates: [],
+    conversations: [virgoConv, humanConv],
+  };
+  new Function(b.js)();
+  await new Promise((r) => setTimeout(r, 50));
+
+  const items = b.inputs.conversationList.children;
+  for (const fn of items[1].handlers["click"] || []) await fn();
+  await new Promise((r) => setTimeout(r, 10));
+  if (String(globalThis.location.href).includes("?conv=hm")) ok("真人直聊按会话切进去");
+  else bad("真人直聊按会话切进去", String(globalThis.location.href));
+  if (!b.posts.some((p) => p.__avatarPost === "api/avatars/switch")) ok("真人直聊不触发切换像");
+  else bad("真人直聊不触发切换像", JSON.stringify(b.posts));
+}
+{
+  const b = boot("?conv=hm:host:c-guest");
+  b.state.conversations = {
+    currentAvatarId: "virgo",
+    candidates: [],
+    conversations: [
+      {
+        id: "hm:host:c-guest", kind: "direct", title: "周野",
+        members: [
+          { participantId: "u1", kind: "human", name: "你", isSelf: true },
+          { participantId: "u2", kind: "human", name: "周野", contactId: "c-guest", isSelf: false },
+        ],
+        last: null,
+      },
+    ],
+  };
+  new Function(b.js)();
+  await new Promise((r) => setTimeout(r, 50));
+  if (b.inputs.settingsBtn.style.display === "none") ok("真人直聊隐藏人格设置");
+  else bad("真人直聊隐藏人格设置", String(b.inputs.settingsBtn.style.display));
 }
 
 console.log(`\n════════════════════════════`);

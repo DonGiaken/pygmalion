@@ -591,6 +591,29 @@ export function addPersonaToAvatar(avatarId: string, personaId: string): void {
     .run(avatarId, personaId);
 }
 
+/** 把人格从像上摘下来（不删人格本身；删不删由调用方按是否还有人用决定）。 */
+export function removePersonaFromAvatar(avatarId: string, personaId: string): void {
+  open()
+    .prepare("DELETE FROM avatar_personas WHERE avatar_id = ? AND persona_id = ?")
+    .run(avatarId, personaId);
+}
+
+/** 还有哪些像挂着这个人格（用于决定删除时要不要清人格本身）。 */
+export function listAvatarIdsForPersona(personaId: string): string[] {
+  return (
+    open()
+      .prepare("SELECT avatar_id FROM avatar_personas WHERE persona_id = ? ORDER BY rowid")
+      .all(personaId) as Array<{ avatar_id: string }>
+  ).map((row) => row.avatar_id);
+}
+
+/** 删除注册表里的人格记录及它的音色绑定（不负责删文件与记忆）。 */
+export function deletePersonaRecord(personaId: string): void {
+  const d = open();
+  d.prepare("DELETE FROM persona_voices WHERE persona_id = ?").run(personaId);
+  d.prepare("DELETE FROM personas WHERE id = ?").run(personaId);
+}
+
 export function setAvatarCurrent(avatarId: string, personaId: string): void {
   const av = getAvatar(avatarId);
   if (!av) throw new Error(`没有这个像：${avatarId}`);

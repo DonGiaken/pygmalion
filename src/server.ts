@@ -79,6 +79,9 @@ import {
   syncAllFromDisk,
   syncPersonaFromDisk,
   addPersonaToAvatar,
+  removePersonaFromAvatar,
+  listAvatarIdsForPersona,
+  deletePersonaRecord,
   createAvatarRow,
   deleteVoice,
   getAvatar,
@@ -95,6 +98,7 @@ import {
   updateVoiceStyle,
   type VoiceRecord,
 } from "./registry.ts";
+import { importBundle } from "./persona-import.ts";
 import {
   VoiceConfigError,
   VoiceProviderError,
@@ -472,6 +476,31 @@ function avatarTargetsInConversation(
     targets.push({ avatarId, personaId: avatar.currentPersona });
   }
   return targets;
+}
+
+/** 真人 × 真人 的直聊会话 id（两个联系人排序后稳定）。 */
+function humanDirectConversationId(contactA: string, contactB: string): string {
+  return `hm:${[contactA, contactB].sort().join(":")}`;
+}
+
+/** 保证真人之间有一条直聊会话（host 添加真人时建好，双方都能在列表里看到）。 */
+function ensureHumanDirectConversation(contactA: string, contactB: string): string {
+  const a = userParticipantForContact(contactA);
+  const b = userParticipantForContact(contactB);
+  if (!a || !b) throw new Error("真人联系人缺少可用的聊天身份");
+  const id = humanDirectConversationId(contactA, contactB);
+  if (!chatlog.listConversations().some((conversation) => conversation.id === id)) {
+    chatlog.createConversation({ id, kind: "direct", members: [a, b] });
+  }
+  return id;
+}
+
+/** 人格设定改了以后清掉该像的旧会话缓存，下一次对话按新设定重新加载。 */
+function invalidateSessionsFor(avatarId: string, personaId: string): void {
+  const prefix = `${avatarId}:${personaId}:`;
+  for (const key of [...sessions.keys()]) {
+    if (key.startsWith(prefix)) sessions.delete(key);
+  }
 }
 
 /** 会话列表里一条消息的返回形状（含发言人，群聊需要）。 */
@@ -1147,6 +1176,10 @@ async function handleSend(req: IncomingMessage, res: ServerResponse): Promise<vo
       json(res, 403, { error: "你不在这个会话里" });
       return;
     }
+    if (conversation.id === CHATLOG_MIRROR_CONV) {
+      json(res, 400, { error: "镜子会话请用 mode=mira 发送" });
+      return;
+    }
     if (conversation.kind === "group") {
       if (image) {
         json(res, 400, { error: "群聊暂不支持发送图片" });
@@ -1157,7 +1190,20 @@ async function handleSend(req: IncomingMessage, res: ServerResponse): Promise<vo
     }
     const target = directTargetForConversation(identity, conversation.id);
     if (!target) {
-      json(res, 403, { error: "这个会话不属于当前账号" });
+      // 真人 × 真人 的直聊：只保存消息，不触发任何像
+      if (image) {
+        json(res, 400, { error: "真人单聊暂不支持发送图片" });
+        return;
+      }
+      chatlog.appendMessage({
+        ...(clientId ? { id: clientId } : {}),
+        conversationId: conversation.id,
+        senderId: actorParticipant,
+        content: text,
+        type: "text",
+      });
+      lastUserTypingAtByContact.delete(identity.contactId);
+      json(res, 202, { ok: true });
       return;
     }
     turnAvatarId = target.avatarId;
@@ -2643,8 +2689,16 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     const contactId = typeof body["contactId"] === "string" ? body["contactId"] : undefined;
     try {
       const account = provisionGuestWebAccount(chatlog, { username, password, displayName, contactId });
-      json(res, 200, { ok: true, account: publicWebAccount(account) });
+      // 添加真人：顺手建好 host × 这个真人的直聊，双方登录后都能在列表里看到。
+      let conversationId: string | null = null;
+      try {
+        conversationId = ensureHumanDirectConversation(currentIdentity().contactId, account.contactId);
+      } catch (error) {
+        logError("server/accounts-direct", error);
+      }
+      json(res, 200, { ok: true, account: publicWebAccount(account), conversationId });
     } catch (error) {
+      logError("server/accounts", error);
       json(res, 400, { error: (error as Error).message });
     }
     return;
@@ -2730,11 +2784,20 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
         avatar,
         conversationId: conversationIdFor(avatar.id, identity.contactId),
       }));
+      const directIds = new Set(directRows.map((row) => row.conversationId));
       const allConversations = new Map(chatlog.listConversations().map((c) => [c.id, c]));
       const views: ConversationView[] = [];
       for (const row of directRows) {
         const conversation = allConversations.get(row.conversationId);
         if (conversation) views.push(conversationViewFor(conversation, selfParticipant, row.avatar.name));
+      }
+      // 真人 × 真人 的直聊（host 添加真人时建好）；标题按查看者取对方的称呼。
+      for (const conversation of allConversations.values()) {
+        if (conversation.kind !== "direct") continue;
+        if (conversation.id === CHATLOG_MIRROR_CONV) continue;
+        if (directIds.has(conversation.id)) continue;
+        if (!isConversationMember(chatlog, conversation.id, selfParticipant)) continue;
+        views.push(conversationViewFor(conversation, selfParticipant));
       }
       // 群聊：只要是成员就能看到（含 QQ 群；host 也能看到自己参与的群）。
       for (const conversation of allConversations.values()) {
@@ -2987,14 +3050,22 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     await (async () => {
       const raw = await readBody(req);
       let name = "";
+      let avatarId = "";
       try {
-        name = String((JSON.parse(raw) as { name?: unknown }).name ?? "").trim().slice(0, 32);
+        const body = JSON.parse(raw) as { name?: unknown; avatarId?: unknown };
+        name = String(body.name ?? "").trim().slice(0, 32);
+        avatarId = typeof body.avatarId === "string" ? body.avatarId.trim() : "";
       } catch (error) {
         logWarn("server/request-body", error);
         json(res, 400, { error: "请求体不是合法 JSON" });
         return;
       }
       try {
+        const targetAvatar = avatarId ? getAvatar(avatarId) : getAvatar(currentAvatar.id) ?? currentAvatar;
+        if (!targetAvatar) {
+          json(res, 404, { error: `没有这个像：${avatarId}` });
+          return;
+        }
         const slugBase = name
           .toLowerCase()
           .replace(/[^a-z0-9_-]+/g, "-")
@@ -3011,10 +3082,14 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
         writeFileSync(join(dir, "config.json"), JSON.stringify(config, null, 2) + "\n", "utf8");
         writeFileSync(join(dir, "persona.md"), markdown, "utf8");
         syncPersonaFromDisk(id);
-        addPersonaToAvatar(currentAvatar.id, id);
-        setAvatarCurrent(currentAvatar.id, id);
-        swapSessionTo(currentAvatar.id, id, currentAvatar.name);
-        console.log(`[pygmalion] 像「${currentAvatar.name}」新增人格 ${id}（记忆连贯）`);
+        addPersonaToAvatar(targetAvatar.id, id);
+        setAvatarCurrent(targetAvatar.id, id);
+        if (targetAvatar.id === currentAvatar.id) {
+          swapSessionTo(targetAvatar.id, id, currentAvatar.name);
+        } else {
+          invalidateSessionsFor(targetAvatar.id, id);
+        }
+        console.log(`[pygmalion] 像「${targetAvatar.name}」新增人格 ${id}（记忆连贯）`);
         json(res, 200, { ok: true, persona: personaDetails(getPersonaRecord(id)!) });
       } catch (error) {
         logError("server/api", error);
@@ -3113,11 +3188,21 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
           swapSessionTo(id, id, name);
           console.log(`[pygmalion] 自定义新像「${name}」（${id}）`);
         } else {
-          // 加进当前像：记忆保持连贯
-          addPersonaToAvatar(currentAvatar.id, id);
-          setAvatarCurrent(currentAvatar.id, id);
-          swapSessionTo(currentAvatar.id, id, currentAvatar.name);
-          console.log(`[pygmalion] 像「${currentAvatar.name}」新增自定义人格 ${id}`);
+          const avatarId = typeof body.avatarId === "string" ? body.avatarId.trim() : "";
+          const targetAvatar = avatarId ? getAvatar(avatarId) : getAvatar(currentAvatar.id) ?? currentAvatar;
+          if (!targetAvatar) {
+            json(res, 404, { error: `没有这个像：${avatarId}` });
+            return;
+          }
+          // 加进指定像（默认当前像）：记忆保持连贯
+          addPersonaToAvatar(targetAvatar.id, id);
+          setAvatarCurrent(targetAvatar.id, id);
+          if (targetAvatar.id === currentAvatar.id) {
+            swapSessionTo(targetAvatar.id, id, currentAvatar.name);
+          } else {
+            invalidateSessionsFor(targetAvatar.id, id);
+          }
+          console.log(`[pygmalion] 像「${targetAvatar.name}」新增自定义人格 ${id}`);
         }
         json(res, 200, { ok: true, persona: personaDetails(getPersonaRecord(id)!) });
       } catch (error) {
@@ -3208,6 +3293,13 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
         if (id === currentAvatar.currentPersona) {
           // 当前人格被改：重新加载会话（像与记忆不变），情绪基线跟新设定走
           swapSessionTo(currentAvatar.id, id, currentAvatar.name);
+        } else {
+          // 其它正用着这个人格的像：清掉旧会话缓存，下次按新设定重新加载
+          for (const avatar of listAvatars()) {
+            if (avatar.id !== currentAvatar.id && avatar.currentPersona === id) {
+              invalidateSessionsFor(avatar.id, id);
+            }
+          }
         }
         json(res, 200, { ok: true, persona: personaDetails(getPersonaRecord(id)!) });
       } catch (error) {
@@ -3215,6 +3307,65 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
         json(res, 400, { error: (error as Error).message });
       }
     })();
+    return;
+  }
+
+  // 删除像上的某个人格（不会把像的最后一个人格删掉）。
+  if (req.method === "POST" && url.pathname === "/api/personas/delete") {
+    if (!requireHost(res)) return;
+    let body: Record<string, unknown> = {};
+    try {
+      body = JSON.parse(await readBody(req)) as Record<string, unknown>;
+    } catch (error) {
+      logWarn("server/request-body", error);
+      json(res, 400, { error: "请求体不是合法 JSON" });
+      return;
+    }
+    const avatarId = typeof body["avatarId"] === "string" ? body["avatarId"].trim() : "";
+    const personaId = typeof body["personaId"] === "string" ? body["personaId"].trim() : "";
+    try {
+      const avatar = getAvatar(avatarId || currentAvatar.id);
+      if (!avatar) {
+        json(res, 404, { error: `没有这个像：${avatarId}` });
+        return;
+      }
+      if (!personaId) {
+        json(res, 400, { error: "缺 personaId" });
+        return;
+      }
+      if (!avatar.personas.includes(personaId)) {
+        json(res, 404, { error: "这个像里没有这个人格" });
+        return;
+      }
+      if (avatar.personas.length <= 1) {
+        json(res, 400, { error: "像至少要保留一个人格" });
+        return;
+      }
+      const wasCurrent = avatar.currentPersona === personaId;
+      removePersonaFromAvatar(avatar.id, personaId);
+      const remaining = avatar.personas.filter((pid) => pid !== personaId);
+      const next = remaining[0]!;
+      if (wasCurrent) setAvatarCurrent(avatar.id, next);
+      const stillUsed = listAvatarIdsForPersona(personaId).length > 0;
+      const hostOfAvatar = Boolean(getAvatar(personaId));
+      if (!stillUsed && !hostOfAvatar && personaId !== PERSONA_ID) {
+        deletePersonaRecord(personaId);
+        rmSync(personaDir(personaId), { recursive: true, force: true });
+      }
+      if (avatar.id === currentAvatar.id) {
+        currentAvatar.currentPersona = getAvatar(avatar.id)?.currentPersona ?? next;
+        if (wasCurrent) swapSessionTo(avatar.id, next, currentAvatar.name);
+      } else {
+        if (wasCurrent) {
+          invalidateSessionsFor(avatar.id, personaId);
+          invalidateSessionsFor(avatar.id, next);
+        }
+      }
+      json(res, 200, { ok: true, avatarId: avatar.id, removed: personaId, currentPersona: wasCurrent ? next : avatar.currentPersona });
+    } catch (error) {
+      logError("server/persona-delete", error);
+      json(res, 400, { error: (error as Error).message });
+    }
     return;
   }
 
@@ -3436,6 +3587,58 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
         json(res, 200, { ok: true, avatarId: id, personaId: id, displayName: config.displayName ?? id });
       } catch (error) {
         logError("server/api", error);
+        json(res, 400, { error: (error as Error).message });
+      }
+    })();
+    return;
+  }
+
+  // 导入像：persona 协议 seed bundle（目录）→ 注册表 + 新像。
+  if (req.method === "POST" && url.pathname === "/api/avatars/import") {
+    if (!requireHost(res)) return;
+    await (async () => {
+      let bundlePath = "";
+      try {
+        const body = JSON.parse(await readBody(req)) as { path?: unknown };
+        bundlePath = typeof body.path === "string" ? body.path.trim() : "";
+      } catch (error) {
+        logWarn("server/request-body", error);
+        json(res, 400, { error: "请求体不是合法 JSON" });
+        return;
+      }
+      if (!bundlePath) {
+        json(res, 400, { error: "缺 persona bundle 目录路径" });
+        return;
+      }
+      try {
+        const result = await importBundle(bundlePath, { yes: true });
+        if (!result.ok) {
+          const detail = [...result.errors, ...result.warnings].slice(0, 6).join("；");
+          json(res, 400, {
+            error: `导入失败：${detail || "校验未通过"}`,
+            errors: result.errors,
+            warnings: result.warnings,
+          });
+          return;
+        }
+        const record = getPersonaRecord(result.personaId) ?? syncPersonaFromDisk(result.personaId);
+        if (!record) throw new Error(`导入后注册表里读不到人格：${result.personaId}`);
+        if (getAvatar(result.personaId)) {
+          throw new Error(`同名的像已经存在：${result.personaId}`);
+        }
+        // 像 id = 人格 id：导入时写入的记忆目录就是 personaMemoryDir(personaId)。
+        const avatar = createAvatarRow(result.personaId, record.displayName || result.personaId, [result.personaId], result.personaId);
+        console.log(`[pygmalion] 导入像「${avatar.name}」（${avatar.id}）：记忆 ${result.recordCount} 条`);
+        json(res, 200, {
+          ok: true,
+          avatarId: avatar.id,
+          personaId: result.personaId,
+          displayName: avatar.name,
+          recordCount: result.recordCount,
+          warnings: result.warnings,
+        });
+      } catch (error) {
+        logError("server/avatar-import", error);
         json(res, 400, { error: (error as Error).message });
       }
     })();

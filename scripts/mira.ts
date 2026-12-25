@@ -152,7 +152,7 @@ const COMMANDS: Record<string, Command> = {
   },
   pagetest: {
     script: "test-page.mjs",
-    summary: "页面脚本运行测试（58 项）：白屏 / 立刻显示 / 按 id 去重 / 会话切换 / 建群拉人 / seq 游标 / 两间房 / 发图片 / 语音提示",
+    summary: "页面脚本运行测试（71 项）：白屏 / 立刻显示 / 按 id 去重 / 会话切换 / 建群拉人 / 新增联系人 / 设置只进当前人格 / seq 游标 / 两间房 / 发图片 / 语音提示",
     note: "用 DOM 桩子真跑一遍页面脚本；不需要浏览器和服务器",
   },
   voicetest: {

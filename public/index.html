@@ -514,6 +514,84 @@
       background: rgba(15,23,42,.3);
     }
   }
+
+  /* ── 左上角菜单（新增联系人 / 发起群聊） ── */
+  .side-head { position: relative; }
+  .side-menu {
+    position: absolute;
+    right: 10px;
+    top: calc(100% - 4px);
+    z-index: 30;
+    min-width: 148px;
+    padding: 4px;
+    background: var(--bg-soft);
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    box-shadow: 0 10px 28px rgba(15,23,42,.16);
+    display: flex;
+    flex-direction: column;
+  }
+  .side-menu[hidden] { display: none; }
+  .side-menu button {
+    border: none;
+    background: none;
+    color: var(--text);
+    text-align: left;
+    padding: 9px 12px;
+    font: inherit;
+    font-size: 13px;
+    border-radius: 8px;
+    cursor: pointer;
+  }
+  .side-menu button:hover { background: var(--accent-soft); }
+
+  /* ── 新增联系人弹窗 ── */
+  .ac-section + .ac-section {
+    margin-top: 16px;
+    padding-top: 14px;
+    border-top: 1px solid var(--line);
+  }
+  .ac-section h4 {
+    margin: 0 0 10px;
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text-dim);
+    letter-spacing: .04em;
+  }
+  .ac-section .modal-row span { flex: 0 0 54px; }
+  .ac-section .ac-gap { margin-top: 12px; }
+  .ac-btn {
+    border: 1px solid var(--line);
+    background: var(--bg-soft);
+    color: var(--text);
+    border-radius: 10px;
+    padding: 8px 14px;
+    font-size: 13px;
+    cursor: pointer;
+  }
+  .ac-btn.primary { background: var(--accent); color: #fff; border-color: transparent; }
+  .ac-btn:disabled { opacity: .55; cursor: default; }
+  .ac-hint { margin: 8px 0 0; font-size: 12px; color: var(--text-dim); line-height: 1.5; }
+  .ac-msg { margin-top: 12px; font-size: 13px; color: var(--accent); white-space: pre-wrap; }
+  .ac-msg.error { color: var(--danger); }
+  /* 群成员里每个人的"人格设置"按钮 */
+  .member-row {
+    display: flex; align-items: center; gap: 10px;
+    padding: 9px 4px; border-bottom: 1px solid var(--line);
+    font-size: 14px;
+  }
+  .member-row:last-child { border-bottom: none; }
+  .member-row .member-name { flex: 1 1 auto; min-width: 0; }
+  .member-row button {
+    flex: 0 0 auto;
+    border: 1px solid var(--line);
+    background: var(--bg-soft);
+    color: var(--accent);
+    border-radius: 8px;
+    padding: 5px 10px;
+    font-size: 12px;
+    cursor: pointer;
+  }
 </style>
 </head>
 <body>
@@ -522,7 +600,11 @@
 <aside id="sidebar">
   <div class="side-head">
     <span class="side-title">聊天<small id="sideMe"></small></span>
-    <button id="newGroupBtn" class="side-new" title="发起群聊">＋</button>
+    <button id="newGroupBtn" class="side-new" title="菜单">＋</button>
+    <div id="sideMenu" class="side-menu" hidden>
+      <button id="menuAddContact">新增联系人</button>
+      <button id="menuNewGroup">发起群聊</button>
+    </div>
   </div>
   <div id="conversationList" class="conv-list"></div>
 </aside>
@@ -649,6 +731,46 @@
   </div>
 </div>
 
+<div id="addContactModal" class="modal" hidden>
+  <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="addContactTitle">
+    <div class="modal-head">
+      <h3 id="addContactTitle">新增联系人</h3>
+      <button id="addContactClose" class="modal-x" title="关闭">×</button>
+    </div>
+    <div class="modal-body">
+      <section class="ac-section">
+        <h4>添加像</h4>
+        <div class="modal-row"><span>名字</span><input id="acAvatarName" maxlength="32" placeholder="新像的名字"></div>
+        <button id="acCreateAvatar" class="ac-btn primary">创建像</button>
+        <div class="modal-row ac-gap"><span>导入路径</span><input id="acImportPath" maxlength="500" placeholder="persona bundle 目录路径"></div>
+        <button id="acImportAvatar" class="ac-btn">导入像</button>
+        <p class="ac-hint">导入 v0.2 seed 目录（manifest.json 所在目录）；导入后成为一个新像。</p>
+      </section>
+      <section class="ac-section" id="acHumanSection">
+        <h4>添加真人</h4>
+        <div class="modal-row"><span>账号</span><input id="acUsername" maxlength="32" placeholder="登录用户名（2–32 位）"></div>
+        <div class="modal-row"><span>密码</span><input id="acPassword" type="password" maxlength="72" placeholder="至少 6 位"></div>
+        <div class="modal-row"><span>昵称</span><input id="acDisplayName" maxlength="32" placeholder="显示的名字"></div>
+        <button id="acAddHuman" class="ac-btn primary">添加真人</button>
+        <p class="ac-hint">真人用这个账号登录后，会出现在聊天列表里；你也能把它拉进群。</p>
+      </section>
+      <div id="acMsg" class="ac-msg"></div>
+    </div>
+  </div>
+</div>
+
+<div id="membersModal" class="modal" hidden>
+  <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="membersTitle">
+    <div class="modal-head">
+      <h3 id="membersTitle">群成员</h3>
+      <button id="membersClose" class="modal-x" title="关闭">×</button>
+    </div>
+    <div class="modal-body">
+      <div id="membersList" class="cand-list"></div>
+    </div>
+  </div>
+</div>
+
 <div id="toast" class="toast" role="status" aria-live="polite"></div>
 
 <script>
@@ -692,6 +814,11 @@
   let headerTitleOverride = null;
   let groupModalMode = null;
   let groupModalConv = null;
+  const sideMenu = document.getElementById("sideMenu");
+  const menuAddContact = document.getElementById("menuAddContact");
+  const menuNewGroup = document.getElementById("menuNewGroup");
+  const addContactModal = document.getElementById("addContactModal");
+  const membersModal = document.getElementById("membersModal");
 
   function conversationAvatarId(conv) {
     if (!conv || conv.kind !== "direct") return null;
@@ -773,12 +900,13 @@
   function openConversation(conv) {
     if (!conv) return;
     closeSidebar();
-    if (conv.kind === "direct" && isHost) {
+    const avatarId = conversationAvatarId(conv);
+    if (conv.kind === "direct" && isHost && avatarId) {
       // 直聊切换 = 换当前像；服务端按当前像取直聊会话（设置页/记忆/状态一起跟上）
       fetch("api/avatars/switch", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ avatarId: conversationAvatarId(conv) }),
+        body: JSON.stringify({ avatarId }),
       }).then((res) => {
         if (res.ok) { location.href = "./"; return; }
         return res.json().catch(() => ({})).then((d) => { addSys(d.error || "切换失败", true); });
@@ -820,8 +948,12 @@
     }
     const isGroup = activeConv && activeConv.kind === "group";
     if (addMemberBtn) addMemberBtn.style.display = isGroup ? "" : "none";
+    // 真人 × 真人 的直聊没有"像的人格"可设，隐藏设置按钮
+    const isHumanDirect = Boolean(activeConv && activeConv.kind === "direct" && !conversationAvatarId(activeConv));
     const pic = document.getElementById("pic");
-    if (pic) pic.style.display = isGroup ? "none" : "";
+    if (pic) pic.style.display = isGroup || isHumanDirect ? "none" : "";
+    const settingsButton = document.getElementById("settingsBtn");
+    if (settingsButton) settingsButton.style.display = !isHost || isHumanDirect ? "none" : "";
   }
 
   // ── 建群 / 拉人弹窗 ──
@@ -934,6 +1066,125 @@
       console.error("群聊操作失败", error);
       showToast("操作失败");
     }
+  }
+
+  // ── 新增联系人（创建像 / 导入像 / 添加真人）──
+  function setAcMsg(text, isError) {
+    const el = document.getElementById("acMsg");
+    if (!el) return;
+    el.textContent = text;
+    el.classList.toggle("error", isError === true);
+  }
+
+  function openAddContactModal() {
+    if (!addContactModal) return;
+    addContactModal.hidden = false;
+    setAcMsg("");
+    for (const id of ["acAvatarName", "acImportPath", "acUsername", "acPassword", "acDisplayName"]) {
+      const el = document.getElementById(id);
+      if (el) el.value = "";
+    }
+    const humanSection = document.getElementById("acHumanSection");
+    if (humanSection) humanSection.hidden = !isHost;
+  }
+
+  function closeAddContactModal() {
+    if (addContactModal) addContactModal.hidden = true;
+  }
+
+  async function postJson(url, body) {
+    const res = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || "请求失败");
+    return data;
+  }
+
+  async function addAvatarFromModal() {
+    const name = (document.getElementById("acAvatarName")?.value || "").trim();
+    if (!name) { setAcMsg("先填新像的名字", true); return; }
+    setAcMsg("正在创建…");
+    try {
+      await postJson("api/avatars/create", { name });
+      location.reload();
+    } catch (error) {
+      console.error("创建像失败", error);
+      setAcMsg(error.message, true);
+    }
+  }
+
+  async function importAvatarFromModal() {
+    const bundlePath = (document.getElementById("acImportPath")?.value || "").trim();
+    if (!bundlePath) { setAcMsg("先填 persona bundle 目录路径", true); return; }
+    setAcMsg("正在导入…（记忆多时可能要等一会儿）");
+    try {
+      await postJson("api/avatars/import", { path: bundlePath });
+      location.reload();
+    } catch (error) {
+      console.error("导入像失败", error);
+      setAcMsg(error.message, true);
+    }
+  }
+
+  async function addHumanFromModal() {
+    const username = (document.getElementById("acUsername")?.value || "").trim();
+    const password = (document.getElementById("acPassword")?.value || "");
+    const displayName = (document.getElementById("acDisplayName")?.value || "").trim();
+    if (!username) { setAcMsg("先填账号", true); return; }
+    if (password.length < 6) { setAcMsg("密码至少 6 位", true); return; }
+    setAcMsg("正在添加…");
+    try {
+      await postJson("api/accounts", {
+        username,
+        password,
+        displayName: displayName || undefined,
+      });
+      location.reload();
+    } catch (error) {
+      console.error("添加真人失败", error);
+      setAcMsg(error.message, true);
+    }
+  }
+
+  // ── 群成员（在群里点「设置」时用）──
+  function closeMembersModal() {
+    if (membersModal) membersModal.hidden = true;
+  }
+
+  function openMembersModal() {
+    if (!membersModal) return;
+    const list = document.getElementById("membersList");
+    if (list) {
+      list.innerHTML = "";
+      const members = (activeConv && activeConv.members) || [];
+      if (!members.length) {
+        const empty = document.createElement("div");
+        empty.className = "cand-empty";
+        empty.textContent = "这个群里还没有成员";
+        list.appendChild(empty);
+      }
+      for (const member of members) {
+        const row = document.createElement("div");
+        row.className = "member-row";
+        const name = document.createElement("span");
+        name.className = "member-name";
+        name.textContent = member.name + (member.isSelf ? "（我）" : "");
+        row.appendChild(name);
+        if (member.kind === "avatar" && member.avatarId) {
+          const btn = document.createElement("button");
+          btn.textContent = "人格设置";
+          btn.addEventListener("click", () => {
+            location.href = "settings?avatar=" + encodeURIComponent(member.avatarId) + "&tab=persona";
+          });
+          row.appendChild(btn);
+        }
+        list.appendChild(row);
+      }
+    }
+    membersModal.hidden = false;
   }
 
   function appendMessageContent(row, content, role, senderName) {
@@ -1487,7 +1738,32 @@ setInterval(poll, 1000);
       });
     }
     if (sidebarBackdrop) sidebarBackdrop.addEventListener("click", closeSidebar);
-    if (newGroupBtn) newGroupBtn.addEventListener("click", () => openGroupModal("create"));
+    // 左上角 ＋：菜单（新增联系人 / 发起群聊）
+    if (newGroupBtn) {
+      newGroupBtn.addEventListener("click", (event) => {
+        event?.stopPropagation();
+        if (sideMenu) sideMenu.hidden = !sideMenu.hidden;
+      });
+    }
+    if (menuAddContact) {
+      menuAddContact.addEventListener("click", () => {
+        if (sideMenu) sideMenu.hidden = true;
+        openAddContactModal();
+      });
+    }
+    if (menuNewGroup) {
+      menuNewGroup.addEventListener("click", () => {
+        if (sideMenu) sideMenu.hidden = true;
+        openGroupModal("create");
+      });
+    }
+    document.addEventListener("click", (event) => {
+      if (!sideMenu || sideMenu.hidden) return;
+      if (sideMenu.contains && sideMenu.contains(event.target)) return;
+      if (event.target === newGroupBtn) return;
+      sideMenu.hidden = true;
+    });
+    if (!isHost && menuAddContact) menuAddContact.style.display = "none";
     if (addMemberBtn) addMemberBtn.addEventListener("click", () => openGroupModal("add", activeConv));
     if (groupModal) {
       groupModal.addEventListener("click", (event) => {
@@ -1500,6 +1776,28 @@ setInterval(poll, 1000);
     if (modalCancel) modalCancel.addEventListener("click", closeGroupModal);
     const modalConfirm = document.getElementById("groupModalConfirm");
     if (modalConfirm) modalConfirm.addEventListener("click", () => void confirmGroupModal());
+    // 新增联系人弹窗
+    const addContactClose = document.getElementById("addContactClose");
+    if (addContactClose) addContactClose.addEventListener("click", closeAddContactModal);
+    if (addContactModal) {
+      addContactModal.addEventListener("click", (event) => {
+        if (event.target === addContactModal) closeAddContactModal();
+      });
+    }
+    const acCreateAvatar = document.getElementById("acCreateAvatar");
+    if (acCreateAvatar) acCreateAvatar.addEventListener("click", () => void addAvatarFromModal());
+    const acImportAvatar = document.getElementById("acImportAvatar");
+    if (acImportAvatar) acImportAvatar.addEventListener("click", () => void importAvatarFromModal());
+    const acAddHuman = document.getElementById("acAddHuman");
+    if (acAddHuman) acAddHuman.addEventListener("click", () => void addHumanFromModal());
+    // 群成员弹窗
+    const membersClose = document.getElementById("membersClose");
+    if (membersClose) membersClose.addEventListener("click", closeMembersModal);
+    if (membersModal) {
+      membersModal.addEventListener("click", (event) => {
+        if (event.target === membersModal) closeMembersModal();
+      });
+    }
     const logoutBtn = document.getElementById("logoutBtn");
     if (!me || me.auth === "off") logoutBtn.style.display = "none";
     logoutBtn.addEventListener("click", async () => {
@@ -1508,7 +1806,19 @@ setInterval(poll, 1000);
     });
     const settingsBtn = document.getElementById("settingsBtn");
     const voiceToggle = document.getElementById("voiceToggle");
-    settingsBtn.addEventListener("click", () => { location.href = "settings"; });
+    settingsBtn.addEventListener("click", () => {
+      // 设置只设置"当前项"的人格：直聊 → 这个像；群聊 → 列出成员像让人格设置
+      if (activeConv && activeConv.kind === "group") {
+        openMembersModal();
+        return;
+      }
+      const avatarId = activeConv && activeConv.kind === "direct"
+        ? conversationAvatarId(activeConv)
+        : convState.currentAvatarId;
+      location.href = avatarId
+        ? "settings?avatar=" + encodeURIComponent(avatarId) + "&tab=persona"
+        : "settings?tab=persona";
+    });
     voiceToggle.addEventListener("click", () => {
       if (!voiceReady) {
         showToast(voiceUnavailableMessage());
