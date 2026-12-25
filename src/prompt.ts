@@ -517,13 +517,15 @@ export function nowLine(now: Date): string {
 }
 
 /**
- * 安全词匹配：大小写与空白不敏感（"I am Lucifer"、"i  am  lucifer" 都触发）。
+ * 安全词匹配：大小写、空白与标点不敏感（"I am Lucifer"、"i am  lucifer." 都触发）。
  * 安全词是离散触发，必须代码级硬触发——只靠提示词不可靠（协议 L0.safeword）。
  */
 export function matchesSafeword(query: string, safeword: string): boolean {
-  const s = safeword.trim().toLowerCase().replace(/\s+/g, " ");
+  const normalize = (s: string): string =>
+    s.toLowerCase().replace(/[\s\p{P}]+/gu, " ").trim().replace(/\s+/g, " ");
+  const s = normalize(safeword);
   if (!s) return false;
-  return query.toLowerCase().replace(/\s+/g, " ").includes(s);
+  return normalize(query).includes(s);
 }
 
 /** 安全词触发的硬指令：高于一切设定与人设。 */

@@ -380,9 +380,12 @@ try {
   {
     eq("大小写不敏感触发", matchesSafeword("I AM LUCIFER", "I am Lucifer"), true);
     eq("多余空白也触发", matchesSafeword("i  am   lucifer", "I am Lucifer"), true);
+    eq("标点不敏感触发", matchesSafeword("I am Don Giaken. The creator of the false god.", "I am Don Giaken, the creator of the false god!"), true);
+    eq("长安全词完整匹配", matchesSafeword("其实吧，I am Don Giaken. The creator of the false god. 明白了吗", "I am Don Giaken. The creator of the false god."), true);
+    eq("长安全词缺词不触发", matchesSafeword("I am Don Giaken", "I am Don Giaken. The creator of the false god."), false);
     eq("不包含不触发", matchesSafeword("今天天气不错", "I am Lucifer"), false);
     eq("空安全词永不触发", matchesSafeword("I am Lucifer", "   "), false);
-    const triggered = await build({ query: "I am Lucifer", safeword: "I am Lucifer" });
+    const triggered = await build({ query: "I am Don Giaken. The creator of the false god.", safeword: "I am Don Giaken. The creator of the false god." });
     check("安全词触发时注入硬指令（最高优先）", buildContextPrompt(triggered.ctx).startsWith("★ 安全词触发"));
     const calm = await build({ query: "你最近好吗", safeword: "I am Lucifer" });
     check("未触发时不注入", !buildContextPrompt(calm.ctx).includes("安全词触发"));
