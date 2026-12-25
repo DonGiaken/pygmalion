@@ -28,6 +28,7 @@ import {
   type MemoryRepository, type MemorySearchHit, type MemorySearchInput,
   type MemorySnapshot, type MemoryTable,
 } from "./repository.ts";
+import type { MemoryRelation } from "./model.ts";
 
 export const MEMORY_SCHEMA = "pygmalion-memory-authoritative-v1";
 export const MEMORY_PREFIX = "pyg_memory_v1_";
@@ -634,6 +635,212 @@ export class SurrealMemoryRepository implements MemoryRepository {
       return resultHits(lastStatementResult(results));
     } catch (error: unknown) {
       mapMemoryFailure("search-messages", error);
+    }
+  }
+
+  /**
+   * 按 id 批量取 trace 记录（结果集以调用方传入的 id 数量为上界，绝不整表下载）。
+   * visible 语义与 search 一致：scope 命中或 canonical；legacy 时允许无绑定的旧记录。
+   */
+  async fetchTracesByIds(ids: readonly string[], options: { scopeId: string; includeLegacy: boolean }): Promise<MemoryRecord[]> {
+    const db = await this.#db();
+    try {
+      if (ids.length === 0) return [];
+      const params: Record<string, unknown> = {
+        sid: this.storeId,
+        ids: [...ids],
+        scope: options.scopeId,
+        canonical: CANONICAL_SCOPE_ID,
+      };
+      const legacyClause = options.includeLegacy
+        ? ` OR sourceId NOT IN (SELECT VALUE sourceId FROM ${memoryPhysicalTable("memory_binding")} WHERE storeId = $sid)`
+        : "";
+      const sql =
+        `SELECT sourceId, data FROM ${memoryPhysicalTable("memory_trace")} ` +
+        `WHERE storeId = $sid AND sourceId IN $ids AND (` +
+        `sourceId IN (SELECT VALUE sourceId FROM ${memoryPhysicalTable("memory_binding")} WHERE storeId = $sid AND (data.scopeId = $scope OR data.scopeId = $canonical))` +
+        `${legacyClause}) LIMIT ${Math.min(ids.length, 500)};`;
+      const [rows] = await tracedQuery(
+        { op: "read", stage: "fetch-traces", storeId: this.storeId, table: memoryPhysicalTable("memory_trace"), action: "select", sql, params },
+        () => db.query(sql, params).requestTimeout(QUERY_TIMEOUT_MS).retry(RETRY_READ).collect(),
+        firstStatementRows,
+      );
+      if (!Array.isArray(rows)) return [];
+      return rows.map((row) => ({
+        table: "memory_trace" as const,
+        id: String((row as { sourceId: string }).sourceId),
+        data: (row as { data: Record<string, unknown> }).data,
+      }));
+    } catch (error: unknown) {
+      mapMemoryFailure("fetch-traces", error);
+    }
+  }
+
+  /** 写路径去重：按文本+来源查已存在的 fact（LIMIT 1，不扫全表）。 */
+  async findFactByText(text: string, source: string): Promise<string | null> {
+    const db = await this.#db();
+    try {
+      const params = { sid: this.storeId, text, source };
+      const sql =
+        `SELECT sourceId FROM ${memoryPhysicalTable("memory_trace")} ` +
+        `WHERE storeId = $sid AND data.kind = 'fact' AND data.text = $text AND data.source = $source AND data.supersededBy = NULL AND data.archivedAt = NULL LIMIT 1;`;
+      const [rows] = await tracedQuery(
+        { op: "read", stage: "find-fact", storeId: this.storeId, table: memoryPhysicalTable("memory_trace"), action: "select", sql, params },
+        () => db.query(sql, params).requestTimeout(QUERY_TIMEOUT_MS).retry(RETRY_READ).collect(),
+        firstStatementRows,
+      );
+      const row = (rows as Array<{ sourceId: string }> | undefined)?.[0];
+      return row?.sourceId ?? null;
+    } catch (error: unknown) {
+      mapMemoryFailure("find-fact", error);
+    }
+  }
+
+  /** 取一条 binding（写路径匹配已存在 fact 时补证据，结果恒为 1 行）。 */
+  async getBinding(sourceId: string): Promise<Record<string, unknown> | null> {
+    const db = await this.#db();
+    try {
+      const params = { sid: this.storeId, id: sourceId };
+      const sql = `SELECT sourceId, data FROM ${memoryPhysicalTable("memory_binding")} WHERE storeId = $sid AND sourceId = $id LIMIT 1;`;
+      const [rows] = await tracedQuery(
+        { op: "read", stage: "get-binding", storeId: this.storeId, table: memoryPhysicalTable("memory_binding"), action: "select", sql, params },
+        () => db.query(sql, params).requestTimeout(QUERY_TIMEOUT_MS).retry(RETRY_READ).collect(),
+        firstStatementRows,
+      );
+      const row = (rows as Array<{ data: Record<string, unknown> }> | undefined)?.[0];
+      return row?.data ?? null;
+    } catch (error: unknown) {
+      mapMemoryFailure("get-binding", error);
+    }
+  }
+
+  /** 图一跳：与给定 id 集相邻的 relation（双向），可见性按 scope/canonical 过滤。 */
+  async relatedIds(ids: readonly string[], options: { scopeId: string; includeLegacy: boolean }): Promise<MemoryRelation[]> {
+    const db = await this.#db();
+    try {
+      if (ids.length === 0) return [];
+      const params: Record<string, unknown> = { sid: this.storeId, ids: [...ids], scope: options.scopeId, canonical: CANONICAL_SCOPE_ID };
+      const legacyClause = options.includeLegacy ? ` OR data.scopeId NOT IN [$scope, $canonical]` : "";
+      const sql =
+        `SELECT sourceId, data FROM ${memoryPhysicalTable("memory_relation")} ` +
+        `WHERE storeId = $sid AND (data.from IN $ids OR data.to IN $ids) AND (data.scopeId = $scope OR data.scopeId = $canonical${legacyClause}) LIMIT 500;`;
+      const [rows] = await tracedQuery(
+        { op: "read", stage: "related", storeId: this.storeId, table: memoryPhysicalTable("memory_relation"), action: "select", sql, params },
+        () => db.query(sql, params).requestTimeout(QUERY_TIMEOUT_MS).retry(RETRY_READ).collect(),
+        firstStatementRows,
+      );
+      if (!Array.isArray(rows)) return [];
+      return rows.map((row) => (row as { data: Record<string, unknown> }).data as unknown as MemoryRelation);
+    } catch (error: unknown) {
+      mapMemoryFailure("related", error);
+    }
+  }
+
+  /** 面板/行为层：按 importance 排序的 top 记忆（DB 端排序，LIMIT 有界）。 */
+  async topFacts(options: { limit: number; sources: string[]; scopeId: string; includeLegacy: boolean }): Promise<MemoryRecord[]> {
+    const db = await this.#db();
+    try {
+      const params: Record<string, unknown> = {
+        sid: this.storeId,
+        scope: options.scopeId,
+        canonical: CANONICAL_SCOPE_ID,
+        sources: options.sources,
+      };
+      const legacyClause = options.includeLegacy
+        ? ` OR sourceId NOT IN (SELECT VALUE sourceId FROM ${memoryPhysicalTable("memory_binding")} WHERE storeId = $sid)`
+        : "";
+      const sql =
+        `SELECT sourceId, data FROM ${memoryPhysicalTable("memory_trace")} ` +
+        `WHERE storeId = $sid AND data.kind = 'fact' AND data.supersededBy = NULL AND data.archivedAt = NULL ` +
+        `AND data.source IN $sources AND (` +
+        `sourceId IN (SELECT VALUE sourceId FROM ${memoryPhysicalTable("memory_binding")} WHERE storeId = $sid AND (data.scopeId = $scope OR data.scopeId = $canonical))` +
+        `${legacyClause}) ORDER BY data.importance DESC LIMIT ${Math.max(1, Math.min(options.limit, 200))};`;
+      const [rows] = await tracedQuery(
+        { op: "read", stage: "top-facts", storeId: this.storeId, table: memoryPhysicalTable("memory_trace"), action: "select", sql, params },
+        () => db.query(sql, params).requestTimeout(QUERY_TIMEOUT_MS).retry(RETRY_READ).collect(),
+        firstStatementRows,
+      );
+      if (!Array.isArray(rows)) return [];
+      return rows.map((row) => ({
+        table: "memory_trace" as const,
+        id: String((row as { sourceId: string }).sourceId),
+        data: (row as { data: Record<string, unknown> }).data,
+      }));
+    } catch (error: unknown) {
+      mapMemoryFailure("top-facts", error);
+    }
+  }
+
+  /** fact 总数（状态面板用；DB 端 COUNT，不上传行）。 */
+  async factCount(): Promise<number> {
+    const db = await this.#db();
+    try {
+      const params = { sid: this.storeId };
+      const sql = `SELECT count() FROM ${memoryPhysicalTable("memory_trace")} WHERE storeId = $sid AND data.kind = 'fact' AND data.supersededBy = NULL AND data.archivedAt = NULL GROUP ALL;`;
+      const [rows] = await tracedQuery(
+        { op: "read", stage: "fact-count", storeId: this.storeId, table: memoryPhysicalTable("memory_trace"), action: "select", sql, params },
+        () => db.query(sql, params).requestTimeout(QUERY_TIMEOUT_MS).retry(RETRY_READ).collect(),
+        firstStatementRows,
+      );
+      return Number((rows as Array<{ count: number }>)?.[0]?.count ?? 0);
+    } catch (error: unknown) {
+      mapMemoryFailure("fact-count", error);
+    }
+  }
+
+  /** 遗忘候选（轻字段投影，结果以时间为界，不上传向量/全文）。 */
+  async forgetCandidates(now: number, lookbackSec: number): Promise<Array<{ id: string; strength: number; stability: number; updatedAt: number; source: string }>> {
+    const db = await this.#db();
+    try {
+      const params = { sid: this.storeId, cutoff: now - lookbackSec };
+      const sql =
+        `SELECT sourceId, data.strength, data.stability, data.updatedAt, data.source FROM ${memoryPhysicalTable("memory_trace")} ` +
+        `WHERE storeId = $sid AND data.kind = 'fact' AND data.source != 'canonical' ` +
+        `AND data.archivedAt = NULL AND data.supersededBy = NULL AND data.updatedAt < $cutoff LIMIT 2000;`;
+      const [rows] = await tracedQuery(
+        { op: "read", stage: "forget-candidates", storeId: this.storeId, table: memoryPhysicalTable("memory_trace"), action: "select", sql, params },
+        () => db.query(sql, params).requestTimeout(QUERY_TIMEOUT_MS).retry(RETRY_READ).collect(),
+        firstStatementRows,
+      );
+      if (!Array.isArray(rows)) return [];
+      return rows.map((row) => {
+        const r = row as Record<string, unknown>;
+        const d = r["data"] as Record<string, unknown>;
+        return {
+          id: String(r["sourceId"]),
+          strength: Number(d["strength"] ?? 0),
+          stability: Number(d["stability"] ?? 30),
+          updatedAt: Number(d["updatedAt"] ?? 0),
+          source: String(d["source"] ?? ""),
+        };
+      });
+    } catch (error: unknown) {
+      mapMemoryFailure("forget-candidates", error);
+    }
+  }
+
+  /** 缺向量的 fact 批次（远程补算用；LIMIT 有界，不整表下载）。 */
+  async unembeddedBatch(limit: number): Promise<Array<{ id: string; text: string }>> {
+    const db = await this.#db();
+    try {
+      const params = { sid: this.storeId };
+      const sql =
+        `SELECT sourceId, data.text FROM ${memoryPhysicalTable("memory_trace")} ` +
+        `WHERE storeId = $sid AND data.kind = 'fact' AND data.archivedAt = NULL AND data.supersededBy = NULL ` +
+        `AND (data.embedding = NULL OR data.embeddingModel = NULL) LIMIT ${Math.max(1, Math.min(limit, 500))};`;
+      const [rows] = await tracedQuery(
+        { op: "read", stage: "unembedded", storeId: this.storeId, table: memoryPhysicalTable("memory_trace"), action: "select", sql, params },
+        () => db.query(sql, params).requestTimeout(QUERY_TIMEOUT_MS).retry(RETRY_READ).collect(),
+        firstStatementRows,
+      );
+      if (!Array.isArray(rows)) return [];
+      return rows.map((row) => {
+        const r = row as Record<string, unknown>;
+        const d = r["data"] as Record<string, unknown>;
+        return { id: String(r["sourceId"]), text: String(d["text"] ?? "") };
+      });
+    } catch (error: unknown) {
+      mapMemoryFailure("unembedded", error);
     }
   }
 

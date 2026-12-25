@@ -114,9 +114,10 @@ import {
   type LoadedPersona,
   type MemorySelection,
 } from "./prompt.ts";
+import { activeTopic } from "./chat-state.ts";
 import { rngFromEnv } from "./rng.ts";
 import { describeEnergy, energyAt } from "./state.ts";
-import type { Affect } from "./types.ts";
+import type { Affect, Fact } from "./types.ts";
 
 /**
  * 上下文窗口：她真正看得到的最近轮数（以 user 消息为界）。
@@ -549,6 +550,9 @@ export class Session {
       if (!this.viewInitPromise) await this.readyView();
       await this.memory.load();
       this.archived = await this.memory.applyForgetting(this.clock());
+      // ★ 视图初始化时记忆还没加载，窗口里的图片 caption 是占位——
+      //   记忆加载完成后重建窗口，把 caption 补回来。
+      this.messages = this.recentWindowFromChatlog();
     })();
     this.initialization = init;
     // 初始化失败不要永久缓存 rejected promise，允许后续请求在数据库恢复后重试。
@@ -616,7 +620,8 @@ export class Session {
     const options = { scopeId: this.memoryScopeId, includeLegacy: this.includeLegacyMemory };
     // ★ 视图初始化（readyView）不加载记忆：窗口里的图片标题找回依赖记忆图谱，
     //   没加载时跳过——发消息时 ready() 会加载，届时窗口重建即补齐。
-    if (!this.memory.isLoaded) {
+    //   测试替身没有 isLoaded（undefined）按"已加载"处理，保持旧行为。
+    if (this.memory.isLoaded === false) {
       return isSelf ? "（你发了一张图片）" : (this.contactLabel || "他") + "发了一张图片";
     }
     const imageId = this.memory.findImageByMessageId(message.id, options);
@@ -787,21 +792,22 @@ export class Session {
     };
   }
 
-  memorySummary(): Array<{
+  async memorySummary(): Promise<Array<{
     id: string;
     text: string;
     confidence: number;
     importance: number;
     source: string;
-  }> {
+  }>> {
     // ★ 切换像/轮询面板时记忆可能还没加载（readyView 不碰记忆）——返回空，
     //   等真正聊过一轮、记忆加载后再显示。绝不为看面板把整个图谱拉进内存。
-    if (!this.memory.isLoaded) return [];
+    if (this.memory.isLoaded === false) return [];
     // ★ 面板要能看到全部记忆（含浏览见闻），单独列出 source 便于区分
-    return this.memory.topByImportance(50, ["user", "inference", "browse"], {
+    const top = await this.memory.recallTop(50, ["user", "inference", "browse"], {
       scopeId: this.memoryScopeId,
       includeLegacy: this.includeLegacyMemory,
-    }).map((fact) => ({
+    });
+    return top.map((fact) => ({
       id: fact.id,
       text: fact.text,
       confidence: fact.confidence,
@@ -963,11 +969,26 @@ export class Session {
     if (plan.sources.length > 0) await this.memory.prepareRetrieval(memoryQuery, options);
     const memoryLimit = plan.createdFrom !== undefined || plan.createdTo !== undefined
       ? TIME_RANGE_MEMORY_LIMIT : 12;
+    // 测试替身可能没有远程召回方法：有就用（数据库下推），没有回退同步本地检索。
+    const memoryAny = this.memory as MemoryStore & {
+      retrieve?: (query: string, limit: number, now: Date, options: unknown) => Fact[];
+      associationsOf?: (ids: readonly string[], options: unknown) => unknown;
+      spread?: (ids: readonly string[], now: Date, options: unknown) => Fact[];
+    };
     const direct = plan.sources.length > 0
-      ? this.memory.retrieve(memoryQuery, memoryLimit, now, options) : [];
+      ? (typeof memoryAny.recallRetrieve === "function"
+        ? await memoryAny.recallRetrieve(memoryQuery, memoryLimit, now, options)
+        : memoryAny.retrieve?.(memoryQuery, memoryLimit, now, options) ?? [])
+      : [];
     const directIds = [...new Set(direct.map((fact) => fact.id))];
-    const hints = this.memory.associationsOf(direct.map((fact) => fact.id), options);
-    const related = this.memory.spread(direct.map((fact) => fact.id), now, options);
+    const hints: Map<string, Array<{ id: string; text: string; kind: string; strength: number; source?: string }>> =
+      typeof memoryAny.recallAssociations === "function"
+        ? await memoryAny.recallAssociations(direct.map((fact) => fact.id), options)
+        : (memoryAny.associationsOf?.(direct.map((fact) => fact.id), options)
+          ?? new Map()) as Map<string, Array<{ id: string; text: string; kind: string; strength: number; source?: string }>>;
+    const related = typeof memoryAny.recallSpread === "function"
+      ? await memoryAny.recallSpread(direct.map((fact) => fact.id), now, options)
+      : memoryAny.spread?.(direct.map((fact) => fact.id), now, options) ?? [];
     const associatedIds = [...new Set([
       ...direct.flatMap((fact) => (hints.get(fact.id) ?? []).map((hint) => hint.id)),
       ...related.map((fact) => fact.id),
@@ -1775,6 +1796,43 @@ export class Session {
     const topicQuery = activeTopicQuery(this.chatState);
     if (topicQuery && plan.sources.length > 0) await this.memory.prepareRetrieval(topicQuery, retrievalOptions);
 
+    // ★ 远程模式：召回全部下推数据库，这里异步算好注入 buildContextPrompt（保持其同步纯函数形态）。
+    let precomputed: {
+      facts: Fact[];
+      hints: Map<string, Array<{ id: string; text: string; kind: string; strength: number }>>;
+      related: Fact[];
+    } | undefined;
+    if (this.memory.isRemote) {
+      const now = this.clock();
+      const limit = plan.createdFrom !== undefined || plan.createdTo !== undefined
+        ? TIME_RANGE_MEMORY_LIMIT : 12;
+      let facts = plan.sources.length > 0
+        ? await this.memory.recallRetrieve(memoryQuery, limit, now, retrievalOptions) : [];
+      const seen = new Set(facts.map((fact) => fact.id));
+      if (topicQuery && plan.sources.length > 0) {
+        for (const fact of await this.memory.recallRetrieve(topicQuery, 4, now, retrievalOptions)) {
+          if (facts.length >= 18 || seen.has(fact.id)) continue;
+          seen.add(fact.id);
+          facts.push(fact);
+        }
+      }
+      const topic = activeTopic(this.chatState);
+      if (topic && topic.sourceMemoryIds.length > 0) {
+        const topicFacts = await this.memory.remoteTraceByIds([...topic.sourceMemoryIds].slice(0, 3), retrievalOptions);
+        for (const fact of topicFacts) {
+          if (facts.length >= 18 || seen.has(fact.id)) continue;
+          seen.add(fact.id);
+          facts.push(fact);
+        }
+      }
+      const hints = await this.memory.recallAssociations(facts.map((fact) => fact.id), retrievalOptions);
+      const related = await this.memory.recallSpread(
+        [...new Set([...facts.map((fact) => fact.id), ...(topic?.sourceMemoryIds ?? [])])],
+        now, retrievalOptions,
+      );
+      precomputed = { facts, hints, related };
+    }
+
     const memorySelection: MemorySelection = { directIds: [], associatedIds: [] };
     const promptContext = {
       persona: this.persona,
@@ -1791,6 +1849,7 @@ export class Session {
       memorySources: plan.sources,
       memoryLimit: plan.createdFrom !== undefined || plan.createdTo !== undefined
         ? TIME_RANGE_MEMORY_LIMIT : 12,
+      ...(precomputed ? { precomputed } : {}),
       now,
       ...(plan.createdFrom === undefined ? {} : { memoryCreatedFrom: plan.createdFrom }),
       ...(plan.createdTo === undefined ? {} : { memoryCreatedTo: plan.createdTo }),

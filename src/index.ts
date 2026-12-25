@@ -146,7 +146,7 @@ async function main(): Promise<void> {
       }
 
       if (input === "/memory") {
-        const facts = session.memorySummary();
+        const facts = await session.memorySummary();
         if (facts.length === 0) {
           stdout.write(`[${pronoun}还不记得什么。]\n`);
         } else {

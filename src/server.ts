@@ -2172,7 +2172,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       }
 
       // 联觉：她想起这张图时，顺带想起的相关事实
-      const links = (recallMemory.associationsOf([imageId], recallOptions).get(imageId) ?? [])
+      const links = ((await recallMemory.recallAssociations([imageId], recallOptions)).get(imageId) ?? [])
         .filter((l) => l.kind === "fact")
         .map((l) => ({ text: l.text, strength: Number(l.strength.toFixed(3)) }));
 
@@ -2356,7 +2356,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     json(res, 200, {
       persona: pid,
       state: s.stateSummary(),
-      memory: s.memorySummary(),
+      memory: await s.memorySummary(),
     });
     return;
   }
@@ -3454,7 +3454,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
         return;
       }
       const s = sessionFor(url.searchParams.get("persona") ?? currentAvatar.currentPersona, currentAvatar.id);
-      if (currentIdentity().role !== "host" && !s.memorySummary().some((fact) => fact.id === id)) {
+      if (currentIdentity().role !== "host" && !(await s.memorySummary()).some((fact) => fact.id === id)) {
         json(res, 404, { ok: false });
         return;
       }

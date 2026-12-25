@@ -388,6 +388,15 @@ export interface PromptContext {
   includeLegacyMemory?: boolean;
   /** 纯读组装的输出；不能在这里强化记忆。 */
   memorySelection?: MemorySelection;
+  /**
+   * 远程模式预计算好的召回结果（会话层异步下推数据库算好注入；
+   * buildContextPrompt 保持同步纯函数，嵌入式路径不传继续走内部同步检索）。
+   */
+  precomputed?: {
+    facts: Fact[];
+    hints: Map<string, Array<{ id: string; text: string; kind: string; strength: number; source?: string }>>;
+    related: Fact[];
+  };
   affect: Affect;
   /** 当前用户输入，用于检索 */
   query: string;
@@ -554,8 +563,10 @@ export function buildContextPrompt(context: PromptContext): string {
   const readOptions = { ...recallOptions, sources: allSources };
   // 组装只读候选；同一过滤域也传给关联查询，不能从邻居绕过来源/作用域限制。
   // 浏览见闻也走同一个池：不再单独分成“关于他的事 / 她在外面知道的事”。
-  let facts = allSources.length > 0
-    ? memory.retrieve(memoryQuery, context.memoryLimit ?? 12, now, readOptions) : [];
+  let facts = context.precomputed
+    ? context.precomputed.facts
+    : (allSources.length > 0
+      ? memory.retrieve(memoryQuery, context.memoryLimit ?? 12, now, readOptions) : []);
   // ★ 当前话题是第二个检索线索：当前这句话优先，话题带出来的补充在后面。
   const topic = context.chatState ? activeTopic(context.chatState) : null;
   const topicQuery = context.chatState ? activeTopicQuery(context.chatState) : "";
@@ -567,25 +578,27 @@ export function buildContextPrompt(context: PromptContext): string {
       facts.push(fact);
     }
   };
-  if (topicQuery && allSources.length > 0) addFacts(memory.retrieve(topicQuery, 4, now, readOptions), 18);
-  // 话题的 sourceMemoryIds 是它自己的来源；不靠语义相似也应该能被想起来
-  if (topic && topic.sourceMemoryIds.length > 0) {
-    addFacts(memory.getByIds(topic.sourceMemoryIds.slice(0, 3), readOptions), 18);
+  if (!context.precomputed) {
+    if (topicQuery && allSources.length > 0) addFacts(memory.retrieve(topicQuery, 4, now, readOptions), 18);
+    // 话题的 sourceMemoryIds 是它自己的来源；不靠语义相似也应该能被想起来
+    if (topic && topic.sourceMemoryIds.length > 0) {
+      addFacts(memory.getByIds(topic.sourceMemoryIds.slice(0, 3), readOptions), 18);
+    }
   }
   // ★ 主动搭话时打散顺序：列表顺序就是权重，固定顺序会让她每次都挑同一条说
   //   （实测 6 次里 4 次都在问同一个话题）
   if (context.proactive && facts.length > 1) {
     facts = [...facts].sort(() => Math.random() - 0.5);
   }
-  const conflicts = memory.detectConflicts(facts);
+  const conflicts = context.precomputed ? [] : memory.detectConflicts(facts);
   // 联觉：检索到的记忆（含图像行）各带哪几条"眼前闪过 / 顺带想起"
-  const hints = memory.associationsOf(facts.map((f) => f.id), readOptions);
+  const hints = context.precomputed ? context.precomputed.hints : memory.associationsOf(facts.map((f) => f.id), readOptions);
   // 语义扩散（1~2 跳，概率）：印象分越高越容易被带出来；话题来源也作为激活源
   const spreadSeeds = [...new Set([
     ...facts.map((fact) => fact.id),
     ...(topic?.sourceMemoryIds ?? []),
   ])];
-  const related = memory.spread(spreadSeeds, now, readOptions);
+  const related = context.precomputed ? context.precomputed.related : memory.spread(spreadSeeds, now, readOptions);
 
   const blocks: string[] = [
     nowLine(now),

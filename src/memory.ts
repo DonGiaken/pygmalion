@@ -27,7 +27,8 @@ import { createMemoryRepository } from "./memory/surreal.ts";
 import { logError, logWarn } from "./log.ts";
 import { traceEnabled, traceEvent } from "./llm.ts";
 import { MemoryConflictError, sameMemoryValue, type MemoryRepository, type MemoryRecord, type MemorySnapshot, type MemoryChange } from "./memory/repository.ts";
-import type { MemoryActivation, MemoryBinding, MemoryLink, MemoryTrace, MemoryWriteContext, RecallOptions } from "./memory/model.ts";
+import type { MemoryActivation, MemoryBinding, MemoryLink, MemoryRelation, MemoryTrace, MemoryWriteContext, RecallOptions } from "./memory/model.ts";
+import type { MemorySearchHit, MemorySearchInput } from "./memory/repository.ts";
 export type { MemoryWriteContext, RecallOptions } from "./memory/model.ts";
 
 export interface ChatMessageRecallHit {
@@ -268,6 +269,11 @@ export class MemoryStore {
   }
 
   /** 是否已完成 load()（会话视图路径用：没加载就绝不为展示触发重载）。 */
+  /** 远程模式（SurrealDB 仓库带图 SQL 操作）——不再全量下载图谱，图操作下推数据库。 */
+  get isRemote(): boolean {
+    return typeof (this.repository as unknown as { fetchTracesByIds?: unknown }).fetchTracesByIds === "function";
+  }
+
   get isLoaded(): boolean {
     return this.loaded;
   }
@@ -313,6 +319,14 @@ export class MemoryStore {
   }
 
   private async reload(): Promise<void> {
+    if (this.isRemote) {
+      // ★ 远程模式：reload 也只读 revision（对账跨会话变更），绝不下载全量图谱。
+      const revision = await this.repository.getRevision?.() ?? 0;
+      this.install({ revision, records: [] });
+      this.writeBlocked = false;
+      this.refreshRemoteFactCount();
+      return;
+    }
     const snapshot = await this.repository.load();
     // Legacy files are neither consulted nor migrated here. An empty authoritative
     // store can be rebuilt from chat evidence without reading/deleting old memory.
@@ -322,10 +336,51 @@ export class MemoryStore {
 
   async load(): Promise<void> {
     await this.serial(async () => {
+      if (this.isRemote) {
+        // ★ 远程模式不再全量下载图谱：只确认 revision 与可用性。
+        //   召回/关联/排序全部走数据库端 SQL（recall* 方法），本地图保持为空，
+        //   仅写路径按需注入个别 binding（seedBinding）。
+        const revision = await this.repository.getRevision?.() ?? 0;
+        this.install({ revision, records: [] });
+        this.writeBlocked = false;
+        mkdirSync(this.dir, { recursive: true });
+        this.refreshRemoteFactCount();
+        this.trackRemoteEmbedBackfill();
+        return;
+      }
       await this.reload();
       mkdirSync(this.dir, { recursive: true });
     });
-    this.reindexMissing();
+    if (!this.isRemote) this.reindexMissing();
+  }
+
+  /** 远程补算缺失向量（分页批次，后台链式；一次只补一批，不整库重嵌入）。 */
+  private remoteEmbedBusy = false;
+  private trackRemoteEmbedBackfill(): void {
+    if (this.remoteEmbedBusy) return;
+    this.remoteEmbedBusy = true;
+    this.embedChain = this.embedChain.then(async () => {
+      try {
+        const repo = this.repository as unknown as { unembeddedBatch(limit: number): Promise<Array<{ id: string; text: string }>> };
+        const batch = await repo.unembeddedBatch(EMBED_BATCH_LIMIT);
+        if (batch.length > 0) await this.embedIds(batch.map((row) => row.id));
+      } catch (error) {
+        if (!this.embeddingError) {
+          this.embeddingError = error;
+          logError("memory/embedChain", error);
+        }
+      } finally {
+        this.remoteEmbedBusy = false;
+      }
+    });
+  }
+
+  private cachedFactCount = -1;
+  private refreshRemoteFactCount(): void {
+    if (!this.isRemote) return;
+    const repo = this.repository as unknown as { factCount(): Promise<number> };
+    void repo.factCount().then((count) => { this.cachedFactCount = count; })
+      .catch((error: unknown) => { logWarn("memory/fact-count", error); });
   }
 
   /** Explicit cross-session/reconciliation boundary; never schedules embeddings or recall writes. */
@@ -493,7 +548,25 @@ export class MemoryStore {
   /** Exact deduplication only: similarity is a retrieval signal, not identity or truth. */
   async addFacts(inputs: readonly NewFactInput[], context?: MemoryWriteContext): Promise<{ added: number; merged: number }> {
     const args = structuredClone({ inputs, context });
-    return this.mutate((draft) => draft.addFactsDraft(args.inputs, args.context));
+    // 远程模式：本地图谱为空，去重匹配与既有 binding 从库里按条取（写入条数为上界）。
+    let remoteMatches: Map<string, { id: string; binding: MemoryBinding | null }> | undefined;
+    if (this.isRemote) {
+      const repo = this.repository as unknown as {
+        findFactByText(text: string, source: string): Promise<string | null>;
+        getBinding(sourceId: string): Promise<Record<string, unknown> | null>;
+      };
+      remoteMatches = new Map();
+      for (const input of args.inputs) {
+        const text = input.text.trim();
+        if (!text) continue;
+        const source = input.source ?? "user";
+        const id = await repo.findFactByText(text, source);
+        if (!id) continue;
+        const binding = await repo.getBinding(id);
+        remoteMatches.set(`${text}\u0000${source}`, { id, binding: binding as MemoryBinding | null });
+      }
+    }
+    return this.mutate((draft) => draft.addFactsDraft(args.inputs, args.context, remoteMatches));
   }
 
   /**
@@ -535,7 +608,8 @@ export class MemoryStore {
     });
   }
 
-  private addFactsDraft(inputs: readonly NewFactInput[], context?: MemoryWriteContext): { added: number; merged: number } {
+  private addFactsDraft(inputs: readonly NewFactInput[], context?: MemoryWriteContext,
+    remoteMatches?: Map<string, { id: string; binding: MemoryBinding | null }>): { added: number; merged: number } {
     if (context) this.graph.register(context);
     let added = 0;
     let merged = 0;
@@ -544,12 +618,20 @@ export class MemoryStore {
       const text = input.text.trim();
       if (!text) continue;
       const source = input.source ?? "user";
-      const match = this.rows.find((r) => r.kind === "fact" &&
-        r.text === text && r.source === source && this.sameIdentity(r.id, context) &&
-        ((!r.supersededBy && !r.archivedAt) ||
-          (context && this.graph.binding(r.id)?.evidenceIds.includes(context.evidence.id))));
+      const remoteMatch = remoteMatches?.get(`${text}\u0000${source}`);
+      const match = remoteMatch
+        ? remoteMatch
+        : this.rows.find((r) => r.kind === "fact" &&
+          r.text === text && r.source === source && this.sameIdentity(r.id, context) &&
+          ((!r.supersededBy && !r.archivedAt) ||
+            (context && this.graph.binding(r.id)?.evidenceIds.includes(context.evidence.id))));
       if (match) {
-        if (context) this.graph.bind(match.id, context);
+        if (context) {
+          if (remoteMatch?.binding && !this.graph.binding(remoteMatch.id)) {
+            this.graph.seedBinding(remoteMatch.id, remoteMatch.binding);
+          }
+          this.graph.bind(remoteMatch ? remoteMatch.id : (match as { id: string }).id, context);
+        }
         // Replays and paraphrases are not independent evidence. No confidence/time/strength inflation.
 
         merged++;
@@ -949,6 +1031,183 @@ export class MemoryStore {
     return left?.scopeId === right?.scopeId && left?.observerId === right?.observerId;
   }
 
+  // ─────────────────────────────── 远程召回（下推数据库，不下载全量图谱） ──
+
+  /** 把远程 trace 记录转成 Fact（与 rowToFact 同形）。 */
+  private remoteRecordToFact(record: { id: string; data: Record<string, unknown> }): Fact {
+    const d = record.data;
+    return {
+      id: record.id,
+      kind: (d["kind"] as Fact["kind"]) ?? "fact",
+      text: String(d["text"] ?? ""),
+      confidence: Number(d["confidence"] ?? 0),
+      importance: Number(d["importance"] ?? 0),
+      keywords: Array.isArray(d["keywords"]) ? d["keywords"].map(String) : [],
+      source: (d["source"] as "user" | "inference" | "browse") ?? "user",
+      createdAt: toIso(Number(d["createdAt"] ?? 0)),
+      updatedAt: toIso(Number(d["updatedAt"] ?? 0)),
+      validFrom: d["validFrom"] == null ? null : toIso(Number(d["validFrom"])),
+      validTo: d["validTo"] == null ? null : toIso(Number(d["validTo"])),
+      supersededBy: d["supersededBy"] == null ? undefined : String(d["supersededBy"]),
+      revision: Number(d["revision"] ?? 0),
+      strength: Number(d["strength"] ?? 0),
+      valence: typeof d["valence"] === "number" ? d["valence"] : null,
+      intensity: typeof d["intensity"] === "number" ? d["intensity"] : null,
+      accessCount: Number(d["accessCount"] ?? 0),
+      embeddingModel: d["embeddingModel"] == null ? null : String(d["embeddingModel"]),
+      stability: Number(d["stability"] ?? 30),
+      binding: undefined,
+    };
+  }
+
+  /** 远程按 id 取活跃事实（话题来源记忆用；id 数为上界）。 */
+  async remoteTraceByIds(ids: readonly string[], options: RecallOptions = {}): Promise<Fact[]> {
+    if (!this.isRemote) return Promise.resolve(this.getByIds(ids, options));
+    const repo = this.repository as unknown as {
+      fetchTracesByIds(ids: readonly string[], options: { scopeId: string; includeLegacy: boolean }): Promise<MemoryRecord[]>;
+    };
+    const records = await repo.fetchTracesByIds([...ids], {
+      scopeId: options.scopeId ?? "avatar", includeLegacy: options.includeLegacy === true,
+    });
+    return records
+      .filter((r) => r.data["kind"] === "fact" && r.data["supersededBy"] == null && r.data["archivedAt"] == null)
+      .map((r) => this.remoteRecordToFact({ id: r.id, data: r.data }));
+  }
+
+  /** 远程 KNN 检索（查询向量由本地 embedder 生成；结果集以 limit 为上界）。 */
+  async recallRetrieve(query: string, limit: number, now: Date, options: RecallOptions = {}): Promise<Fact[]> {
+    if (!this.isRemote) return Promise.resolve(this.retrieve(query, limit, now, options));
+    const queryText = query.trim();
+    if (limit <= 0 || (!queryText && !options.allowUncued)) return [];
+    const repo = this.repository as unknown as {
+      search?(input: MemorySearchInput): Promise<MemorySearchHit[]>;
+      fetchTracesByIds(ids: readonly string[], options: { scopeId: string; includeLegacy: boolean }): Promise<MemoryRecord[]>;
+    };
+    if (!repo.search || !repo.fetchTracesByIds) return [];
+    let queryVector: Float32Array | null = null;
+    if (queryText) {
+      try {
+        const vectors = await this.embedder.embed([queryText]);
+        queryVector = vectors.length > 0 ? vectors[0]! : null;
+      } catch (error) {
+        logWarn("memory/remote-recall-embed", error);
+        return [];
+      }
+    }
+    const scopeId = options.scopeId ?? (this.rows.length === 0 ? "avatar" : "");
+    const hits = await repo.search({
+      queryVector: queryVector ? Array.from(queryVector) : [],
+      dimension: queryVector?.length ?? 0,
+      model: this.embedder.model,
+      limit: Math.max(1, Math.min(limit, 100)),
+      kinds: ["fact", "image"],
+      sources: options.sources,
+      scopeId,
+      includeLegacy: options.includeLegacy === true,
+    });
+    if (hits.length === 0) return [];
+    const records = await repo.fetchTracesByIds(hits.map((hit) => hit.id), {
+      scopeId, includeLegacy: options.includeLegacy === true,
+    });
+    const byId = new Map(records.map((r) => [r.id, r]));
+    return hits.map((hit) => this.remoteRecordToFact({ id: hit.id, data: byId.get(hit.id)?.data ?? {} }))
+      .filter((fact) => fact.text !== "");
+  }
+
+  /** 远程一跳联想（同 associationsOf 形状）。 */
+  async recallAssociations(ids: readonly string[], options: RecallOptions = {}):
+    Promise<Map<string, Array<{ id: string; text: string; kind: string; strength: number; binding?: MemoryBinding; source?: string; validFrom?: string | null; validTo?: string | null }>>> {
+    if (!this.isRemote) return Promise.resolve(this.associationsOf(ids, options));
+    const repo = this.repository as unknown as {
+      relatedIds(ids: readonly string[], options: { scopeId: string; includeLegacy: boolean }): Promise<MemoryRelation[]>;
+      fetchTracesByIds(ids: readonly string[], options: { scopeId: string; includeLegacy: boolean }): Promise<MemoryRecord[]>;
+    };
+    const out = new Map<string, Array<{ id: string; text: string; kind: string; strength: number; binding?: MemoryBinding; source?: string; validFrom?: string | null; validTo?: string | null }>>();
+    if (ids.length === 0) return out;
+    const scopeId = options.scopeId ?? "avatar";
+    const relations = await repo.relatedIds([...new Set(ids)], { scopeId, includeLegacy: options.includeLegacy === true });
+    const neighborIds = new Set<string>();
+    for (const rel of relations) {
+      neighborIds.add(rel.from);
+      neighborIds.add(rel.to);
+    }
+    neighborIds.forEach((id) => { if ((ids as string[]).includes(id)) neighborIds.delete(id); });
+    if (neighborIds.size === 0) return out;
+    const records = await repo.fetchTracesByIds([...neighborIds], { scopeId, includeLegacy: options.includeLegacy === true });
+    const byId = new Map(records.map((r) => [r.id, r]));
+    const weightOf = new Map<string, number>();
+    for (const rel of relations) {
+      const other = rel.from === rel.to ? null : (rel.from === rel.to ? null : (ids as string[]).includes(rel.from) ? rel.to : rel.from);
+      if (other == null) continue;
+      const prev = weightOf.get(other) ?? 0;
+      weightOf.set(other, Math.max(prev, rel.weight));
+    }
+    for (const id of [...new Set(ids)] as string[]) {
+      const list: Array<{ id: string; text: string; kind: string; strength: number; binding?: MemoryBinding; source?: string; validFrom?: string | null; validTo?: string | null }> = [];
+      for (const [other, weight] of weightOf) {
+        const record = byId.get(other);
+        if (!record) continue;
+        const d = record.data;
+        if (d["kind"] !== "fact" && d["kind"] !== "image") continue;
+        list.push({
+          id: other, text: String(d["text"] ?? ""), kind: String(d["kind"] ?? "fact"),
+          strength: weight,
+          source: typeof d["source"] === "string" ? d["source"] : undefined,
+          validFrom: d["validFrom"] == null ? null : toIso(Number(d["validFrom"])),
+          validTo: d["validTo"] == null ? null : toIso(Number(d["validTo"])),
+        });
+      }
+      if (list.length) out.set(id, list);
+    }
+    return out;
+  }
+
+  /** 远程两跳扩散（同 spread 形状：返回 Fact[]）。 */
+  async recallSpread(ids: readonly string[], now: Date, options: RecallOptions & { limit?: number } = {}): Promise<Fact[]> {
+    if (!this.isRemote) return Promise.resolve(this.spread(ids, now, options));
+    const repo = this.repository as unknown as {
+      relatedIds(ids: readonly string[], options: { scopeId: string; includeLegacy: boolean }): Promise<MemoryRelation[]>;
+      fetchTracesByIds(ids: readonly string[], options: { scopeId: string; includeLegacy: boolean }): Promise<MemoryRecord[]>;
+    };
+    const scopeId = options.scopeId ?? "avatar";
+    const includeLegacy = options.includeLegacy === true;
+    const first = await repo.relatedIds([...new Set(ids)], { scopeId, includeLegacy });
+    const mid = new Set<string>();
+    for (const rel of first) { mid.add(rel.from); mid.add(rel.to); }
+    (ids as string[]).forEach((id) => mid.delete(id));
+    if (mid.size === 0) return [];
+    const second = await repo.relatedIds([...mid], { scopeId, includeLegacy });
+    const candidates = new Set<string>();
+    for (const rel of second) {
+      if (!mid.has(rel.from)) candidates.add(rel.from);
+      if (!mid.has(rel.to)) candidates.add(rel.to);
+    }
+    (ids as string[]).forEach((id) => candidates.delete(id));
+    mid.forEach((id) => candidates.delete(id));
+    if (candidates.size === 0) return [];
+    const records = await repo.fetchTracesByIds([...candidates], { scopeId, includeLegacy });
+    const limit = options.limit ?? 24;
+    return records
+      .filter((r) => r.data["kind"] === "fact" && r.data["supersededBy"] == null && r.data["archivedAt"] == null)
+      .map((r) => this.remoteRecordToFact({ id: r.id, data: r.data }))
+      .slice(0, limit);
+  }
+
+  /** 远程 top 记忆（DB 端排序）。 */
+  async recallTop(limit: number, sources: readonly string[] = ["user", "inference"], options: RecallOptions = {}): Promise<Fact[]> {
+    if (!this.isRemote) return Promise.resolve(this.topByImportance(limit, sources, options));
+    const repo = this.repository as unknown as {
+      topFacts(options: { limit: number; sources: string[]; scopeId: string; includeLegacy: boolean }): Promise<MemoryRecord[]>;
+    };
+    const records = await repo.topFacts({
+      limit, sources: [...sources], scopeId: options.scopeId ?? "avatar", includeLegacy: options.includeLegacy === true,
+    });
+    return records.map((r) => this.remoteRecordToFact({ id: r.id, data: r.data }));
+  }
+
+  // ────────────────────────────────────────────────────────────────────────
+
+  /** 联觉链接总数（诊断/测试用） */
   /** 联觉链接总数（诊断/测试用） */
   get linkCount(): number {
     return this.linkRows.length;
@@ -1705,6 +1964,38 @@ export class MemoryStore {
   async applyForgetting(now: Date): Promise<number> {
     const stamp = now.getTime() / 1000;
     if (!Number.isFinite(stamp)) throw new Error("Invalid forgetting time");
+    if (this.isRemote) {
+      // 远程：只拉轻字段候选（时间有界），逐条算衰减，归档的用完整数据 commit（每批 64）。
+      const repo = this.repository as unknown as {
+        forgetCandidates(now: number, lookbackSec: number): Promise<Array<{ id: string; strength: number; stability: number; updatedAt: number; source: string }>>;
+        fetchTracesByIds(ids: readonly string[], options: { scopeId: string; includeLegacy: boolean }): Promise<MemoryRecord[]>;
+      };
+      const candidates = await repo.forgetCandidates(stamp, 86400);
+      const toArchive: string[] = [];
+      for (const c of candidates) {
+        const anchorSec = c.updatedAt;
+        const days = Math.max(0, (stamp - anchorSec) / 86400);
+        const effective = Math.max(0, Math.min(1, c.strength * Math.pow(2, -days / (c.stability || 30))));
+        if (effective < 0.02) toArchive.push(c.id);
+      }
+      let archived = 0;
+      for (let i = 0; i < toArchive.length; i += 64) {
+        const batch = toArchive.slice(i, i + 64);
+        const records = await repo.fetchTracesByIds(batch, { scopeId: "avatar", includeLegacy: true });
+        const revision = await this.repository.getRevision?.() ?? 0;
+        await this.repository.commit?.({
+          expectedRevision: revision,
+          operationId: `forget:${randomUUID()}`,
+          changes: records.map((r) => ({
+            table: "memory_trace" as const,
+            id: r.id,
+            data: { ...(r.data as Record<string, unknown>), archivedAt: stamp },
+          })),
+        });
+        archived += batch.length;
+      }
+      return archived;
+    }
     // 每次只归档一小批：历史上全量聊天重建后可能有大量旧消息同时过期，
     // 一次 commit 会带着每条记录的完整向量，容易超过 SurrealDB 单次 RPC 请求体上限，
     // 导致启动即失败并反复重启。分批后单次提交有界，失败的只是这一小批。
@@ -1732,6 +2023,7 @@ export class MemoryStore {
   }
 
   get factCount(): number {
+    if (this.isRemote) return Math.max(0, this.cachedFactCount);
     return this.rows.filter(
       (row) => row.kind === "fact" && !row.supersededBy && !row.archivedAt,
     ).length;

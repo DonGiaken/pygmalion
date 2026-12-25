@@ -114,6 +114,16 @@ export class MemoryGraph {
     });
   }
 
+  /** 远程模式下把库里的既有 binding 注入本地图，后续 bind() 在其上合并证据。 */
+  seedBinding(id: string, binding: MemoryBinding): void {
+    if (this.bindings.has(id)) return;
+    this.bindings.set(id, {
+      ...binding,
+      subjectIds: [...binding.subjectIds].sort(),
+      evidenceIds: [...binding.evidenceIds],
+    });
+  }
+
   bind(id: string, context: MemoryWriteContext): MemoryBinding {
     const previous = this.bindings.get(id);
     const e = context.evidence;
