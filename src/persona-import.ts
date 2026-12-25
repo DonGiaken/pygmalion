@@ -1,11 +1,12 @@
 /**
- * persona import —— 人格协议 bundle 导入器（v1：seed 目录形态）。
+ * persona import —— 人格协议 bundle 导入器（seed；目录形态 + 加密 .persona.tgz）。
  *
- * 协议依据：persona-protocol/docs/persona-protocol.md v0.2。
+ * 协议依据：persona-protocol/docs/persona-protocol.md v0.2（含 §7.1 加密包格式）。
  *
  * 边界（明确拒绝，不静默降级）：
  *  - v1 只导入 seed（出厂人格）；snapshot（活人快照）导入未实现，明确报错；
- *  - v1 只接受目录形态；.persona.tgz（含加密包）导入未实现，明确报错；
+ *  - 接受目录形态与加密 .persona.tgz（AES-256-GCM，口令 --password 或
+ *    PERSONA_PASSPHRASE）；口令错误明确报错；
  *  - 拒绝覆盖：注册表已有该人格、人格目录已存在、或远端记忆 owner 非空 → 整体拒绝
  *    （"人格不换" —— 重新导入等于换人）；
  *  - 全部校验在写库前完成；记忆提交失败做尽力清理并回滚本地文件，保证可重试。
@@ -16,8 +17,10 @@
  *  - source = "canonical" 的事实由 yanshi 等管道写好人称主语，渲染层不需补主语；
  *  - 文字行向量缺省为空，由现有 reindexMissing 分批补算（逐批自动可用）。
  */
-import { createHash, randomUUID } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID, scryptSync } from "node:crypto";
+import { execFileSync } from "node:child_process";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join, relative, sep } from "node:path";
 import { logError, logWarn } from "./log.ts";
 import { personaDir, personaMemoryDir } from "./paths.ts";
@@ -29,9 +32,75 @@ import {
 
 export const SUPPORTED_PROTOCOL_VERSION = "0.2.0";
 
+// ---------------------------------------------------------------- 加密包（协议 §7.1）
+
+const SCRYPT_N = 2 ** 15;
+const SCRYPT_R = 8;
+const SCRYPT_P = 1;
+const KEY_LEN = 32;
+const SALT_LEN = 16;
+const NONCE_LEN = 12;
+const TAG_LEN = 16;
+
+function deriveKey(passphrase: string, salt: Buffer): Buffer {
+  // 128×N×r = 32MiB 正好顶到 Node 默认 maxmem，显式放宽到 64MiB。
+  return scryptSync(passphrase, salt, KEY_LEN, { N: SCRYPT_N, r: SCRYPT_R, p: SCRYPT_P, maxmem: 64 * 1024 * 1024 });
+}
+
+/** 目录 → 加密 tgz（tar.gz 内容为该目录下文件，不含顶层目录名）。宿主导出/未来 snapshot 用。 */
+export function packPersonaBundle(bundleDir: string, outPath: string, passphrase: string): string {
+  if (!existsSync(bundleDir) || !lstatSync(bundleDir).isDirectory()) {
+    throw new Error(`bundle 目录不存在：${bundleDir}`);
+  }
+  const tmpTar = `${outPath}.tmp-${process.pid}.tar`;
+  try {
+    execFileSync("tar", ["-czf", tmpTar, "-C", bundleDir, "."], { stdio: "pipe" });
+    const plain = readFileSync(tmpTar);
+    const salt = randomBytes(SALT_LEN);
+    const nonce = randomBytes(NONCE_LEN);
+    const cipher = createCipheriv("aes-256-gcm", deriveKey(passphrase, salt), nonce);
+    const ciphertext = Buffer.concat([cipher.update(plain), cipher.final()]);
+    const tag = cipher.getAuthTag();
+    writeFileSync(outPath, Buffer.concat([salt, nonce, ciphertext, tag]));
+    return outPath;
+  } finally {
+    if (existsSync(tmpTar)) rmSync(tmpTar, { force: true });
+  }
+}
+
+/** 加密 tgz → 临时目录。口令错误抛错（GCM tag 校验失败），不留半成品。 */
+export function unpackPersonaBundle(tgzPath: string, passphrase: string): string {
+  if (!existsSync(tgzPath) || !lstatSync(tgzPath).isFile()) {
+    throw new Error(`找不到包文件：${tgzPath}`);
+  }
+  const envelope = readFileSync(tgzPath);
+  if (envelope.length < SALT_LEN + NONCE_LEN + TAG_LEN) {
+    throw new Error("包文件损坏：长度小于加密信封最小值");
+  }
+  const salt = envelope.subarray(0, SALT_LEN);
+  const nonce = envelope.subarray(SALT_LEN, SALT_LEN + NONCE_LEN);
+  const ctAndTag = envelope.subarray(SALT_LEN + NONCE_LEN);
+  const ciphertext = ctAndTag.subarray(0, ctAndTag.length - TAG_LEN);
+  const tag = ctAndTag.subarray(ctAndTag.length - TAG_LEN);
+  const decipher = createDecipheriv("aes-256-gcm", deriveKey(passphrase, salt), nonce);
+  decipher.setAuthTag(tag);
+  const plain = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+  const dest = mkdtempSync(join(tmpdir(), "persona-unpack-"));
+  const tmpTar = join(dest, "bundle.tar");
+  try {
+    writeFileSync(tmpTar, plain);
+    execFileSync("tar", ["-xzf", tmpTar, "-C", dest], { stdio: "pipe" });
+  } finally {
+    if (existsSync(tmpTar)) rmSync(tmpTar, { force: true });
+  }
+  return dest;
+}
+
 export interface ImportOptions {
   /** 实际写入；false = 只出计划与校验（dry-run） */
   yes: boolean;
+  /** 加密 .persona.tgz 的口令（或 PERSONA_PASSPHRASE 环境变量） */
+  password?: string;
 }
 
 export interface ImportResult {
@@ -311,6 +380,34 @@ export async function importBundle(bundleDir: string, options: ImportOptions): P
   const ctx = new ImportContext();
   const yes = options.yes === true;
 
+  // ── 加密包：.persona.tgz → 解包到临时目录（口令错误/文件损坏明确报错）
+  let resolvedDir = bundleDir;
+  let unpackTemp: string | null = null;
+  if (bundleDir.toLowerCase().endsWith(".tgz")) {
+    const passphrase = options.password?.trim() || process.env["PERSONA_PASSPHRASE"]?.trim();
+    if (!passphrase) {
+      ctx.fail("加密包需要口令：--password=… 或 PERSONA_PASSPHRASE 环境变量");
+      return finish(ctx, "", "", "", 0);
+    }
+    try {
+      unpackTemp = unpackPersonaBundle(bundleDir, passphrase);
+      resolvedDir = unpackTemp;
+    } catch (error) {
+      logError("persona-import/unpack", error);
+      ctx.fail(`解包失败（口令错误或文件损坏）：${(error as Error).message}`);
+      return finish(ctx, "", "", "", 0);
+    }
+  }
+
+  try {
+    return await importDirectory(resolvedDir, yes, ctx);
+  } finally {
+    if (unpackTemp) rmSync(unpackTemp, { recursive: true, force: true });
+  }
+}
+
+/** 目录形态的导入主体（tgz 解包后也走这里）。 */
+async function importDirectory(bundleDir: string, yes: boolean, ctx: ImportContext): Promise<ImportResult> {
   if (!existsSync(bundleDir) || !statSync(bundleDir).isDirectory()) {
     ctx.fail(`bundle 目录不存在：${bundleDir}`);
     return finish(ctx, "", "", "", 0);

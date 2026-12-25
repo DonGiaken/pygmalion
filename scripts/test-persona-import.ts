@@ -11,7 +11,7 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { importBundle } from "../src/persona-import.ts";
+import { importBundle, packPersonaBundle } from "../src/persona-import.ts";
 import { personaDir, personaMemoryDir, personasRoot } from "../src/paths.ts";
 import { getPersonaRecord, syncAllFromDisk } from "../src/registry.ts";
 import { memoryIdentity, CANONICAL_SCOPE_ID } from "../src/memory/repository.ts";
@@ -297,6 +297,36 @@ console.log("\n── embeddings sidecar ──");
     ok("sidecar 指向不存在 trace 拒绝");
   } else {
     bad("sidecar 非法 id 拒绝", JSON.stringify(result.errors));
+  }
+}
+
+console.log("\n── 加密包（.persona.tgz）──");
+{
+  const dir = temporaryDir("imp-tgz-${UID}-");
+  makeBundle(dir, { id: `imp-tgz-${UID}` });
+  const tgz = join(dir, `imp-tgz-${UID}.persona.tgz`);
+  packPersonaBundle(dir, tgz, "测试口令");
+
+  const imported = await importBundle(tgz, { yes: true, password: "测试口令" });
+  const reg = getPersonaRecord(`imp-tgz-${UID}`);
+  if (imported.ok && reg?.kind === "character") {
+    ok("加密包导入成功（解包 → 校验 → 落库）");
+  } else {
+    bad("加密包导入成功", JSON.stringify({ ok: imported.ok, kind: reg?.kind, errors: imported.errors }));
+  }
+
+  const wrong = await importBundle(tgz, { yes: true, password: "错误口令" });
+  if (!wrong.ok && wrong.errors.some((e) => e.includes("解包失败"))) {
+    ok("错误口令明确拒绝");
+  } else {
+    bad("错误口令明确拒绝", JSON.stringify(wrong.errors));
+  }
+
+  const missing = await importBundle(tgz, { yes: true });
+  if (!missing.ok && missing.errors.some((e) => e.includes("口令"))) {
+    ok("缺口令明确报错");
+  } else {
+    bad("缺口令明确报错", JSON.stringify(missing.errors));
   }
 }
 

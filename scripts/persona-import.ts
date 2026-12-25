@@ -4,8 +4,9 @@
  * 用法：
  *   pnpm persona import <bundle-dir>            # dry-run：校验 + 计划，不写任何东西
  *   pnpm persona import <bundle-dir> --yes      # 真跑
+ *   pnpm persona import <file.persona.tgz> --password=… --yes   # 加密包（协议 §7.1）
  *
- * v1 边界：只支持 seed 的目录形态；snapshot / .tgz / 加密包会明确拒绝。
+ * 边界：只支持 seed；snapshot 明确拒绝。口令也可用 PERSONA_PASSPHRASE 环境变量。
  * 见 src/persona-import.ts 与 persona-protocol 仓的协议 v0.2。
  */
 import { importBundle } from "../src/persona-import.ts";
@@ -14,14 +15,15 @@ async function main(): Promise<void> {
   const args = process.argv.slice(2);
   const sub = args[0];
   if (sub !== "import" || !args[1]) {
-    console.error("用法: pnpm persona import <bundle-dir> [--yes]");
+    console.error("用法: pnpm persona import <bundle-dir|file.persona.tgz> [--yes] [--password=…]");
     process.exitCode = 2;
     return;
   }
-  const bundleDir = args[1];
+  const bundleArg = args[1];
   const yes = args.includes("--yes");
+  const passwordArg = args.find((a) => a.startsWith("--password="))?.slice("--password=".length);
 
-  const result = await importBundle(bundleDir, { yes });
+  const result = await importBundle(bundleArg, { yes, password: passwordArg });
 
   if (result.plan.length > 0) {
     console.log(yes ? "\n执行内容：" : "\n计划（dry-run）：");
