@@ -49,11 +49,11 @@ function isTransientConnectionError(error: unknown): boolean {
   return name === "ConnectionUnavailableError" || name === "TimeoutError" || name === "HttpConnectionError";
 }
 
-/** 官方重试参数：最多补发 2 次，250ms 起指数退避（250ms / 1000ms）。 */
+/** 官方重试参数：最多补发 3 次，250ms 起指数退避（250ms / 1000ms / 4000ms）。 */
 const RETRY_TRANSIENT = {
-  attempts: 3,
+  attempts: 4,
   retryDelay: 250,
-  retryDelayMax: 2000,
+  retryDelayMax: 4000,
   retryDelayMultiplier: 4,
   retryable: isTransientConnectionError,
 } as const;
@@ -128,6 +128,19 @@ function firstStatementRows(value: unknown): number | undefined {
   if (!Array.isArray(value) || value.length === 0) return undefined;
   const first: unknown = value[0];
   return Array.isArray(first) ? first.length : undefined;
+}
+
+/** Count rows in the LAST statement result (searches are prefixed by LET statements). */
+function lastStatementRows(value: unknown): number | undefined {
+  if (!Array.isArray(value) || value.length === 0) return undefined;
+  const last: unknown = value[value.length - 1];
+  return Array.isArray(last) ? last.length : undefined;
+}
+
+/** The rows of the last statement result; used by searches whose SQL starts with LET preludes. */
+function lastStatementResult(value: unknown): unknown {
+  if (!Array.isArray(value) || value.length === 0) return undefined;
+  return value[value.length - 1];
 }
 
 function resultHits(value: unknown): MemorySearchHit[] {
@@ -470,17 +483,25 @@ export class SurrealMemoryRepository implements MemoryRepository {
       timeClause += " AND data.createdAt < $to";
     }
     let scopeClause = "";
+    let scopePrelude = "";
     if (input.scopeId) {
       params["scope"] = input.scopeId;
       params["canonical"] = CANONICAL_SCOPE_ID;
       const binding = memoryPhysicalTable("memory_binding");
       // ★ canonical scope（人格协议出厂记忆）对该人格所有会话可见。
+      // ★ 绑定集合用 LET 预计算一次，再 IN $数组 —— 子查询嵌在 WHERE 里会被
+      //   逐候选行重算：本地实测 300 候选 × 2 子查询 ≈ 2.3s（去掉后 0.25s），
+      //   服务器数据量更大时检索被拖到 7s+，触发连接中断（fetch failed）。
+      scopePrelude = `LET $visible = (SELECT VALUE sourceId FROM ${binding} WHERE storeId = $sid AND (data.scopeId = $scope OR data.scopeId = $canonical));`;
       scopeClause = input.includeLegacy
-        ? `AND (sourceId IN (SELECT VALUE sourceId FROM ${binding} WHERE storeId = $sid AND (data.scopeId = $scope OR data.scopeId = $canonical))
-              OR sourceId NOT IN (SELECT VALUE sourceId FROM ${binding} WHERE storeId = $sid))`
-        : `AND sourceId IN (SELECT VALUE sourceId FROM ${binding} WHERE storeId = $sid AND (data.scopeId = $scope OR data.scopeId = $canonical))`;
+        ? `AND (sourceId IN $visible OR sourceId NOT IN $allBound)`
+        : `AND sourceId IN $visible`;
+      if (input.includeLegacy) {
+        scopePrelude += ` LET $allBound = (SELECT VALUE sourceId FROM ${binding} WHERE storeId = $sid);`;
+      }
     }
     const sql = `
+      ${scopePrelude}
       SELECT sourceId, vector::distance::knn() AS distance
       FROM ${memoryPhysicalTable("memory_trace")}
       WHERE storeId = $sid
@@ -498,12 +519,12 @@ export class SurrealMemoryRepository implements MemoryRepository {
     `;
     try {
       const db = await this.#db();
-      const [rows] = await tracedQuery(
+      const results = await tracedQuery(
         { op: "read", stage: "search", storeId: this.storeId, table: memoryPhysicalTable("memory_trace"), action: "select", sql, params },
         () => db.query(sql, params).requestTimeout(QUERY_TIMEOUT_MS).retry(RETRY_TRANSIENT).collect(),
-        firstStatementRows,
+        lastStatementRows,
       );
-      return resultHits(rows);
+      return resultHits(lastStatementResult(results));
     } catch (error: unknown) {
       mapMemoryFailure("search", error);
     }
@@ -535,6 +556,7 @@ export class SurrealMemoryRepository implements MemoryRepository {
     }
     const binding = memoryPhysicalTable("memory_binding");
     const sql = `
+      LET $visible = (SELECT VALUE sourceId FROM ${binding} WHERE storeId = $sid AND data.scopeId = $scope);
       SELECT sourceId, vector::distance::knn() AS distance
       FROM ${memoryPhysicalTable("memory_trace")}
       WHERE storeId = $sid
@@ -543,7 +565,7 @@ export class SurrealMemoryRepository implements MemoryRepository {
         AND data.meta != NULL
         AND data.embeddingModel = $model
         AND array::len(data.embedding) = $dim
-        AND sourceId IN (SELECT VALUE sourceId FROM ${binding} WHERE storeId = $sid AND data.scopeId = $scope)
+        AND sourceId IN $visible
         ${beforeClause}
         ${timeClause}
       ORDER BY distance ASC
@@ -551,12 +573,12 @@ export class SurrealMemoryRepository implements MemoryRepository {
     `;
     try {
       const db = await this.#db();
-      const [rows] = await tracedQuery(
+      const results = await tracedQuery(
         { op: "read", stage: "search-messages", storeId: this.storeId, table: memoryPhysicalTable("memory_trace"), action: "select", sql, params },
         () => db.query(sql, params).requestTimeout(QUERY_TIMEOUT_MS).retry(RETRY_TRANSIENT).collect(),
-        firstStatementRows,
+        lastStatementRows,
       );
-      return resultHits(rows);
+      return resultHits(lastStatementResult(results));
     } catch (error: unknown) {
       mapMemoryFailure("search-messages", error);
     }
