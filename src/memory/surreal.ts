@@ -38,6 +38,26 @@ const MEMORY_VECTOR_INDEX = "trace_embedding_hnsw";
 const MEMORY_SEARCH_EF = 100;
 export type SurrealMemoryErrorCode = "configuration" | "record" | "conflict" | "unavailable" | "schema" | "transport" | "timeout" | "http" | "protocol" | "statement" | "auth";
 
+/**
+ * 瞬态连接故障——用 SDK 官方 `.retry()` 机制自动重放，而不是自造重试循环。
+ * 覆盖 2026-12-25 服务器上出现的 `TypeError: fetch failed`（HTTP 连接中途断掉）
+ * 与客户端超时：这类错误再来一次通常就成功，重放只适用于幂等请求。
+ */
+function isTransientConnectionError(error: unknown): boolean {
+  if (error instanceof TypeError && /fetch failed/i.test(error.message)) return true;
+  const name = error instanceof Error ? error.name : "";
+  return name === "ConnectionUnavailableError" || name === "TimeoutError" || name === "HttpConnectionError";
+}
+
+/** 官方重试参数：最多补发 2 次，250ms 起指数退避（250ms / 1000ms）。 */
+const RETRY_TRANSIENT = {
+  attempts: 3,
+  retryDelay: 250,
+  retryDelayMax: 2000,
+  retryDelayMultiplier: 4,
+  retryable: isTransientConnectionError,
+} as const;
+
 export class SurrealMemoryError extends Error {
   readonly code: SurrealMemoryErrorCode;
   constructor(code: SurrealMemoryErrorCode, message: string) { super(message); this.name = "SurrealMemoryError"; this.code = code; }
@@ -173,7 +193,7 @@ async function loadSnapshot(db: Surreal, storeId: string): Promise<MemorySnapsho
   const ownerParams = { sid: storeId };
   const [owners] = await tracedQuery(
     { op: "read", stage: "load", storeId, table: `${MEMORY_PREFIX}owner`, action: "select", sql: ownerSql, params: ownerParams },
-    () => db.query(ownerSql, ownerParams).requestTimeout(QUERY_TIMEOUT_MS).collect(),
+    () => db.query(ownerSql, ownerParams).requestTimeout(QUERY_TIMEOUT_MS).retry(RETRY_TRANSIENT).collect(),
     firstStatementRows,
   );
   const owner = Array.isArray(owners) ? (owners[0] as { data?: unknown } | undefined) : undefined;
@@ -184,7 +204,7 @@ async function loadSnapshot(db: Surreal, storeId: string): Promise<MemorySnapsho
     const params = { sid: storeId };
     const [rows] = await tracedQuery(
       { op: "read", stage: "load", storeId, table: memoryPhysicalTable(table), action: "select", sql, params },
-      () => db.query(sql, params).requestTimeout(QUERY_TIMEOUT_MS).collect(),
+      () => db.query(sql, params).requestTimeout(QUERY_TIMEOUT_MS).retry(RETRY_TRANSIENT).collect(),
       firstStatementRows,
     );
     if (!Array.isArray(rows)) continue;
@@ -217,7 +237,7 @@ async function commitChanges(db: Surreal, storeId: string, input: MemoryCommit):
       const params = { sid: storeId, id: change.id };
       await tracedQuery(
         { op: "write", stage: "commit", storeId, table, sourceId: change.id, action: "delete", index, total, sql, params },
-        () => db.query(sql, params).requestTimeout(QUERY_TIMEOUT_MS).collect(),
+        () => db.query(sql, params).requestTimeout(QUERY_TIMEOUT_MS).retry(RETRY_TRANSIENT).collect(),
       );
     } else {
       const textPreview = isObject(change.data) && typeof change.data["text"] === "string"
@@ -228,7 +248,7 @@ async function commitChanges(db: Surreal, storeId: string, input: MemoryCommit):
       await tracedQuery(
         { op: "write", stage: "commit", storeId, table, sourceId: change.id, action: "upsert", index, total, sql, params,
           ...(textPreview === undefined ? {} : { textPreview }) },
-        () => db.query(sql, params).requestTimeout(QUERY_TIMEOUT_MS).collect(),
+        () => db.query(sql, params).requestTimeout(QUERY_TIMEOUT_MS).retry(RETRY_TRANSIENT).collect(),
       );
     }
   }
@@ -236,7 +256,7 @@ async function commitChanges(db: Surreal, storeId: string, input: MemoryCommit):
   const ownerParams = { sid: storeId, rev: input.expectedRevision + 1 };
   await tracedQuery(
     { op: "write", stage: "commit", storeId, table: `${MEMORY_PREFIX}owner`, action: "upsert", index: total, total, revision: input.expectedRevision + 1, sql: ownerSql, params: ownerParams },
-    () => db.query(ownerSql, ownerParams).requestTimeout(QUERY_TIMEOUT_MS).collect(),
+    () => db.query(ownerSql, ownerParams).requestTimeout(QUERY_TIMEOUT_MS).retry(RETRY_TRANSIENT).collect(),
   );
   return input.expectedRevision + 1;
 }
@@ -267,14 +287,14 @@ async function commitBulkChanges(db: Surreal, storeId: string, input: MemoryComm
         op: "write", stage: "commit-bulk", storeId, table: "bulk", action: "upsert",
         index: start, total, sql: `${statements[0] ?? ""}\n…（本批 ${statements.length} 条语句）`, params,
       },
-      () => db.query(sql, { sid: storeId, ...params }).requestTimeout(QUERY_TIMEOUT_MS).collect(),
+      () => db.query(sql, { sid: storeId, ...params }).requestTimeout(QUERY_TIMEOUT_MS).retry(RETRY_TRANSIENT).collect(),
     );
   }
   const ownerSql = `UPSERT ${MEMORY_PREFIX}owner CONTENT { storeId: $sid, data: { revision: $rev } } WHERE storeId = $sid;`;
   const ownerParams = { sid: storeId, rev: input.expectedRevision + 1 };
   await tracedQuery(
     { op: "write", stage: "commit-bulk", storeId, table: `${MEMORY_PREFIX}owner`, action: "upsert", index: total, total, revision: input.expectedRevision + 1, sql: ownerSql, params: ownerParams },
-    () => db.query(ownerSql, ownerParams).requestTimeout(QUERY_TIMEOUT_MS).collect(),
+    () => db.query(ownerSql, ownerParams).requestTimeout(QUERY_TIMEOUT_MS).retry(RETRY_TRANSIENT).collect(),
   );
   return input.expectedRevision + 1;
 }
@@ -375,8 +395,12 @@ async function openSharedMemoryClient(options: SharedConnectionOptions): Promise
 function mapMemoryFailure(stage: string, error: unknown): never {
   if (error instanceof SurrealMemoryError) throw error;
   reportMemoryFailure(stage, error);
+  if (error instanceof TypeError && /fetch failed/i.test(error.message)) {
+    fail("transport", `SurrealDB memory ${stage} lost the HTTP connection to the database; retried automatically.`);
+  }
   const name = error instanceof Error ? error.name : "";
   if (name === "TimeoutError") fail("timeout", `SurrealDB memory ${stage} timed out.`);
+  if (name === "HttpConnectionError") fail("http", `SurrealDB memory ${stage} received an error response from the database.`);
   if (name === "NotAllowedError" || name === "AuthenticationError" || name === "AuthResolverError") {
     fail("auth", `SurrealDB memory ${stage} lost authentication; the next request signs in again.`);
   }
@@ -476,7 +500,7 @@ export class SurrealMemoryRepository implements MemoryRepository {
       const db = await this.#db();
       const [rows] = await tracedQuery(
         { op: "read", stage: "search", storeId: this.storeId, table: memoryPhysicalTable("memory_trace"), action: "select", sql, params },
-        () => db.query(sql, params).requestTimeout(QUERY_TIMEOUT_MS).collect(),
+        () => db.query(sql, params).requestTimeout(QUERY_TIMEOUT_MS).retry(RETRY_TRANSIENT).collect(),
         firstStatementRows,
       );
       return resultHits(rows);
@@ -529,7 +553,7 @@ export class SurrealMemoryRepository implements MemoryRepository {
       const db = await this.#db();
       const [rows] = await tracedQuery(
         { op: "read", stage: "search-messages", storeId: this.storeId, table: memoryPhysicalTable("memory_trace"), action: "select", sql, params },
-        () => db.query(sql, params).requestTimeout(QUERY_TIMEOUT_MS).collect(),
+        () => db.query(sql, params).requestTimeout(QUERY_TIMEOUT_MS).retry(RETRY_TRANSIENT).collect(),
         firstStatementRows,
       );
       return resultHits(rows);
@@ -543,8 +567,11 @@ export class SurrealMemoryRepository implements MemoryRepository {
     try {
       return await commitChanges(db, this.storeId, input);
     } catch (error: unknown) {
-      // A commit is not retried blindly: it may have been partially applied before the
-      // failure. The caller must reload/reconcile; the official SDK owns reconnection.
+      // Every statement here is an idempotent UPSERT/DELETE keyed by (storeId, sourceId),
+      // and the owner revision is only bumped after all changes succeed, so the official
+      // `.retry()` already replayed transient connection failures safely inside
+      // commitChanges. What reaches this point failed for a non-transient reason: the
+      // caller must reload/reconcile before further writes.
       if (error instanceof MemoryConflictError) throw error;
       mapMemoryFailure("commit", error);
     }
