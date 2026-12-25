@@ -1874,7 +1874,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       const seen = new Set<string>();
       const matches: Array<{ imageId: string; caption: string; label: string; sim: number }> = [];
       for (const el of queried) {
-        for (const m of searchMemory.searchElements(el.vec, 5, undefined, searchOptions)) {
+        for (const m of await searchMemory.searchElements(el.vec, 5, undefined, searchOptions)) {
           if (seen.has(m.imageId)) continue;
           seen.add(m.imageId);
           matches.push({

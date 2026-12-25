@@ -95,6 +95,8 @@ const SIM_ASSOC = 0.65; // Candidate association threshold, not a truth/contradi
 const RETRIEVAL_MIN_SIM = 0.25;
 /** HNSW KNN 候选数；最终还会按 scope/source/可及性重排。 */
 const DATABASE_SEARCH_LIMIT = 300;
+/** 图查要素的 KNN 候选上限：要素行远少于此，留足余量避免近似检索漏掉高分要素。 */
+const ELEMENT_SEARCH_LIMIT = 200;
 /** 每条记忆最多带几条联觉联想（避免资料块膨胀） */
 const LINK_LIMIT = 3;
 
@@ -1034,17 +1036,38 @@ export class MemoryStore {
   /**
    * 图查要素（docs/feature-image-memory.md §11.3）：
    * 查询裁片向量 vs 库内全部存活的要素行（同空间余弦）。
+   * 生产走 SurrealDB HNSW KNN（按 kind 过滤），不再把全表拉进内存逐行算余弦；
+   * 测试仓储没有数据库检索时才保留纯内存路径。
    * 同一张图只报最像的一个要素，按相似度排序。
    */
-  searchElements(queryVec: Float32Array, limit = 5, minSim = SIM_ASSOC, options: RecallOptions = {}): ElementMatch[] {
+  async searchElements(queryVec: Float32Array, limit = 5, minSim = SIM_ASSOC, options: RecallOptions = {}): Promise<ElementMatch[]> {
     this.assertLoaded();
+    const candidates: Array<{ id: string; sim: number }> = [];
+    if (this.repository.search) {
+      const hits = await this.repository.search({
+        queryVector: Array.from(queryVec),
+        limit: ELEMENT_SEARCH_LIMIT,
+        model: this.embedder.model,
+        dimension: queryVec.length,
+        kinds: ["image-element"],
+        scopeId: options.scopeId,
+        includeLegacy: options.includeLegacy,
+      });
+      for (const hit of hits) candidates.push({ id: hit.id, sim: Math.max(0, 1 - hit.distance) });
+    } else {
+      // 测试替身：无数据库检索，保留有界的纯内存扫描（仅测试环境触发）。
+      for (const row of this.rows) {
+        if (row.kind !== "image-element" || row.archivedAt || row.supersededBy) continue;
+        if (!this.eligible(row, options) || !row.embedding || row.embeddingModel !== this.embedder.model ||
+            row.embedding.length !== queryVec.length) continue;
+        candidates.push({ id: row.id, sim: Math.max(0, cosine(queryVec, row.embedding)) });
+      }
+    }
     const matches: ElementMatch[] = [];
-    for (const row of this.rows) {
-      if (row.kind !== "image-element" || row.archivedAt || row.supersededBy) continue;
-      if (!this.eligible(row, options) || !row.embedding || row.embeddingModel !== this.embedder.model ||
-          row.embedding.length !== queryVec.length) continue;
-      const sim = Math.max(0, cosine(queryVec, row.embedding));
+    for (const { id, sim } of candidates) {
       if (sim < minSim) continue;
+      const row = this.rowById.get(id);
+      if (!row) continue;
       const main = this.rows.find((r) => r.id === row.groupId && r.kind === "image");
       if (!main || main.archivedAt) continue;
       matches.push({
@@ -1183,7 +1206,11 @@ export class MemoryStore {
     const pool = this.searchPools.get(this.searchPoolKey(options));
     const candidateRows = pool
       ? [...pool].map((id) => this.rowById.get(id)).filter((row): row is Row => !!row)
-      : this.rows;
+      : this.repository.search
+        // 生产路径绝不回退到全表扫描：语义扩散只在本轮 HNSW 候选池里算。
+        ? []
+        // 测试替身（无数据库检索）才保留纯内存路径。
+        : this.rows;
     const seen = new Set<string>(ids);
     const picked: Row[] = [];
     let sources = mains;

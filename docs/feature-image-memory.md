@@ -252,8 +252,9 @@
 - **文字 → 要素**（内部可用）：`cos(v_txt("耳机"), v_element)` —— VL 图文同空间的
   直接红利，问的是耳机的**视觉**特征而非词面。
 - **图 → 图**（新接口 `POST /api/find-similar`）：输入 = 一张图（dataUrl 或已有
-  图片消息的 messageId，后者从 uploads/ 取原图）→ 检测其要素 → 每个要素与库里
-  全部 `image-element` 行算余弦 → 返回 ≥ 阈值（SIM_CONFLICT 0.65 起步，标定后调）
+  图片消息的 messageId，后者从 uploads/ 取原图）→ 检测其要素 → 每个要素走
+  SurrealDB HNSW KNN（`data.kind = "image-element"` 过滤，候选上限 200），
+  不再把全表拉进内存逐行算余弦 → 返回 ≥ 阈值（SIM_CONFLICT 0.65 起步，标定后调）
   的匹配：`[{imageId, caption, elementLabel, sim}]`，按 sim 排序、同图去重。
 - 查询图同样即用即弃。
 

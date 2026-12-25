@@ -397,7 +397,7 @@ test("every scoped read rejects other contacts and legacy requires explicit opt-
   assert.equal(store.recallImage(legacy, scope).main, null);
   assert.equal(store.recallImage(legacy, { ...scope, includeLegacy: true }).main?.id, legacy);
   assert.equal(store.recallImage(own, scope).main?.id, own);
-  assert.deepEqual(store.searchElements(vector, 10, 0.5, scope).map((row) => row.imageId), [own]);
+  assert.deepEqual((await store.searchElements(vector, 10, 0.5, scope)).map((row) => row.imageId), [own]);
   assert.equal(store.imageVector(foreign, scope), null);
   assert.equal(store.imageVector(legacy, scope), null);
   assert.deepEqual(store.imageVector(own, scope), vector);

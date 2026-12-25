@@ -38,6 +38,8 @@ export interface MemorySearchInput {
   scopeId?: string;
   includeLegacy?: boolean;
   sources?: readonly string[];
+  /** trace 行的 kind 过滤（默认 ["fact", "image"]）；图查要素传 ["image-element"]。 */
+  kinds?: readonly string[];
   createdFrom?: number;
   createdTo?: number;
 }

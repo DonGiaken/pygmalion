@@ -467,6 +467,7 @@ export class SurrealMemoryRepository implements MemoryRepository {
       q: input.queryVector,
       model: input.model,
       dim: input.dimension,
+      kinds: input.kinds ?? ["fact", "image"],
     };
     let sourceClause = "";
     if (input.sources) {
@@ -508,7 +509,7 @@ export class SurrealMemoryRepository implements MemoryRepository {
         AND data.embedding <|${limit}, ${MEMORY_SEARCH_EF}|> $q
         AND data.archivedAt == NULL
         AND data.supersededBy == NULL
-        AND data.kind IN ["fact", "image"]
+        AND data.kind IN $kinds
         AND data.embeddingModel = $model
         AND array::len(data.embedding) = $dim
         ${sourceClause}
