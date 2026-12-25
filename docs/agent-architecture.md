@@ -48,9 +48,12 @@ messages = [
 | 层 | 实现 |
 |---|---|
 | 设定块 | `prompts/expression.md` + `<persona>/persona.md` + `memory/self_narrative.md` → [src/prompt.ts](../src/prompt.ts) `buildIdentityPrompt()` |
-| 本轮资料块 | 记忆检索 + 状态 + 当前聊天状态/话题种子 + 倾向 + 余念 + 见闻 + 时间 → `buildContextPrompt()` |
+| 本轮资料块 | 记忆检索 + 状态 + 当前聊天状态/话题种子 + 倾向 + 余念 + 表达欲/分享欲 + 见闻 + 时间 → `buildContextPrompt()` |
 | 纯对话流 | `Session.messages`（只含 user/assistant 真实对话，见 [src/session.ts](../src/session.ts)） |
-| 抓包验证 | 开抓包 `touch data/llm.trace.flag` → `tail -f data/llm.trace.log`，`req/chat-main` 里应看到恰好两个 system 消息 + 纯对话；关掉 `rm data/llm.trace.flag`（不用重启服务） |
+| 抓包验证 | `.env` 设 `LLM_TRACE=1` 并重启 → `tail -f logs/trace.log`，`req/chat-main` 里应看到恰好两个 system 消息 + 纯对话 |
+| SurrealDB 操作 | 同一个开关，同样写 `logs/trace.log`；失败同时写 `logs/errors.log` |
+
+同一条 trace 里还会记录本轮记忆检索结果：`event=memory-retrieved` 带查询、`scopeId`、直接命中和联想命中的文本；`recall` 工具的结果记为 `event=recall-tool`。
 
 旧 `buildSystemPrompt()`（合并串）仅保留给单元测试做兼容断言，线上路径一律走三段式。
 
@@ -63,9 +66,10 @@ messages = [
    ↓
 ① 记忆与状态更新（独立 LLM 调用）
     输入：你这句话；输出：新事实 + 情绪变化
-    落库：facts 写入 memories.sqlite3，moodDelta 施加到 affect.json
+    落库：消息原文写入 SurrealDB；语义事实在回想之后写入
     ★ 数值与状态永远留在数据库/状态文件里，LLM 只给信号，曲线是代码算的
-    ★ 失败兜底：抓异常、记日志、用上一轮的记忆与状态继续，绝不阻塞回复
+    ★ 模型评分失败可降级为默认强度并记日志；数据库/embedding 失败必须抛出并写日志，
+      不能静默用旧记忆或词法相似度继续
    ↓
 ② 组装提示词（从【刚更新过的】记忆与状态检索）
     三段式：设定块 / 本轮资料块（含到点的余念）/ 纯对话流
@@ -75,6 +79,10 @@ messages = [
 
 与旧实现的差异：抽取从"回复后后台异步"改为"回复前同步"——
 她回复时已经记得你这句话。代价是每轮多一次 LLM 调用（约 +0.3~1s）。
+
+每条真实到达的用户消息和每条实际发送的助手消息，都会立即以该消息为线索查询并写回相关记忆的激活；不再要求回复成功或非空。
+
+用户消息的召回前还有一次独立的查询规划请求（`src/memory-planner.ts`）：输入是当前问题 + 最近 6 条对话消息，模型只把它们翻译成 `query`、`createdFrom/createdTo`、`sources` 结构化条件；代码校验并由固定参数化 SurrealQL 执行，模型不生成 SQL。“再想想呢”这类省略句据此恢复上一轮问题。
 
 ## 5. 回归守卫
 

@@ -8,7 +8,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { chat, type LlmConfig } from "./llm.ts";
-import { nowLine } from "./prompt.ts";
+import { nowLine, renderPronoun } from "./prompt.ts";
 import type { NewFactInput } from "./memory.ts";
 import { PROJECT_ROOT } from "./paths.ts";
 import type { ChatState } from "./chat-state.ts";
@@ -210,11 +210,11 @@ export class Extractor {
   factPrompt: string;
   chatStatePrompt: string;
 
-  constructor(llm: LlmConfig) {
+  constructor(llm: LlmConfig, pronoun: string = "她") {
     this.llm = llm;
-    this.prompt = readFileSync(join(PROJECT_ROOT, "prompts", "extract.md"), "utf8");
+    this.prompt = renderPronoun(readFileSync(join(PROJECT_ROOT, "prompts", "extract.md"), "utf8"), pronoun);
     this.factPrompt = readFileSync(join(PROJECT_ROOT, "prompts", "fact-extract.md"), "utf8");
-    this.chatStatePrompt = readFileSync(join(PROJECT_ROOT, "prompts", "chat-state.md"), "utf8");
+    this.chatStatePrompt = renderPronoun(readFileSync(join(PROJECT_ROOT, "prompts", "chat-state.md"), "utf8"), pronoun);
   }
 
   /** One optional model annotation per newly persisted utterance, no duplicate generation. */
@@ -339,22 +339,25 @@ export async function generateSelfNarrative(
     facts: readonly string[];
     affectText: string;
     now?: Date;
+    /** 人格代词（她/他/TA）；缺省按「她」 */
+    pronoun?: string;
   },
 ): Promise<string | null> {
-  const prompt = readFileSync(
-    join(PROJECT_ROOT, "prompts", "self-narrative.md"),
-    "utf8",
+  const pronoun = inputs.pronoun ?? "她";
+  const prompt = renderPronoun(
+    readFileSync(join(PROJECT_ROOT, "prompts", "self-narrative.md"), "utf8"),
+    pronoun,
   );
   const withTime = `${nowLine(inputs.now ?? new Date())}\n\n${prompt}`;
 
   const payload = [
-    "## 她的人格",
+    `## ${pronoun}的人格`,
     inputs.personaText.slice(0, 1500),
     "",
-    "## 她记得的关于用户的事",
+    `## ${pronoun}记得的关于用户的事`,
     inputs.facts.length ? inputs.facts.map((f) => `- ${f}`).join("\n") : "（还不多）",
     "",
-    "## 她当前的状态",
+    `## ${pronoun}当前的状态`,
     inputs.affectText,
   ].join("\n");
 

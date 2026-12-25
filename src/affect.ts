@@ -350,7 +350,7 @@ export interface ReachOutDecision {
 export function shouldReachOut(
   affect: Affect,
   now: Date,
-  options: { energy: number; extraversion?: number; minIdleHours?: number },
+  options: { energy: number; extraversion?: number; minIdleHours?: number; talkDrive?: number },
 ): ReachOutDecision {
   if (affect.ended) {
     return { should: false, reason: "关系已被明确终结" };
@@ -377,8 +377,12 @@ export function shouldReachOut(
   const extraversion = options.extraversion ?? 50;
   const personalityFactor = 1.6 - (extraversion / 100) * 1.0; // 0.6 ~ 1.6
 
+  // ★ 表达/分享欲是内因：她心里有东西想说时，不用等到"该想起他"才开口。
+  //   它只缩短等待，不越过睡眠、退缩、关系终结这些门槛。
+  const drive = Math.max(0, Math.min(1, options.talkDrive ?? 0));
+  const driveFactor = 1 - 0.35 * drive;
   const threshold =
-    base * (1 - affect.intimacy * 0.5) * personalityFactor + affect.withdrawal * 24;
+    base * (1 - affect.intimacy * 0.5) * personalityFactor * driveFactor + affect.withdrawal * 24;
 
   if (idleHours < threshold) {
     return {

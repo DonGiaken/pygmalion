@@ -5,12 +5,52 @@
  * 这样"先用线上 API"不锁死具体厂商。
  */
 
+export type ChatContentPart =
+  | { type: "text"; text: string }
+  | { type: "image_url"; image_url: { url: string; detail?: "low" | "high" | "auto" } };
+
 export interface ChatMessage {
   role: "system" | "user" | "assistant" | "tool";
-  content: string;
+  content: string | ChatContentPart[];
   /** assistant 发起工具调用时带这个；tool 回填结果时带 tool_call_id */
   tool_calls?: ToolCall[];
   tool_call_id?: string;
+}
+
+/** 取出一条消息里的可读文本；图像 content 块不产生文字。 */
+export function messageText(message: ChatMessage): string {
+  return typeof message.content === "string"
+    ? message.content
+    : message.content.filter((part) => part.type === "text").map((part) => part.text).join("\n");
+}
+
+/** 用户消息。带图时用 OpenAI 兼容 content 块数组，图片直接交给模型，不先转述。 */
+export function buildUserMessage(
+  text: string,
+  images: readonly string[] = [],
+  detail: "low" | "high" | "auto" = "high",
+): ChatMessage {
+  if (images.length === 0) return { role: "user", content: text };
+  const content: ChatContentPart[] = [];
+  if (text) content.push({ type: "text", text });
+  for (const url of images) content.push({ type: "image_url", image_url: { url, detail } });
+  return { role: "user", content };
+}
+
+/** 抓包只记录图片占位，绝不把 base64 原图写进日志。 */
+function traceMessages(messages: ChatMessage[]): unknown[] {
+  return messages.map((message) =>
+    typeof message.content === "string"
+      ? message
+      : {
+          ...message,
+          content: message.content.map((part) =>
+            part.type === "image_url"
+              ? { ...part, image_url: { ...part.image_url, url: `[image omitted, ${part.image_url.url.length} chars]` } }
+              : part,
+          ),
+        },
+  );
 }
 
 export interface ToolCall {
@@ -43,11 +83,8 @@ export interface LlmConfig {
 // ---------------------------------------------------------------- 请求抓包
 
 /**
- * 抓包开关。两种开启方式：
- *
- *   1) 启动时 `LLM_TRACE=1`（常开）
- *   2) **运行时**创建一个标志文件（见 TRACE_FLAG_PATH），
- *      存在就抓、删掉就停 —— 不用重启服务。
+ * 抓包开关。唯一开关：`.env` 或进程环境 `LLM_TRACE=1`（改后重启生效）。
+ * 所有 trace 统一写到 `logs/trace.log`。
  *
  * 一行一个 JSON 事件，可以直接 `tail -f` 实时看：
  *   {"t":时间,"event":"req", "kind":"chat-main", "url":…, "model":…, "messages":[…完整对话…]}
@@ -66,7 +103,7 @@ export interface LlmConfig {
 import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 
-import { dataRoot } from "./paths.ts";
+import { logsDir } from "./paths.ts";
 import { logWarn } from "./log.ts";
 
 /**
@@ -75,7 +112,7 @@ import { logWarn } from "./log.ts";
  * ★ 为什么要读文件而不是只读 process.env：
  *   环境变量是容器**创建时**注入的，改 .env 还要重建容器。
  *   .env 已经以只读方式挂进容器（/app/.env），启动时直接读它，
- *   改 LLM_TRACE / LLM_TRACE_LOG 只要 docker compose restart，不用 rebuild。
+ *   改 LLM_TRACE 只要 docker compose restart，不用 rebuild。
  */
 function readEnvFile(path: string): Record<string, string> {
   const out: Record<string, string> = {};
@@ -107,29 +144,22 @@ function pickEnv(key: string): string {
   return process.env[key] ?? fileEnv[key] ?? "";
 }
 
-/** 启动时就看一眼的常开开关：优先进程环境，其次挂载的 .env */
+/** 唯一开关：优先进程环境，其次挂载的 .env */
 const traceByEnv = ["1", "on", "true"].includes(pickEnv("LLM_TRACE").toLowerCase());
 
-/**
- * 日志路径：LLM_TRACE_LOG（进程环境 > .env）> 默认 data/llm.trace.log。
- */
-export const TRACE_LOG_PATH =
-  pickEnv("LLM_TRACE_LOG") || join(dataRoot(), "llm.trace.log");
-export const TRACE_FLAG_PATH =
-  pickEnv("LLM_TRACE_FLAG") || join(dataRoot(), "llm.trace.flag");
+/** 唯一 trace 文件，所有 LLM / 记忆 / SurrealDB 事件都写这里。 */
+export const TRACE_LOG_PATH = join(logsDir(), "trace.log");
 
 let traceSeq = 0;
 let traceWarned = false;
 
-/** 每次都现查：标志文件存在就算开，删掉就停（不用重启） */
 function traceOn(): boolean {
-  if (traceByEnv) return true;
-  try {
-    return existsSync(TRACE_FLAG_PATH);
-  } catch (error) {
-    logWarn("llm/traceFlag", error);
-    return false;
-  }
+  return traceByEnv;
+}
+
+/** 是否开启调试 trace；供调用方避免在关闭时序列化大数据。 */
+export function traceEnabled(): boolean {
+  return traceByEnv;
 }
 
 function traceLine(entry: Record<string, unknown>): void {
@@ -165,8 +195,9 @@ function classifyTrace(messages: ChatMessage[]): string {
   // ★ 三段式：设定与资料是两个 system 消息，看全部
   const system = messages
     .filter((m) => m.role === "system")
-    .map((m) => m.content)
+    .map((m) => messageText(m))
     .join("\n");
+  if (system.includes("记忆查询规划器")) return "plan";
   if (system.includes("记忆抽取器") || system.includes("对话记忆初始强度评分")) return "extract";
   if (system.includes("你在回忆刚才的对话")) return "afterthought";
   if (system.includes("你在外面看了一圈")) return "browse";
@@ -196,20 +227,19 @@ export function readLlmConfig(): LlmConfig {
 
 
 /**
- * DeepSeek V4 系（deepseek-flash / deepseek-v4-pro）默认开思考模式。
+ * DeepSeek V4 系（deepseek-flash / deepseek-v4-pro）使用思考模式。
  *
- * ★ 对陪伴型对话这是负担，不是能力：
- *   实测回复一个"好"字，28 个 reasoning token 全花在推理上，
- *   不但慢，还按 output 计费。而且她该"脱口而出"，不该每次先想一段。
- *
- * 所以默认关掉。要开就设 LLM_THINKING=on。
+ * ★ 默认启用，不再替她决定"应该脱口而出"。
+ *   思考会增加延迟和输出计费，这是部署者自己的取舍；
+ *   要关闭就设 LLM_THINKING=off。
  * 老模型（deepseek-chat 等）本来就不带 reasoning，不能给它们传这个字段。
  */
 function thinkingParam(model: string): Record<string, unknown> {
   const isV4 = /^deepseek-(flash|v4)/.test(model);
   if (!isV4) return {};
-  const on = (process.env["LLM_THINKING"] ?? "off").toLowerCase() === "on";
-  return { thinking: { type: on ? "enabled" : "disabled" } };
+  const raw = (process.env["LLM_THINKING"] ?? "on").toLowerCase();
+  const off = ["off", "false", "0", "disabled"].includes(raw);
+  return { thinking: { type: off ? "disabled" : "enabled" } };
 }
 
 export async function chat(
@@ -227,7 +257,7 @@ export async function chat(
   };
   const kind = classifyTrace(messages);
   const seq = ++traceSeq;
-  traceLine({ event: "req", seq, kind, url, model: config.model, messages });
+  traceLine({ event: "req", seq, kind, url, model: config.model, messages: traceMessages(messages) });
 
   const response = await fetch(url, {
     method: "POST",
@@ -306,7 +336,7 @@ export async function chatWithTools(
     kind: "chat-main",
     url,
     model: config.model,
-    messages,
+    messages: traceMessages(messages),
     tools: tools.length > 0 ? tools : undefined,
   });
 
@@ -355,10 +385,9 @@ export async function chatWithTools(
  *   见 https://api-docs.deepseek.com/zh-cn/guides/vision/。
  *   用同一份 LLM 配置，不需要额外的视觉服务。
  *
- * ★ 为什么要转述而不是把图直接塞进她的上下文：
- *   她的记忆、窗口、抽取、recall 全是文本管线；转述成一句话
- *   （"他发来一张图片，你看到的是：…"）后这些机制原样工作，
- *   而且只花一次低细节（detail=low，512×512）的调用。
+ * ★ 这个函数只服务长期记忆编码（caption/概念），不再代替对话里的原图：
+ *   主对话现在把 image_url 直接放进用户消息（见 buildUserMessage）；
+ *   caption 只用于图像记忆与内部检索，不当作她这轮"看到"的替代文字。
  */
 export async function chatVision(config: LlmConfig, dataUrl: string): Promise<string> {
   const url = `${config.baseUrl.replace(/\/+$/, "")}/chat/completions`;

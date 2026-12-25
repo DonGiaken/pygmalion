@@ -6,6 +6,13 @@ import { logWarn } from "../log.ts";
 /** Durable domain records. Payloads are nested under data, so domain id/in/out are safe. */
 export type MemoryTable = "memory_trace" | "memory_evidence" | "memory_episode" |
   "memory_binding" | "memory_relation" | "memory_activation" | "memory_link";
+
+/**
+ * 出厂记忆（人格协议 L4）的 scope 占位符：绑定到 "canonical" 的记忆对该人格的
+ * **所有会话**可见（见 graph.recall 与 SurrealDB search 的 scope 子句），
+ * 不随会话隔离。仅由 persona import 写入。
+ */
+export const CANONICAL_SCOPE_ID = "canonical";
 export interface MemoryRecord {
   table: MemoryTable;
   id: string;
@@ -18,13 +25,52 @@ export interface MemoryCommit {
   operationId: string;
   changes: MemoryChange[];
 }
+/**
+ * Vector search is a repository capability, not an in-memory scan.
+ * The returned ids are resolved against the current snapshot; distance is the
+ * value produced by the SurrealDB HNSW index (cosine distance for our index).
+ */
+export interface MemorySearchInput {
+  queryVector: number[];
+  limit: number;
+  model: string;
+  dimension: number;
+  scopeId?: string;
+  includeLegacy?: boolean;
+  sources?: readonly string[];
+  /** trace 行的 kind 过滤（默认 ["fact", "image"]）；图查要素传 ["image-element"]。 */
+  kinds?: readonly string[];
+  createdFrom?: number;
+  createdTo?: number;
+}
+export interface MemorySearchHit { id: string; distance: number; }
+export interface MemoryMessageSearchInput {
+  queryVector: number[];
+  limit: number;
+  model: string;
+  dimension: number;
+  scopeId: string;
+  beforeAt?: number;
+  createdFrom?: number;
+  createdTo?: number;
+}
 /** One logical owner's memory; all writes are atomic and revision checked. */
 export interface MemoryRepository {
   readonly storeId: string;
   load(): Promise<MemorySnapshot>;
   commit(commit: MemoryCommit): Promise<number>;
+  /**
+   * 批量写入（与 commit 同语义，但把多条 UPSERT 合并进少量网络往返）。
+   * 导入/重建等一次写入上千条记录的场景必须用它 —— 逐条 commit 在本机
+   * 实测 ≈1 秒/条，2082 条要一个小时（见 persona-import 的教训）。
+   */
+  commitBulk?(commit: MemoryCommit): Promise<number>;
   /** Optional cheap revision probe; lets readers skip a full snapshot when unchanged. */
   getRevision?(): Promise<number>;
+  /** Database-side HNSW/KNN search. Repositories that omit it use the test-only fallback. */
+  search?(input: MemorySearchInput): Promise<MemorySearchHit[]>;
+  /** Database-side KNN over raw chat-message memories. */
+  searchMessages?(input: MemoryMessageSearchInput): Promise<MemorySearchHit[]>;
 }
 
 /** Deep equality for memory values; avoids serializing large embedding arrays to JSON just to diff. */
@@ -92,6 +138,10 @@ export class InMemoryMemoryRepository implements MemoryRepository {
     this.snapshot = { revision: this.snapshot.revision + 1, records: [...records.values()] };
     this.commits.set(commit.operationId, { payload, revision: this.snapshot.revision });
     return this.snapshot.revision;
+  }
+  /** 测试替身：与 commit 同路径（同一套校验），只差一个名字。 */
+  commitBulk(commit: MemoryCommit): Promise<number> {
+    return this.commit(commit);
   }
 }
 export const MEMORY_TABLES: readonly MemoryTable[] = ["memory_trace", "memory_evidence", "memory_episode",

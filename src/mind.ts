@@ -27,6 +27,16 @@ export interface Thought {
   source: string;
   createdAt: string;
   dueAt: string;
+  /** 这件事本身有多重要（余念在短时工作记忆里属于重要的一类） */
+  importance?: number;
+  /** 此刻有多想说；会随时间衰减 */
+  impulse?: number;
+  /** impulse 上次推进的时间，避免 tick 在同一时刻重复衰减 */
+  impulseAt?: string;
+  status?: "pending" | "offered" | "resolved";
+  lastOfferedAt?: string | null;
+  attempts?: number;
+  expiresAt?: string;
 }
 
 export interface Mind {
@@ -37,6 +47,12 @@ export interface Mind {
 
 /** 余念最多留这么久，过期的丢掉（人也忘） */
 const MAX_AGE_MS = 7 * 24 * 3600 * 1000;
+/** 没说的余念，冲动大约三天减半；不会无限保持"很想说" */
+const IMPULSE_HALF_LIFE_MS = 3 * 24 * 3600 * 1000;
+const MIN_DUE_IMPULSE = 0.15;
+/** 被提供过一次但还没机会说，至少隔这么久再给下一次机会 */
+const OFFER_RETRY_MS = 6 * 3600 * 1000;
+const MAX_OFFERS = 4;
 
 export function mindPath(dir: string): string {
   return join(dir, "mind.json");
@@ -91,13 +107,32 @@ export function saveMind(dir: string, mind: Mind): void {
   writeFileSync(mindPath(dir), JSON.stringify(mind, null, 2), "utf8");
 }
 
-/** 推进时间：丢掉太旧的余念 */
+/** 推进时间：丢掉太旧的余念，并让没说的冲动慢慢衰减 */
 export function tickMind(mind: Mind, now: Date): Mind {
-  const cutoff = now.getTime() - MAX_AGE_MS;
-  const thoughts = mind.thoughts.filter((t) => {
-    const created = new Date(t.createdAt).getTime();
-    return Number.isFinite(created) && created >= cutoff;
-  });
+  const nowMs = now.getTime();
+  const thoughts = mind.thoughts
+    .filter((t) => {
+      const created = new Date(t.createdAt).getTime();
+      if (!Number.isFinite(created)) return false;
+      const expiresAt = t.expiresAt ? new Date(t.expiresAt).getTime() : created + MAX_AGE_MS;
+      if (nowMs > expiresAt) return false;
+      return (t.status ?? "pending") !== "resolved";
+    })
+    .map((t) => {
+      const created = new Date(t.createdAt).getTime();
+      const threshold = t.impulseAt ? new Date(t.impulseAt).getTime() : created;
+      const elapsed = Number.isFinite(threshold) ? Math.max(0, nowMs - threshold) : 0;
+      const factor = Math.pow(0.5, elapsed / IMPULSE_HALF_LIFE_MS);
+      return {
+        ...t,
+        importance: t.importance ?? 0.8,
+        impulse: Math.max(0.05, (t.impulse ?? 0.8) * factor),
+        impulseAt: now.toISOString(),
+        status: t.status ?? "pending",
+        attempts: t.attempts ?? 0,
+        expiresAt: t.expiresAt ?? new Date(created + MAX_AGE_MS).toISOString(),
+      } as Thought;
+    });
   return { lastTick: now.toISOString(), thoughts };
 }
 
@@ -107,7 +142,14 @@ export function dueThoughts(mind: Mind, now: Date): Thought[] {
   return mind.thoughts
     .filter((x) => {
       const due = new Date(x.dueAt).getTime();
-      return Number.isFinite(due) && due <= t;
+      if (!Number.isFinite(due) || due > t) return false;
+      if ((x.impulse ?? 0.8) < MIN_DUE_IMPULSE) return false;
+      if ((x.attempts ?? 0) >= MAX_OFFERS) return false;
+      const status = x.status ?? "pending";
+      if (status === "pending") return true;
+      if (status !== "offered") return false;
+      const last = x.lastOfferedAt ? new Date(x.lastOfferedAt).getTime() : 0;
+      return t - last >= OFFER_RETRY_MS;
     })
     .sort((a, b) => new Date(a.dueAt).getTime() - new Date(b.dueAt).getTime());
 }
@@ -123,12 +165,39 @@ export function addThought(
     source: input.source.slice(0, 200),
     createdAt: now.toISOString(),
     dueAt: new Date(now.getTime() + input.delayMs).toISOString(),
+    importance: 0.8,
+    impulse: 0.8,
+    impulseAt: now.toISOString(),
+    status: "pending",
+    lastOfferedAt: null,
+    attempts: 0,
+    expiresAt: new Date(now.getTime() + MAX_AGE_MS).toISOString(),
   };
   return { ...mind, thoughts: [...mind.thoughts, thought] };
 }
 
 export function consumeThought(mind: Mind, id: string): Mind {
   return { ...mind, thoughts: mind.thoughts.filter((t) => t.id !== id) };
+}
+
+/** 提供过一次：记住尝试，并把冲动压一点；不立刻删除。 */
+export function markThoughtOffered(mind: Mind, id: string, now: Date): Mind {
+  return {
+    ...mind,
+    thoughts: mind.thoughts.map((t) => t.id !== id ? t : {
+      ...t,
+      status: "offered",
+      lastOfferedAt: now.toISOString(),
+      attempts: (t.attempts ?? 0) + 1,
+      impulse: Math.max(0.05, (t.impulse ?? 0.8) * 0.9),
+      impulseAt: now.toISOString(),
+    }),
+  };
+}
+
+/** 用户接住了：上一轮提供的余念退出；没被提起的那条也随这一次回应完成。 */
+export function resolveOfferedThoughts(mind: Mind): Mind {
+  return { ...mind, thoughts: mind.thoughts.filter((t) => (t.status ?? "pending") !== "offered") };
 }
 
 /** 余念延迟：20 分钟到 6 小时，偏短 */

@@ -7,6 +7,8 @@
   "scripts": {
     "chat": "node --env-file=.env --experimental-strip-types src/index.ts",
     "new-persona": "node --experimental-strip-types src/new-persona.ts",
+    "persona": "node --no-warnings --experimental-strip-types scripts/persona-import.ts",
+    "test:import": "PYGMALION_TEST=1 PYGMALION_ENV_FILE=/dev/null node --no-warnings --experimental-strip-types scripts/test-persona-import.ts",
     "typecheck": "tsc --noEmit",
     "test:memory": "node --no-warnings --experimental-strip-types scripts/test-memory-suite.ts",
     "web": "node --env-file=.env --experimental-strip-types src/server.ts",

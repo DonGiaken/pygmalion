@@ -4,9 +4,9 @@
 
 情感陪伴型机器人。**长期关系型**，部署内有一个 host 主人账号和若干 guest 访客联系人（各自独立聊天/关系状态）。记忆主库为**独立 SurrealDB 4.1.0 服务**，Compose 管理，数据显式绑定到 `data/memory-surreal/`，应用通过官方 SDK 连接；可用 SurrealQL/Surrealist 手动访问线上数据库；聊天记录/人格注册表/联系人/网页账号仍使用 SQLite。
 
-> **记忆存储已切换**：已有记忆从聊天记录重新生成，不再要求导入旧记忆 SQLite。每条聊天消息先保存，模型只评定初始 `strength`，不决定是否记住；提炼出的事实排在**回想之后**写入，带 `validFrom` / `validTo` 现实有效期（「我过去是程序员」不等于现在也是）。原 Qwen embedding 配置继续使用。见[部署与聊天重建指南](<docs/memory-surreal-migration.md>)与[事实提炼与时间有效性](<docs/feature-fact-extraction.md>)。开发测试不读取真实聊天或调用真实模型。
+> **记忆存储已切换**：旧 `memories.sqlite3` 已一次性迁入 SurrealDB 并删除；运行时只读写 SurrealDB。每条聊天消息先保存，模型只评定初始 `strength`，不决定是否记住；提炼出的事实排在**回想之后**写入，带 `validFrom` / `validTo` 现实有效期（「我过去是程序员」不等于现在也是）。原 Qwen embedding 配置继续使用；自动召回和 `recall` 使用 SurrealDB HNSW KNN。见[部署与聊天重建指南](<docs/memory-surreal-migration.md>)与[事实提炼与时间有效性](<docs/feature-fact-extraction.md>)。开发测试不读取真实聊天或调用真实模型。
 
-> **当前聊天状态是缓存**：话题线、未说完的线索、短期语气/长度保存在 `memory/chats/` 与 `memory/virgo-state.json`，不是长期记忆；24 小时不聊会回基准。上下文窗口已从 12 轮扩到 24 轮。见[当前聊天状态](<docs/feature-chat-state.md>)。
+> **短时工作记忆**：话题线、未说完的线索、短期语气/长度、余念和表达欲/分享欲保存在 SurrealDB 的独立 `working` owner 中，和长期记忆分开，不参与语义召回；旧 `memory/chats/`、`memory/minds/`、`memory/virgo-state.json` 只作为首次迁移来源。24 小时不聊会话状态回基准，余念最长 7 天并随时间衰减。上下文窗口已从 12 轮扩到 24 轮。见[当前聊天状态](<docs/feature-chat-state.md>)。
 
 > **多账号与 QQ**：`.env` 的 `PYGMALION_USER/PASSWORD` 只在首次启动、数据库还没有 host 网页账号时引导一次；之后登录以数据库为准，不开放公开注册。host 用 `pnpm account` 创建 guest（聊天界面不提供新增用户入口）；切换账号时点右上角「退出」再用另一个账号登录。guest 只能聊天/看自己的状态，不能改人格、像、账号设置。QQ 官方机器人（WebSocket）通过 `QQ_BOT_APP_ID/QQ_BOT_APP_SECRET` 接入，QQ OpenID 映射到联系人；群聊默认只回 @，`QQ_BOT_GROUP_REPLY=all` 需先在平台开启接收所有群消息。
 
@@ -40,7 +40,7 @@
 ```bash
 cp .env.example .env     # 首次配置；已有 .env 不要覆盖。填写 LLM、首次 host 引导和 NGINX_NETWORK
 sh deploy/init-memory.sh # 生成/校验数据库凭据并准备 data/memory-surreal
-# 已有聊天记录先按下面指南停写、备份并重建记忆；不需要找旧记忆 SQLite
+# 已有聊天记录先按下面指南停写、备份并重建记忆；旧 SQLite 记忆已迁移并删除
 # 全新部署，或完成聊天重建后：
 docker compose up -d --build
 # 手动查数据库：docker compose exec surrealdb /surreal sql --endpoint http://127.0.0.1:8000 --ns pygmalion --db memory
@@ -73,23 +73,23 @@ docker compose up -d --build
 
 ### 抓包：实时看她每次发给模型的请求
 
-`.env` 里加两行，然后重启（不用重建）：
+`.env` 里加一行，然后重启（不用重建）：
 
 ```bash
 # .env
 LLM_TRACE=1
-LLM_TRACE_LOG=/app/logs/llm.log
 
-mkdir -p logs
 docker compose restart pygmalion
 
 # 发一句话给她，然后宿主机上看
-tail -f logs/llm.log
+tail -f logs/trace.log
 ```
 
-- `LLM_TRACE_LOG` 不写的话默认落在 `data/llm.trace.log`。
-- 运行错误日志默认写 `logs/errors.log`（可用 `PYGMALION_ERROR_LOG` 覆盖），由 `src/log.ts` 自动创建目录和文件。
-- 日志文件在**第一次 LLM 调用后才出现**，先发一句话再 tail。
+- `LLM_TRACE` 是唯一调试开关；打开后所有 LLM、记忆、SurrealDB 事件统一写 `logs/trace.log`。
+- SurrealDB 事件带 `sql`、`params`、`result`；向量只记长度和前 4 个数，长文本会截断。
+- 记忆召回的排序细节看 `event=memory-retrieve`（`ranked`/`returned` 带分数和文本）。
+- 错误日志始终写 `logs/errors.log`，不依赖开关。
+- 日志文件在**第一次事件后出现**，先发一句话再 tail。
 - 关掉：把 `LLM_TRACE` 删掉或改成 `0`，再 `docker compose restart`。
 
 每个请求 / 响应各一行，`event` 是 `req`（发出去）/ `res`（模型原文）/ `err`（报错）；
@@ -97,8 +97,6 @@ tail -f logs/llm.log
 `narrative` 自我描述重算。
 
 - **永远不含 `Authorization`**——API key 不会落盘。
-- 想常开（重启也在）：`.env` 里设 `LLM_TRACE=1`。
-- 路径可改：`LLM_TRACE_LOG` / `LLM_TRACE_FLAG`。
 
 ### 她能查时间、能联网搜索
 
@@ -202,7 +200,7 @@ docs/                          设计文档（讨论结论的封存）
   spec-subject.md              主体：人格 / 状态 / 表达 / 守卫 / 主动性
   spec-expression-baseline.md  表达层基线（L1 通用 + L3 硬约束）
   feature-personality-init.md  人格初始化与大五问卷匹配
-  feature-social-browsing.md   社交浏览与外部接触（未实现）
+  feature-social-browsing.md   社交浏览与外部接触（已实现：只读浏览）
   feature-voice.md             语音（MiniMax TTS / 音色管理）与边界
 
 prompts/                       提示词（数据，不是代码）
@@ -314,14 +312,14 @@ src/
 - [x] CLI 对话链路 + 端到端冒烟测试（26 项全通过）
 - [ ] 守卫层（一致性检查）
 - [ ] L2 生成器接入大五问卷（目前是纯随机）
-- [ ] 社交浏览（见 `docs/feature-social-browsing.md`）
-- [ ] 印象条目（impressions）尚无生产者
+- [x] 社交浏览（B 站 / Hacker News 只读浏览 → 印象 + 低权重记忆；公开发言未实现，见 `docs/feature-social-browsing.md`）
+- [x] 印象条目（impressions）由社交浏览产生
 
 ## 已知限制
 
-- **印象层（impressions）只有 schema，没有生产者** —— 它来自社交互动，社交未实现
+- **社交浏览目前只读** —— B 站 / Hacker News 浏览已接入，产生印象与低权重记忆；公开发言 / quote / 回应回流未实现（未决问题见 `docs/feature-social-browsing.md` §6）
 - **大五问卷未接入** —— 目前人格是纯随机生成，`docs/feature-personality-init.md` 的匹配流程还没做
-- **记忆全量快照检索** —— 已有同模型/同维数的向量检索与字面降级，SurrealDB 服务为权威存储；暂未实现远端 ANN、分页加载或大规模性能验证
+- **记忆召回用 SurrealDB HNSW KNN** —— 自动召回与 `recall` 先走 HNSW，再按 scope/source/可及性重排；只有同模型/同维数的向量参与检索，embedding 失败会直接报错；写入与图事务仍由 owner 原子快照保证；暂未实现分页加载或大规模性能验证
 - **守卫层未实现** —— 没有"她今天不像她"的检测
 - **情绪只有效价，没有唤醒度**
 - **公开注册未实现，也不开放** —— host 创建 guest 账号；第一个 host 仍由 `.env` 一次性引导或 `pnpm account create-host`
@@ -365,12 +363,33 @@ pnpm mira test            # 38 项端到端冒烟，不需要 key ✓
 
 ```bash
 pnpm new-persona 小满        # 随机生成一个新人格（或 mira build 从语料长一个）
+pnpm persona import <bundle-dir> --yes   # 导入人格协议 seed 包（yanshi 产出，见下）
 curl localhost:8787/api/personas            # 人格列表与 active
 curl -X POST localhost:8787/api/personas/active -d '{"id":"小满"}'   # 切换
 ```
 
 服务端按请求的 `persona` 字段路由到对应人格（每人独立的记忆/状态/对话），
 `PYGMALION_PERSONA` 环境变量仍是显式覆盖。
+
+### 人格协议导入（作品角色）
+
+[人格协议](../../persona-protocol/docs/persona-protocol.md)（v0.2）是"一个人"的
+跨项目交换标准；[yanshi](../../yanshi/docs/pipeline.md)（造像工厂）从文学/影视
+作品提取角色，产出 **seed 人格包**。导入：
+
+```bash
+pnpm persona import <bundle-dir>            # dry-run：校验 + 计划
+pnpm persona import <bundle-dir> --yes      # 真跑
+pnpm test:import                            # 导入隔离测试（11 项）
+```
+
+- v1 只导入 seed（出厂人格）的目录形态；snapshot（活人快照）与 .tgz/加密包
+  明确拒绝，不静默降级；
+- 出厂记忆（`source="canonical"`、scope `canonical`）对该人格**所有会话可见**，
+  豁免寿命归档（人格基底不遗忘）；文字向量缺省由运行时逐批补算；
+- 拒绝覆盖：注册表已有该人格/目录已存在/记忆 owner 非空 → 整体拒绝（人格不换）；
+- 导入即入注册表（`kind="character"`），重启后在网页顶栏下拉选择。
+  支持 `pronoun` 他/她/TA（提示词与 persona.md 按代词渲染）。
 
 ### 聊天
 

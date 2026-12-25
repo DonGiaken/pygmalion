@@ -12,7 +12,7 @@
 import { defaultBehavior, type BehaviorSpec, type CountModel, type LengthSpec } from "./behavior.ts";
 import { bandsOf, moodBaselineOf, typeLabelOf } from "./persona/index.ts";
 import { bigrams, type StyleFeatures } from "./style.ts";
-import type { Chronotype, PersonaConfig, Traits } from "./types.ts";
+import type { Chronotype, PersonaConfig, Pronoun, Traits } from "./types.ts";
 
 const clamp = (x: number, lo: number, hi: number): number => Math.min(hi, Math.max(lo, x));
 
@@ -263,7 +263,7 @@ export function chronotypeFromTimes(atMs: readonly number[]): Chronotype {
 export function personaConfigFromTraits(
   id: string,
   traits: MiraTraits,
-  options: { chronotype?: Chronotype; createdAt?: string; corpusLabel?: string } = {},
+  options: { chronotype?: Chronotype; createdAt?: string; corpusLabel?: string; pronoun?: Pronoun } = {},
 ): PersonaConfig {
   const four: Traits = {
     extraversion: traits.extraversion,
@@ -274,6 +274,7 @@ export function personaConfigFromTraits(
   return {
     id,
     displayName: id,
+    pronoun: options.pronoun ?? "她",
     bigFive: { ...traits },
     traits: four,
     bands: bandsOf(four),

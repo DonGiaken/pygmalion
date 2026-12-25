@@ -9,7 +9,7 @@ import type { MemoryCommit } from "../src/memory/repository.ts";
 
 const parent = realpathSync(tmpdir());
 const root = mkdtempSync(join(parent, "pygmalion-conversation-memory-"));
-const overrides = { PYGMALION_TEST: "1", PYGMALION_ENV_FILE: "/dev/null", LLM_TRACE: "0", LLM_TRACE_FLAG: join(root, "no-trace") };
+const overrides = { PYGMALION_TEST: "1", PYGMALION_ENV_FILE: "/dev/null", LLM_TRACE: "0" };
 const oldEnv = new Map(Object.keys(overrides).map((key) => [key, process.env[key]]));
 Object.assign(process.env, overrides);
 const oldFetch = globalThis.fetch;
@@ -17,11 +17,11 @@ globalThis.fetch = async () => { throw new Error("Unexpected external fetch in o
 try {
   const { MemoryStore, halfLifeDays } = await import("../src/memory.ts");
   const { InMemoryMemoryRepository } = await import("../src/memory/repository.ts");
-  const { fallbackEmbedder, bigramVector } = await import("../src/embed.ts");
+  const { testEmbedder, bigramVector } = await import("../src/embed.ts");
   const { Extractor, coerceInitialStrength } = await import("../src/extract.ts");
   const { rememberChatMessage, conversationMemoryContext } = await import("../src/conversation-memory.ts");
   const repository = new InMemoryMemoryRepository("conversation-test");
-  const memory = new MemoryStore(root, fallbackEmbedder(), () => 0.5, repository);
+  const memory = new MemoryStore(root, testEmbedder(), () => 0.5, repository);
   // Opaque legacy files are irrelevant to an empty authoritative store, not imported/deleted.
   writeFileSync(join(root, "memories.sqlite3"), "opaque legacy sqlite bytes");
   writeFileSync(join(root, "facts.jsonl"), "not even valid json\n");
@@ -126,13 +126,13 @@ try {
   assert.ok(rawPending);
   assert.equal(JSON.parse(String(rawPending.data.meta)).initialStrengthRating, "pending");
   assert.equal((await rememberChatMessage(memory, deferred, pendingInput)).created, false);
-  const restartedPending = new MemoryStore(root, fallbackEmbedder(), () => 0.5, repository);
+  const restartedPending = new MemoryStore(root, testEmbedder(), () => 0.5, repository);
   await restartedPending.load();
   assert.equal((await rememberChatMessage(restartedPending, deferred, pendingInput)).created, false);
   assert.equal(deferredCalls, 1, "pending annotation after restart is not reissued");
   release({ initialStrength: 0.6, moodDelta: 0 });
   await pending;
-  const reload = new MemoryStore(root, fallbackEmbedder(), () => 0.5, repository);
+  const reload = new MemoryStore(root, testEmbedder(), () => 0.5, repository);
   await reload.load();
   assert.equal((await rememberChatMessage(reload, defaultRating, pendingInput)).created, false);
   console.log("✓ concurrent and restarted replay do not duplicate scoring or events");
@@ -158,7 +158,7 @@ try {
     }
   }
   const failingRepository = new FailingAnnotationRepository("failing-annotation");
-  const failingMemory = new MemoryStore(join(root, "failed-write"), fallbackEmbedder(), () => 0.5, failingRepository);
+  const failingMemory = new MemoryStore(join(root, "failed-write"), testEmbedder(), () => 0.5, failingRepository);
   await failingMemory.load();
   await assert.rejects(rememberChatMessage(failingMemory, defaultRating, input), /annotation persistence failed/);
   assert.ok((await failingRepository.load()).records.some((r) => r.table === "memory_trace"));

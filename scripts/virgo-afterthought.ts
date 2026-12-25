@@ -17,11 +17,10 @@
  */
 
 import { basename, dirname, join, resolve } from "node:path";
-import { logWarn } from "../src/log.ts";
-import { cpSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { assertNotRealData, personaDir, personasRoot } from "../src/paths.ts";
 
-import type { Mind } from "../src/mind.ts";
+import type { Thought } from "../src/mind.ts";
 
 const TURNS = [
   "我今天面试没过，第二轮被刷了，前面聊得都还行",
@@ -35,28 +34,11 @@ const TURNS = [
 let DIR: string;
 
 function forceDue(): void {
-  const path = `${DIR}/memory/mind.json`;
-  try {
-    const mind = JSON.parse(readFileSync(path, "utf8")) as Mind;
-    // ★ 必须和 Session 用同一个时间锚点。
-    const anchor = process.env["PYGMALION_NOW"];
-    const base = anchor ? Date.parse(anchor) : Date.now();
-    const now = new Date(base - 1000).toISOString();
-    for (const t of mind.thoughts) t.dueAt = now;
-    writeFileSync(path, JSON.stringify(mind, null, 2), "utf8");
-  } catch (error) {
-          logWarn("virgo-afterthought", error);
-    /* 还没有 mind.json */
-  }
+  session?.forceAfterthoughtsDue();
 }
 
-function readThoughts(): Mind["thoughts"] {
-  try {
-    return (JSON.parse(readFileSync(`${DIR}/memory/mind.json`, "utf8")) as Mind).thoughts;
-  } catch (error) {
-          logWarn("virgo-afterthought", error);
-    return [];
-  }
+function readThoughts(): readonly Thought[] {
+  return session?.afterthoughts() ?? [];
 }
 
 // 演示只借用源人格文件；记忆使用进程内 test repository，绝不接触远端 owner。
@@ -103,7 +85,6 @@ async function main(): Promise<void> {
 
   // ★ LLM_TRACE 必须在 import llm.ts 之前设置（模块顶层读取开关）。
   process.env["LLM_TRACE"] = "1";
-  process.env["LLM_TRACE_LOG"] = `${DIR}/llm.log`;
   process.env["PYGMALION_NOW"] ??= "2026-11-24T15:00:00";
 
   const { readLlmConfig } = await import("../src/llm.ts");
@@ -120,27 +101,28 @@ async function main(): Promise<void> {
   for (let i = 0; i < n; i++) {
     const prompt = TURNS[i % TURNS.length] ?? "";
 
-    const dueBefore = readThoughts().filter((t) => {
+    const beforeThoughts = [...readThoughts()];
+    const dueBefore = beforeThoughts.filter((t) => {
       const due = Date.parse(t.dueAt);
       return Number.isFinite(due) && due <= Date.now();
     });
     if (dueBefore.length > 0) dueRounds++;
 
-    const before = readThoughts().length;
     const out = await session.respond(prompt);
     await session.flush();
     const after = readThoughts();
 
-    // 本轮被提供的念头 = 开始时到期、结束时已不在（被消费进资料块）
-    const consumed = dueBefore.filter(
-      (t) => !after.some((a) => a.id === t.id),
-    );
+    // 本轮被提供的念头：attempts 增加；现在提供后不再立刻删除，等用户回应才退出。
+    const consumed = dueBefore.filter((t) => {
+      const now = after.find((a) => a.id === t.id);
+      return !!now && (now.attempts ?? 0) > (t.attempts ?? 0);
+    });
     if (consumed.length > 0) {
       offered++;
       console.log(`  ⟳ 提出（进资料块）：${consumed.map((u) => u.text).join("；")}`);
     }
 
-    const fresh = after.slice(before);
+    const fresh = after.filter((t) => !beforeThoughts.some((b) => b.id === t.id));
     if (fresh.length > 0) {
       created++;
       for (const t of fresh) {

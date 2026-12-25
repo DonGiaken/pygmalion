@@ -23,10 +23,11 @@
 
 **仍写死、记录在案**（后续按需处理）：
 
-1. prompts 里的代词「她」（afterthought / extract / self-narrative）——
-   待给 PersonaConfig 加 `pronoun` 字段后模板化；
-2. 前端 `public/index.html`：mode `"virgo"/"mira"` 与房间逻辑写死、
-   不读人格列表 —— 后端 API 已就绪，UI 切换是下一轮；
+1. ~~prompts 里的代词「她」（afterthought / extract / self-narrative）~~——
+   **已解决（2026-12）**：`PersonaConfig.pronoun`（她/他/TA）字段 +
+   `{{pronoun}}` 模板替换（`src/prompt.ts` 的 `renderPronoun`），
+   persona.md 固定文案按 pronoun 整体替换；CLI 界面同步。缺省按「她」，旧配置兼容。
+2. 前端 `public/index.html`：mode `"virgo"/"mira"` 与镜子房间逻辑写死（像内人格列表与切换 UI 已实现：顶栏下拉 + 人设面板）；
 3. 单人类参与者 `"chen"`（server / session.attachDefaultChatLog）——
    这是**多关系**问题，属 docs/plan-multi-contact.md 的范围，与多人格正交；
 4. virgo 专属 QA 脚本（virgo-humanlike / virgo-afterthought /
@@ -81,7 +82,7 @@ CREATE TABLE personas (
 | `POST /api/forget?persona=` / `POST /api/reset?persona=` | 各人格独立的记忆操作 |
 
 - 服务进程内 `sessions: Map<personaId, Session>` 惰性创建 —— 每个人格自己的
-  记忆（memories.sqlite3）、状态（affect/mind）、行为采样。
+  长期记忆（SurrealDB：`pyg_memory_v1_*`）、状态（affect/mind）、行为采样。
 - 聊天记录隔离：活跃人格沿用旧会话 id `main`（历史兼容），其他人格用
   `main:<id>`，互不串味；bot 参与者 handle = personaId。
 - 关闭时遍历所有 session 各自保存。
@@ -95,5 +96,4 @@ CREATE TABLE personas (
 
 ## 6. 非目标（明确不做）
 
-- 不做多人格的前端 UI（本轮）；不做多关系/多人类参与者（见
-  plan-multi-contact.md）；不改 virgo 专属 QA 脚本的指向。
+- 不做多关系/多人类参与者（见 plan-multi-contact.md）；不改 virgo 专属 QA 脚本的指向。像内人格列表与切换 UI 已实现（顶栏下拉 + 人设面板）。
