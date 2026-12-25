@@ -1106,7 +1106,9 @@ async function handleSend(req: IncomingMessage, res: ServerResponse): Promise<vo
     text = String(body.text ?? "").trim();
     mode = String(body.mode ?? "virgo");
     const pid = typeof body.persona === "string" ? body.persona.trim() : "";
-    persona = pid.length > 0 && pid.length <= 64 ? pid : PERSONA_ID;
+    // ★ 不带 persona 时默认当前像的当前人格（不是旧单人格时代的默认 virgo）——
+    //   否则会把 virgo 硬挂到别的像上，触发「人格专属于像」拒绝。
+    persona = pid.length > 0 && pid.length <= 64 ? pid : currentAvatar.currentPersona;
     const cid = typeof body.clientId === "string" ? body.clientId.trim() : "";
     clientId = cid.length > 0 && cid.length <= 64 ? cid : null;
     const convRaw = typeof body.conv === "string" ? body.conv.trim() : "";

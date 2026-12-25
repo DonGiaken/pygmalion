@@ -536,7 +536,7 @@ export class Session {
     })();
     this.viewInitPromise = init;
     init.catch((error: unknown) => {
-      logError("session/init-view", error);
+      logError("session/init-view", error, { stack: (error as Error)?.stack });
       if (this.viewInitPromise === init) this.viewInitPromise = null;
     });
     return init;
@@ -614,6 +614,11 @@ export class Session {
     }
     const isSelf = message.senderId === this.selfParticipantId;
     const options = { scopeId: this.memoryScopeId, includeLegacy: this.includeLegacyMemory };
+    // ★ 视图初始化（readyView）不加载记忆：窗口里的图片标题找回依赖记忆图谱，
+    //   没加载时跳过——发消息时 ready() 会加载，届时窗口重建即补齐。
+    if (!this.memory.isLoaded) {
+      return isSelf ? "（你发了一张图片）" : (this.contactLabel || "他") + "发了一张图片";
+    }
     const imageId = this.memory.findImageByMessageId(message.id, options);
     const caption = imageId
       ? this.memory.recallImage(imageId, options).main?.text?.replace(/^他给我看过一张照片[，,]\s*/, "") ?? null
