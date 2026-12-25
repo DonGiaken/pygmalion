@@ -3598,25 +3598,27 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     return;
   }
 
-  // 导入像：persona 协议 seed bundle（目录）→ 注册表 + 新像。
+  // 导入像：persona 协议 seed bundle（目录或加密 .persona.tgz）→ 注册表 + 新像。
   if (req.method === "POST" && url.pathname === "/api/avatars/import") {
     if (!requireHost(res)) return;
     await (async () => {
       let bundlePath = "";
+      let password: string | undefined;
       try {
-        const body = JSON.parse(await readBody(req)) as { path?: unknown };
+        const body = JSON.parse(await readBody(req)) as { path?: unknown; password?: unknown };
         bundlePath = typeof body.path === "string" ? body.path.trim() : "";
+        password = typeof body.password === "string" && body.password.trim() !== "" ? body.password : undefined;
       } catch (error) {
         logWarn("server/request-body", error);
         json(res, 400, { error: "请求体不是合法 JSON" });
         return;
       }
       if (!bundlePath) {
-        json(res, 400, { error: "缺 persona bundle 目录路径" });
+        json(res, 400, { error: "缺 persona bundle 路径（目录或 .persona.tgz）" });
         return;
       }
       try {
-        const result = await importBundle(bundlePath, { yes: true });
+        const result = await importBundle(bundlePath, { yes: true, password });
         if (!result.ok) {
           const detail = [...result.errors, ...result.warnings].slice(0, 6).join("；");
           json(res, 400, {
