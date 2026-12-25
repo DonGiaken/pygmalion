@@ -48,7 +48,11 @@ export type SurrealMemoryErrorCode = "configuration" | "record" | "conflict" | "
 function isTransientConnectionError(error: unknown): boolean {
   if (error instanceof TypeError && /fetch failed/i.test(error.message)) return true;
   const name = error instanceof Error ? error.name : "";
-  return name === "ConnectionUnavailableError" || name === "HttpConnectionError";
+  // UnexpectedConnectionError / CallTerminatedError：WebSocket 断连时 SDK 抛出的错误，
+  // 官方 SDK 会自动重连 + authentication resolver 重新签名——重试窗口内就能自愈，
+  // 不把一次连接抖动变成用户可见的失败。
+  return name === "ConnectionUnavailableError" || name === "HttpConnectionError"
+    || name === "UnexpectedConnectionError" || name === "CallTerminatedError";
 }
 
 /**
@@ -57,9 +61,9 @@ function isTransientConnectionError(error: unknown): boolean {
  * 30 秒 —— 卡顿比报错更糟糕，下一周期自然恢复。
  */
 const RETRY_READ = {
-  attempts: 3,
+  attempts: 4,
   retryDelay: 250,
-  retryDelayMax: 2000,
+  retryDelayMax: 4000,
   retryDelayMultiplier: 4,
   retryable: isTransientConnectionError,
 } as const;
@@ -415,6 +419,15 @@ async function openSharedMemoryClient(options: SharedConnectionOptions): Promise
       { op: "schema", stage: "schema", storeId: "shared", table: `${MEMORY_PREFIX}owner`, action: "define", sql: ownerSchemaSql },
       () => db.query(ownerSchemaSql).requestTimeout(QUERY_TIMEOUT_MS).collect(),
     );
+    // ★ 多像共用同一批物理表：storeId 是每次查询的第一个过滤键。
+    //   没有索引时每次查询都扫全部像的行；普通索引让查询引擎按 owner 收窄。
+    for (const table of MEMORY_TABLES) {
+      const storeIndexSql = `DEFINE INDEX IF NOT EXISTS ${memoryPhysicalTable(table).slice("pyg_".length)}_store_idx ON ${memoryPhysicalTable(table)} FIELDS storeId;`;
+      await tracedQuery(
+        { op: "schema", stage: "schema", storeId: "shared", table: memoryPhysicalTable(table), action: "define", sql: storeIndexSql },
+        () => db.query(storeIndexSql).requestTimeout(QUERY_TIMEOUT_MS).collect(),
+      );
+    }
     const vectorIndexSql =
       `DEFINE INDEX IF NOT EXISTS ${MEMORY_VECTOR_INDEX} ON ${memoryPhysicalTable("memory_trace")} ` +
       `FIELDS data.embedding HNSW DIMENSION ${MEMORY_VECTOR_DIMENSION} DIST COSINE TYPE F32 EFC 150 M 12 M0 24;`;
@@ -643,7 +656,7 @@ export class SurrealMemoryRepository implements MemoryRepository {
   }
 }
 
-function resolveRemoteOptions(storeId: string, env: NodeJS.ProcessEnv): RemoteSurrealOptions {
+export function resolveRemoteOptions(storeId: string, env: NodeJS.ProcessEnv): RemoteSurrealOptions {
   const url = env["PYGMALION_MEMORY_SURREAL_URL"]?.trim();
   const username = env["PYGMALION_MEMORY_SURREAL_USER"]?.trim();
   const password = env["PYGMALION_MEMORY_SURREAL_PASSWORD"];
