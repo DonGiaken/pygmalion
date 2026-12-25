@@ -108,6 +108,14 @@ function open(): DatabaseSync {
       updated_at TEXT NOT NULL
     );
   `);
+  // ★ 定稿规则（plan-avatar-chat.md §1.5-4）：一个人格专属于一个像。
+  //   数据库层兜底：persona_id 唯一。历史数据违反约束时索引建不起来——
+  //   记日志（不允许静默），应用层校验仍会拒绝新的重复挂载。
+  try {
+    db.exec("CREATE UNIQUE INDEX IF NOT EXISTS ux_avatar_personas_persona ON avatar_personas(persona_id);");
+  } catch (error) {
+    logWarn("registry/migrate", `avatar_personas 存在跨像重复人格，唯一索引未建立（先修数据再重启）：${(error as Error).message}`);
+  }
   return db;
 }
 
@@ -586,6 +594,14 @@ export function createAvatarRow(
 }
 
 export function addPersonaToAvatar(avatarId: string, personaId: string): void {
+  // ★ 定稿规则（plan-avatar-chat.md §1.5-4）：一个人格专属于一个像。
+  //   挂在别的像上就拒绝，不允许两个像共用一个人格。
+  const other = open()
+    .prepare("SELECT avatar_id FROM avatar_personas WHERE persona_id = ? AND avatar_id != ? LIMIT 1")
+    .get(personaId, avatarId) as { avatar_id: string } | undefined;
+  if (other) {
+    throw new Error(`人格 "${personaId}" 已经专属像 "${other.avatar_id}"——一个人格只能属于一个像`);
+  }
   open()
     .prepare("INSERT OR IGNORE INTO avatar_personas (avatar_id, persona_id) VALUES (?, ?)")
     .run(avatarId, personaId);

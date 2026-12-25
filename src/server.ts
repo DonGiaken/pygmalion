@@ -28,6 +28,7 @@ import {
   type MemberDescriptor,
 } from "./conversations.ts";
 import { chatlogPath } from "./paths.ts";
+import { avatarMemoryScope } from "./memory/repository.ts";
 import {
   accountForContact,
   avatarContact,
@@ -1244,8 +1245,14 @@ async function handleSend(req: IncomingMessage, res: ServerResponse): Promise<vo
       return;
     }
     // ★ 像内切换人格：host 可以把已存在的人格挂到当前像下；guest 只能跟随当前人格。
+    //   人格专属于像：挂在别的像上 → 409（plan-avatar-chat.md §1.5-4）。
     if (identity.role === "host" && !currentAvatar.personas.includes(turnPersonaId)) {
-      addPersonaToAvatar(currentAvatar.id, turnPersonaId);
+      try {
+        addPersonaToAvatar(currentAvatar.id, turnPersonaId);
+      } catch (error) {
+        json(res, 409, { error: (error as Error).message });
+        return;
+      }
     }
   } else if (!getPersonaRecord(turnPersonaId) && !syncPersonaFromDisk(turnPersonaId)) {
     json(res, 400, { error: `没有这个人格：${turnPersonaId}` });
@@ -2104,7 +2111,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     const recallSession = sessionFor(currentAvatar.currentPersona, currentAvatar.id);
     const recallMemory = recallSession.memory;
     const recallOptions = {
-      scopeId: `${currentAvatar.currentPersona}:${convIdFor(currentAvatar.id)}`,
+      scopeId: avatarMemoryScope(currentAvatar.id),
       includeLegacy: currentIdentity().role === "host",
     };
     await recallSession.ready();
@@ -3105,7 +3112,12 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
         writeFileSync(join(dir, "config.json"), JSON.stringify(config, null, 2) + "\n", "utf8");
         writeFileSync(join(dir, "persona.md"), markdown, "utf8");
         syncPersonaFromDisk(id);
-        addPersonaToAvatar(targetAvatar.id, id);
+        try {
+          addPersonaToAvatar(targetAvatar.id, id);
+        } catch (error) {
+          json(res, 409, { error: (error as Error).message });
+          return;
+        }
         setAvatarCurrent(targetAvatar.id, id);
         if (targetAvatar.id === currentAvatar.id) {
           swapSessionTo(targetAvatar.id, id, currentAvatar.name);
@@ -3217,8 +3229,13 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
             json(res, 404, { error: `没有这个像：${avatarId}` });
             return;
           }
-          // 加进指定像（默认当前像）：记忆保持连贯
-          addPersonaToAvatar(targetAvatar.id, id);
+          // 加进指定像（默认当前像）：记忆保持连贯；人格专属于像 → 冲突 409
+          try {
+            addPersonaToAvatar(targetAvatar.id, id);
+          } catch (error) {
+            json(res, 409, { error: (error as Error).message });
+            return;
+          }
           setAvatarCurrent(targetAvatar.id, id);
           if (targetAvatar.id === currentAvatar.id) {
             swapSessionTo(targetAvatar.id, id, currentAvatar.name);
@@ -3727,7 +3744,12 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
         json(res, 404, { error: `注册表里没有这个人格：${personaId}` });
         return;
       }
-      addPersonaToAvatar(currentAvatar.id, personaId);
+      try {
+        addPersonaToAvatar(currentAvatar.id, personaId);
+      } catch (error) {
+        json(res, 409, { error: (error as Error).message });
+        return;
+      }
       json(res, 200, { ok: true, avatarId: currentAvatar.id, personaId });
     })();
     return;
@@ -3817,7 +3839,7 @@ async function browseIfTime(): Promise<void> {
   const browsingSession = session;
   const personaId = currentAvatar.currentPersona;
   const avatarId = currentAvatar.id;
-  const scopeId = `${personaId}:${convIdFor(avatarId)}`;
+  const scopeId = avatarMemoryScope(avatarId);
   const browsePersonaConfig = loadPersona(personaId).config;
   const browseMemoryDir = personaMemoryDir(avatarId);
   try {

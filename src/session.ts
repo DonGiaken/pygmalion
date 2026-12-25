@@ -81,6 +81,7 @@ import {
   type Thought,
 } from "./mind.ts";
 import { MemoryStore, type MemoryWriteContext } from "./memory.ts";
+import { avatarMemoryScope } from "./memory/repository.ts";
 import {
   defaultChatState,
   defaultVirgoState,
@@ -809,6 +810,8 @@ export class Session {
   }
 
   private get memoryScopeId(): string {
+    // 定稿规则（plan-avatar-chat.md §1.5-2）：同一个像的所有会话共用记忆池。
+    if (this.avatarId) return avatarMemoryScope(this.avatarId);
     return `${this.personaId}:${this.chatlogConversationId ?? "local"}`;
   }
 
@@ -856,6 +859,7 @@ export class Session {
       senderId: message?.senderId ?? this.userParticipantId ?? "local-user",
       observerId: this.personaId, role: "user", text: message?.content ?? text,
       createdAt: message?.createdAt ?? options.recallBeforeAt ?? now.getTime(),
+      scopeOverride: this.memoryScopeId,
     };
   }
 
@@ -919,7 +923,7 @@ export class Session {
     const text = input.text.trim();
     if (!text) return;
     const now = new Date(input.createdAt);
-    const scopeId = `${input.observerId}:${input.conversationId}`;
+    const scopeId = this.avatarId ? avatarMemoryScope(this.avatarId) : `${input.observerId}:${input.conversationId}`;
     const plan = await this.planForMessage(input);
     const memoryQuery = plan.query;
     const baseOptions = {
@@ -1078,6 +1082,7 @@ export class Session {
     const input: ChatMemoryInput = {
       id: message.id, conversationId: message.conversationId, senderId: message.senderId,
       observerId: this.personaId, role, text: message.content, createdAt: message.createdAt,
+      scopeOverride: this.memoryScopeId,
     };
     // Image chat messages store only an upload path; the caption-based touch happens
     // in respondTurn once vision has produced the caption.
@@ -1444,6 +1449,7 @@ export class Session {
         id: id ?? randomUUID(), conversationId: this.chatlogConversationId ?? "local",
         senderId: this.selfParticipantId ?? this.personaId, observerId: this.personaId,
         role: "assistant", text, createdAt: at,
+        scopeOverride: this.memoryScopeId,
       };
       this.trackTask(this.rememberInput(input), { task: "remember-message", messageId: input.id, role: "assistant" });
     }
@@ -1468,6 +1474,7 @@ export class Session {
         id: id ?? randomUUID(), conversationId: this.chatlogConversationId ?? "local",
         senderId: this.userParticipantId ?? "local-user", observerId: this.personaId,
         role: "user", text, createdAt: this.clock().getTime(),
+        scopeOverride: this.memoryScopeId,
       };
       (this.pendingLocalUserInputs ??= new Map()).set(input.id, input);
       this.trackTask(this.rememberInput(input), { task: "remember-message", messageId: input.id, role: "user" });

@@ -13,6 +13,16 @@ export type MemoryTable = "memory_trace" | "memory_evidence" | "memory_episode" 
  * 不随会话隔离。仅由 persona import 写入。
  */
 export const CANONICAL_SCOPE_ID = "canonical";
+
+/**
+ * 像级 scope（定稿规则 plan-avatar-chat.md §1.5-2）：同一个像的**所有会话**
+ * 共用同一个长期记忆池——不按会话/联系人硬隔离。会不会说给某个人听是泄露
+ * 问题，由人格 × 状态 × 敏感度决定。没有像上下文（CLI 单人格旧路径）时
+ * 才退回 `人格:会话` 的旧格式。
+ */
+export function avatarMemoryScope(avatarId: string): string {
+  return `avatar:${avatarId}`;
+}
 export interface MemoryRecord {
   table: MemoryTable;
   id: string;

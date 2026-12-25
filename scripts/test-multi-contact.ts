@@ -205,6 +205,31 @@ try {
     assert.equal(log.listMembers("legacy-main").length, 2, "重复补幂等");
   }
 
+  // ── 人格专属于像（plan-avatar-chat.md §1.5-4）：跨像挂载必须拒绝
+  {
+    const { addPersonaToAvatar, createAvatarRow } = await import("../src/registry.ts");
+    const avA = "mc-av-a-ownership";
+    const avB = "mc-av-b-ownership";
+    createAvatarRow(avA, "像甲", [avA], avA);
+    createAvatarRow(avB, "像乙", [avB], avB);
+    // 本像内重复挂载幂等，不该报专属错误
+    addPersonaToAvatar(avA, avA);
+    let rejected = false;
+    try {
+      addPersonaToAvatar(avB, avA); // 非法：像甲的人格挂到像乙
+    } catch (error) {
+      rejected = (error as Error).message.includes("专属");
+    }
+    assert.ok(rejected, "跨像挂载人格必须被拒绝（人格专属于像）");
+    // 数据库唯一索引兜底：直接插重复行应当失败
+    try {
+      addPersonaToAvatar(avA, avB); // 非法：像乙的人格挂到像甲
+      assert.fail("反向跨像挂载也应当被拒绝");
+    } catch (error) {
+      assert.ok((error as Error).message.includes("专属"), `拒绝信息应说明专属：${(error as Error).message}`);
+    }
+  }
+
   log.close();
   console.log("PASS: multi-contact host/guest isolation");
 } finally {

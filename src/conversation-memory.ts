@@ -13,6 +13,12 @@ export interface ChatMemoryInput {
   text: string;
   /** Milliseconds, matching durable ChatLog messages (memory graph uses seconds). */
   createdAt: number;
+  /**
+   * 可选：调用方（Session）指定写入 scope。像模式下传 avatarMemoryScope(avatarId)——
+   * 同一个像的所有会话共用记忆池（plan-avatar-chat.md §1.5-2）；不传时退回
+   * `observerId:conversationId` 的旧会话级格式（CLI 单人格路径）。
+   */
+  scopeOverride?: string;
 }
 
 export interface RememberChatMessageResult {
@@ -30,7 +36,9 @@ export function conversationMemoryContext(input: ChatMemoryInput): MemoryWriteCo
       typeof input.text !== "string" || !["user", "assistant"].includes(input.role)) {
     throw new Error("Invalid chat memory identity, role, text or timestamp");
   }
-  const scopeId = `${input.observerId}:${input.conversationId}`;
+  const scopeId = input.scopeOverride && typeof input.scopeOverride === "string" && input.scopeOverride.trim()
+    ? input.scopeOverride
+    : `${input.observerId}:${input.conversationId}`;
   return {
     evidence: {
       id: `${scopeId}:message:${input.id}:${input.role}`,
