@@ -1295,6 +1295,7 @@ export class Session {
       const promptContext = {
         persona: this.persona,
         personaId: this.personaId,
+        safeword: this.persona.config.safeword,
         baseline: this.baseline,
         memory: this.memory,
         scopeId,
@@ -1744,6 +1745,7 @@ export class Session {
     const promptContext = {
       persona: this.persona,
       personaId: this.personaId,
+      safeword: this.persona.config.safeword,
       baseline: this.baseline,
       memory: this.memory,
       scopeId,

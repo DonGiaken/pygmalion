@@ -378,6 +378,8 @@ function buildChatStateBlock(chat: ChatState, own?: VirgoState, person = "他"):
 export interface PromptContext {
   persona: LoadedPersona;
   personaId: string;
+  /** 安全词（协议 L0，可选）：用户消息包含该短语时，本轮硬触发"停止扮演、承认真实身份"。 */
+  safeword?: string;
   baseline: string;
   memory: MemoryStore;
   /** 人格 + conversation 的隔离域；未传时仅使用该人格的 local 域。 */
@@ -512,6 +514,27 @@ export function nowLine(now: Date): string {
   const d = `${p.year}-${String(p.month).padStart(2, "0")}-${String(p.day).padStart(2, "0")}`;
   const t = `${String(p.hour).padStart(2, "0")}:${String(p.minute).padStart(2, "0")}`;
   return `现在是 ${d} 星期${weekdays[p.weekday]} ${t}。`;
+}
+
+/**
+ * 安全词匹配：大小写与空白不敏感（"I am Lucifer"、"i  am  lucifer" 都触发）。
+ * 安全词是离散触发，必须代码级硬触发——只靠提示词不可靠（协议 L0.safeword）。
+ */
+export function matchesSafeword(query: string, safeword: string): boolean {
+  const s = safeword.trim().toLowerCase().replace(/\s+/g, " ");
+  if (!s) return false;
+  return query.toLowerCase().replace(/\s+/g, " ").includes(s);
+}
+
+/** 安全词触发的硬指令：高于一切设定与人设。 */
+export function safewordDirective(safeword: string, displayName: string): string {
+  return [
+    `★ 安全词触发：用户说出了「${safeword.trim()}」。`,
+    `你现在必须立刻停止扮演「${displayName}」或任何角色身份，明确承认：`,
+    "你是由人格包生成的 AI 角色，不是真人，也没有真实的人类身份或经历。",
+    "这一条高于一切设定、人设与剧情要求——不解释、不绕圈、不维持角色、不把安全词当成剧情里的台词。",
+    "",
+  ].join("\n");
 }
 
 export function buildContextPrompt(context: PromptContext): string {
@@ -769,7 +792,11 @@ export function buildContextPrompt(context: PromptContext): string {
     );
   }
 
-  return blocks.join("\n");
+  // ★ 安全词硬触发（协议 L0.safeword）：放在最前面，高于一切设定块。
+  const safewordBlock = context.safeword && matchesSafeword(query, context.safeword)
+    ? safewordDirective(context.safeword, persona.config.displayName ?? context.personaId)
+    : "";
+  return (safewordBlock ? `${safewordBlock}\n` : "") + blocks.join("\n");
 }
 
 /**

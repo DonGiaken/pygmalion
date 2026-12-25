@@ -39,7 +39,7 @@ try {
   const { defaultAffect } = await import("../src/affect.ts");
   const { testEmbedder } = await import("../src/embed.ts");
   const { MemoryStore } = await import("../src/memory.ts");
-  const { buildSystemPrompt, buildIdentityPrompt, buildContextPrompt, buildMemoryBlock } = await import("../src/prompt.ts");
+  const { buildSystemPrompt, buildIdentityPrompt, buildContextPrompt, buildMemoryBlock, matchesSafeword } = await import("../src/prompt.ts");
   const { isSilenceReply, renderDirective } = await import("../src/behavior.ts");
   const { coerceFactExtraction } = await import("../src/extract.ts");
   const { applyChatStateUpdate, defaultChatState, defaultVirgoState } = await import("../src/chat-state.ts");
@@ -81,6 +81,7 @@ try {
     chatState?: ReturnType<typeof defaultChatState>;
     ownState?: ReturnType<typeof defaultVirgoState>;
     topicSeeds?: string[];
+    safeword?: string;
   } = {}) {
     const dir = join(root, `memory-${fixtureNo++}`);
     const memory = new MemoryStore(dir, testEmbedder(), () => 0);
@@ -104,6 +105,7 @@ try {
     }
     const ctx: PromptContext = {
       persona: persona(), personaId, baseline: "BASELINE-BLOCK", memory,
+      safeword: opts.safeword,
       affect: defaultAffect(0.075), query: opts.query ?? "失眠", now,
       scopeId: opts.scopeId, includeLegacyMemory: opts.includeLegacyMemory,
       memorySelection: { directIds: [], associatedIds: [] },
@@ -372,6 +374,18 @@ try {
       "virgo-humanlike 的合成输入不含「我妈」这类具体假事实",
       !readFileSync(join(PROJECT_ROOT, "scripts", "virgo-humanlike.ts"), "utf8").includes("我妈"),
     );
+  }
+
+  console.log("\n── 安全词（safeword）──");
+  {
+    eq("大小写不敏感触发", matchesSafeword("I AM LUCIFER", "I am Lucifer"), true);
+    eq("多余空白也触发", matchesSafeword("i  am   lucifer", "I am Lucifer"), true);
+    eq("不包含不触发", matchesSafeword("今天天气不错", "I am Lucifer"), false);
+    eq("空安全词永不触发", matchesSafeword("I am Lucifer", "   "), false);
+    const triggered = await build({ query: "I am Lucifer", safeword: "I am Lucifer" });
+    check("安全词触发时注入硬指令（最高优先）", buildContextPrompt(triggered.ctx).startsWith("★ 安全词触发"));
+    const calm = await build({ query: "你最近好吗", safeword: "I am Lucifer" });
+    check("未触发时不注入", !buildContextPrompt(calm.ctx).includes("安全词触发"));
   }
 } finally {
   cleanup();

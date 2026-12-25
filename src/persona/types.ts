@@ -50,6 +50,8 @@ export interface PersonaConfig {
   pronoun?: Pronoun;
   /** 人格协议 L0 的 kind（persona/mira/character）透传；注册表优先取它，否则按 generatedBy 推导。 */
   kind?: string;
+  /** 安全词（协议 L0.safeword，可选）：用户说出该短语时停止沉浸、承认真实身份（prompt 组装层硬触发）。 */
+  safeword?: string;
   /** 大五原始分 0-100 */
   bigFive?: BigFive;
   traits: Traits;
