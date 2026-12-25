@@ -233,17 +233,24 @@ async function loadSnapshot(db: Surreal, storeId: string): Promise<MemorySnapsho
   const revision = owner && isObject(owner.data) ? Number((owner.data as Record<string, unknown>).revision ?? 0) : 0;
   const records: MemoryRecord[] = [];
   for (const table of MEMORY_TABLES) {
-    const sql = `SELECT sourceId, data FROM ${memoryPhysicalTable(table)} WHERE storeId = $sid;`;
-    const params = { sid: storeId };
-    const [rows] = await tracedQuery(
-      { op: "read", stage: "load", storeId, table: memoryPhysicalTable(table), action: "select", sql, params },
-      () => db.query(sql, params).requestTimeout(QUERY_TIMEOUT_MS).retry(RETRY_READ).collect(),
-      firstStatementRows,
-    );
-    if (!Array.isArray(rows)) continue;
-    for (const row of rows as Array<{ sourceId: string; data: Record<string, unknown> }>) {
-      if (!isObject(row.data)) fail("schema", "SurrealDB memory record is missing nested data.");
-      records.push({ table, id: row.sourceId, data: row.data as Record<string, unknown> });
+    // ★ 分页拉取：整表一次 SELECT（含向量）会把 SurrealDB 内存打穿
+    //   （实测 512m 上限的库容器被备份全量查询 OOM 重启）。每页 500 条。
+    let start = 0;
+    for (;;) {
+      const sql = `SELECT sourceId, data FROM ${memoryPhysicalTable(table)} WHERE storeId = $sid LIMIT ${SNAPSHOT_PAGE_SIZE} START ${start};`;
+      const params = { sid: storeId };
+      const [rows] = await tracedQuery(
+        { op: "read", stage: "load", storeId, table: memoryPhysicalTable(table), action: "select", sql, params },
+        () => db.query(sql, params).requestTimeout(QUERY_TIMEOUT_MS).retry(RETRY_READ).collect(),
+        firstStatementRows,
+      );
+      if (!Array.isArray(rows) || rows.length === 0) break;
+      for (const row of rows as Array<{ sourceId: string; data: Record<string, unknown> }>) {
+        if (!isObject(row.data)) fail("schema", "SurrealDB memory record is missing nested data.");
+        records.push({ table, id: row.sourceId, data: row.data as Record<string, unknown> });
+      }
+      start += rows.length;
+      if (rows.length < SNAPSHOT_PAGE_SIZE) break;
     }
   }
   return { revision, records };
@@ -296,6 +303,9 @@ async function commitChanges(db: Surreal, storeId: string, input: MemoryCommit):
 
 /** 每条语句合并进一次 RPC 的条数上限（导入 9217 条 ≈ 19 次 RPC ≈ 半分钟）。 */
 const BULK_STATEMENT_BATCH = 500;
+
+/** 快照导出（loadSnapshot）分页大小：防整表 SELECT 打穿 SurrealDB 内存。 */
+const SNAPSHOT_PAGE_SIZE = 500;
 
 async function commitBulkChanges(db: Surreal, storeId: string, input: MemoryCommit): Promise<number> {
   const total = input.changes.length;
@@ -466,6 +476,7 @@ export class SurrealMemoryRepository implements MemoryRepository {
       mapMemoryFailure("load", error);
     }
   }
+
 
   async getRevision(): Promise<number> {
     try {

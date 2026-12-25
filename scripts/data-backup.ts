@@ -1,42 +1,40 @@
 /**
- * 数据备份：一个 persona owner 的完整 SurrealDB 快照 + chatlog/registry SQLite + 状态文件。
- * 用法：node --env-file=.env --experimental-strip-types scripts/data-backup.ts [--persona=ID] [--keep=10]
+ * 数据备份（本地部分）：SQLite 三库（官方 VACUUM INTO 一致副本）+ 人格/状态文件 +
+ * manifest + 改动快照去重 + 保留策略。
  *
- * memory.snapshot.json 是唯一的权威记忆备份（含所有图记录和原始向量）。
- * 不读取/迁移历史 memories.sqlite3，不把复制旧 SQLite 说成完整记忆备份。
- * 每个数据库内部一致；跨记忆、聊天、注册表与状态文件没有全局事务，需停写获得整体一致点。
- * 恢复须停服务、核对 owner/schema/version，用显式仓库导入/CAS 工具恢复 SurrealDB，
- * 再恢复本地文件。仅复制文件不会恢复远端记忆；本脚本不实现或触发恢复。
+ * 记忆部分不在这里：用 SurrealDB 官方 CLI 导出（流式），见 deploy/backup-cron.sh：
+ *   docker compose exec -T surrealdb /surreal export -e http://127.0.0.1:8000 \
+ *     -u "$SURREAL_USER" -p "$SURREAL_PASS" --ns pygmalion --db memory - > <备份目录>/memory-export.surql
+ *
+ * 用法：
+ *   node scripts/data-backup.ts --dir=<备份目录绝对或相对路径> [--all] [--keep=N] [--skip-unchanged]
+ *   （--dir 必须已存在且位于 data/backups/ 下；备份目录里若已有 memory-export.surql 会纳入 manifest 与去重哈希）
+ *
+ * - --skip-unchanged：与上一份完整备份逐文件哈希比对，完全一致则不写 manifest 并删除本次目录
+ *   （定时任务每半天跑，只有真的改动才占一份空间）；
+ * - --keep=N：保留最近 N 份完整备份（默认 24）。
  */
-import { createHash, randomUUID } from "node:crypto";
+import { createHash } from "node:crypto";
 import { logWarn } from "../src/log.ts";
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { dirname, join, relative, resolve } from "node:path";
+import {
+  existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync,
+} from "node:fs";
+import { dirname, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
-import { chatlogPath, contactsPath, dataRoot, personaDir, personaMemoryDir, registryPath } from "../src/paths.ts";
-import { resolveDefaultPersonaId } from "../src/registry.ts";
-import { createMemoryRepository, MEMORY_SCHEMA } from "../src/memory/surreal.ts";
+import { chatlogPath, contactsPath, dataRoot, personasRoot, registryPath } from "../src/paths.ts";
 
 interface ManifestFile { name: string; size: number; sha256: string; }
 
-async function main(): Promise<void> {
-  const keepArg = process.argv.find((a) => a.startsWith("--keep="));
-  const keep = keepArg ? Number(keepArg.slice("--keep=".length)) : 10;
-  if (!Number.isSafeInteger(keep) || keep < 1) throw new Error("--keep 必须是正整数");
-  const persona = process.argv.find((a) => a.startsWith("--persona="))?.slice("--persona=".length)
-    ?? resolveDefaultPersonaId() ?? "virgo";
-  if (!/^[A-Za-z0-9_-]+$/.test(persona)) throw new Error("--persona 必须是合法的人格 id");
-  const root = resolve(dataRoot());
-  const memoryDir = personaMemoryDir(persona);
-  const repository = createMemoryRepository(memoryDir);
-  // 先读权威快照；配置/连接失败必须整次失败，不能产生看似成功的文件备份。
-  const snapshot = await repository.load();
-  const capturedAt = new Date().toISOString();
-  const memoryCounts: Record<string, number> = {};
-  for (const r of snapshot.records) memoryCounts[r.table] = (memoryCounts[r.table] ?? 0) + 1;
-  const owner = { storeId: repository.storeId, persona, memoryPath: relative(root, memoryDir).split("\\").join("/") };
+const all = process.argv.includes("--all");
+const skipUnchanged = process.argv.includes("--skip-unchanged");
+const keepArg = process.argv.find((a) => a.startsWith("--keep="));
+const keep = keepArg ? Number(keepArg.slice("--keep=".length)) : 24;
+if (!Number.isSafeInteger(keep) || keep < 1) throw new Error("--keep 必须是正整数");
+const dirArg = process.argv.find((a) => a.startsWith("--dir="))?.slice("--dir=".length);
 
+async function main(): Promise<void> {
+  const root = resolve(dataRoot());
   mkdirSync(root, { recursive: true });
   const backupsDir = join(root, "backups");
   mkdirSync(backupsDir, { recursive: true });
@@ -44,9 +42,13 @@ async function main(): Promise<void> {
   if (lstatSync(backupsDir).isSymbolicLink() || dirname(canonicalBackups) !== realpathSync(root)) {
     throw new Error("拒绝使用重定向到数据根之外的 backups 目录");
   }
-  const stamp = capturedAt.replace(/[:.]/g, "-") + "-" + randomUUID().slice(0, 8);
-  const backupDir = join(canonicalBackups, stamp);
-  mkdirSync(backupDir); // 独占新目录，绝不覆盖以前的备份。
+  if (!dirArg) throw new Error("需要 --dir=<备份目录>（由 backup-cron.sh 创建；官方导出文件已放入其中）");
+  // --dir 由 backup-cron.sh 以仓库根为基准传入（host 与容器内都是 data/backups/...）。
+  const backupDir = resolve(process.cwd(), dirArg);
+  if (dirname(backupDir) !== canonicalBackups || !lstatSync(backupDir).isDirectory()) {
+    throw new Error(`备份目录必须位于 backups/ 下且已存在：${backupDir}`);
+  }
+
   const files: ManifestFile[] = [];
   function recordFile(name: string): void {
     const bytes = readFileSync(join(backupDir, name));
@@ -54,13 +56,6 @@ async function main(): Promise<void> {
   }
   function writeJson(name: string, value: unknown): void {
     writeFileSync(join(backupDir, name), JSON.stringify(value, null, 2) + "\n", { encoding: "utf8", flag: "wx" });
-    recordFile(name);
-  }
-  function copyText(src: string, name: string): void {
-    if (!existsSync(src)) return;
-    const dest = join(backupDir, name);
-    mkdirSync(dirname(dest), { recursive: true });
-    writeFileSync(dest, readFileSync(src), { flag: "wx" });
     recordFile(name);
   }
   function copyTree(srcDir: string, namePrefix: string): void {
@@ -95,70 +90,90 @@ async function main(): Promise<void> {
     if (!existsSync(src)) return null;
     const db = new DatabaseSync(src, { readOnly: true });
     try {
-      // SQLite 自己生成一致副本；不能 checkpoint 后竞态复制主文件/WAL。
-      db.prepare("VACUUM INTO ?").run(join(backupDir, name));
+      db.prepare("VACUUM INTO ?").run(join(backupDir, name)); // 官方一致副本，不手抄 WAL
     } finally { db.close(); }
     recordFile(name);
     return tableCounts(join(backupDir, name));
   }
 
-  writeJson("memory.snapshot.json", {
-    format: "pygmalion.memory.snapshot",
-    version: 1,
-    schema: MEMORY_SCHEMA,
-    backend: "surrealdb",
-    owner,
-    capturedAt,
-    revision: snapshot.revision,
-    records: snapshot.records,
-  });
+  // 官方导出文件：必须已由 backup-cron.sh 用 surreal export 写入本目录（流式，不占内存）。
+  const exportName = "memory-export.surql";
+  if (!existsSync(join(backupDir, exportName))) {
+    throw new Error(`缺少官方导出文件 ${exportName}——请用 deploy/backup-cron.sh 跑（先 /surreal export 流式导出，再执行本脚本）`);
+  }
+  recordFile(exportName);
+
+  // ── SQLite 三库 + 人格文件
   const chatlog = backupSqlite(chatlogPath(), "chat.sqlite3");
   const registry = backupSqlite(registryPath(), "registry.sqlite3");
   const contacts = backupSqlite(contactsPath(), "contacts.sqlite3");
-  for (const name of ["affect.json", "mind.json", "virgo-state.json", "impressions.jsonl", "life.json", "self_narrative.md", "config.json", "persona.md", "behavior.json"]) {
-    const src = ["config.json", "persona.md", "behavior.json"].includes(name)
-      ? join(personaDir(persona), name) : join(memoryDir, name);
-    copyText(src, `persona/${name}`);
-  }
-  copyTree(join(memoryDir, "chats"), "persona/memory/chats");
-  copyTree(join(memoryDir, "minds"), "persona/memory/minds");
-  writeJson("manifest.json", {
-    format: "pygmalion.data-backup", version: 2, complete: true,
-    createdAt: new Date().toISOString(), dataRoot: root, persona, owner,
-    memory: { file: "memory.snapshot.json", revision: snapshot.revision, tables: memoryCounts },
+  copyTree(personasRoot(), "personas");
+  void all;
+
+  // 改动快照：与上一份完整备份逐文件比对，完全一致就不留新份。
+  const digest = createHash("sha256")
+    .update(files.map((f) => `${f.name}\u0000${f.sha256}`).sort().join("\u0001"))
+    .digest("hex");
+  const format = "pygmalion.data-backup-all";
+  const manifest = {
+    format,
+    version: 4,
+    complete: true,
+    createdAt: new Date().toISOString(),
+    dataRoot: root,
+    mode: "all",
+    memory: {
+      file: exportName,
+      tool: "surreal export (official CLI, streamed to stdout)",
+      note: "SurrealQL 全库导出；恢复用官方 surreal import。",
+    },
     chatlog, registry, contacts,
-    scope: "One memory owner only; other personas/avatars require separate snapshots.",
     consistency: "Each database is internally consistent; stop application writes for cross-store consistency.",
-    restore: "Explicit SurrealDB snapshot import required. Copying files alone does not restore memory.",
+    restore: "Restore memory with official surreal import of memory-export.surql; copy files back for SQLite/persona data.",
+    digest,
     files: [...files],
-  });
+  };
+  writeJson("manifest.json", manifest);
 
   // 仅回收本格式的完整备份；不删除未知目录、旧格式、失败的半份或符号链接。
   const completed = readdirSync(canonicalBackups).filter((name) => {
     if (!/^\d{4}-\d{2}-\d{2}T[\d-]+Z-[a-f0-9]{8}$/.test(name)) return false;
     const path = resolve(canonicalBackups, name);
+    if (path === backupDir) return false; // 改动快照与**上一份**比，不是自己
     if (dirname(path) !== canonicalBackups || lstatSync(path).isSymbolicLink() || !lstatSync(path).isDirectory()) return false;
     try {
-      const manifest = JSON.parse(readFileSync(join(path, "manifest.json"), "utf8")) as Record<string, unknown>;
-      return manifest["format"] === "pygmalion.data-backup" && manifest["version"] === 2 && manifest["complete"] === true
-        && manifest["persona"] === persona;
+      const m = JSON.parse(readFileSync(join(path, "manifest.json"), "utf8")) as Record<string, unknown>;
+      return m["format"] === format && m["version"] === manifest.version && m["complete"] === true;
     } catch (error) { logWarn("data-backup", error); return false; }
   }).sort().reverse();
+
+  if (skipUnchanged && completed.length > 0) {
+    try {
+      const latest = JSON.parse(readFileSync(join(canonicalBackups, completed[0]!, "manifest.json"), "utf8")) as Record<string, unknown>;
+      if (latest["digest"] === digest) {
+        rmSync(backupDir, { recursive: true });
+        console.log(`无改动，跳过（与 ${completed[0]} 一致）。当前保留 ${completed.length} 份。`);
+        return;
+      }
+    } catch (error) {
+      logWarn("data-backup/skip-unchanged", error);
+    }
+  }
+
   for (const name of completed.slice(keep)) {
     const target = resolve(canonicalBackups, name);
     if (dirname(target) !== canonicalBackups || target === backupDir || lstatSync(target).isSymbolicLink()
       || realpathSync(target) !== target) throw new Error(`拒绝删除未验证的备份路径：${target}`);
     rmSync(target, { recursive: true });
   }
-  console.log(`\n数据备份完成：${backupDir}`);
-  for (const file of files) console.log(`  ${file.name.padEnd(32)} ${(file.size / 1024).toFixed(1).padStart(9)} KB  ${file.sha256.slice(0, 12)}`);
-  console.log(`\nSurrealDB owner=${repository.storeId} revision=${snapshot.revision}：${JSON.stringify(memoryCounts)}`);
-  console.log(`聊天库：${JSON.stringify(chatlog)}；注册表：${JSON.stringify(registry)}`);
-  console.log("恢复须显式导入 memory.snapshot.json 到匹配的 SurrealDB owner；只复制文件不会恢复记忆。其他 owner 未包含。");
-  console.log(`每库快照一致，跨库一致需要停写；本 persona 保留最近 ${keep} 份完整备份。`);
+
+  console.log(`\n数据备份完成：${backupDir}（保留最近 ${keep} 份）`);
+  console.log(`官方导出：${exportName}；聊天库：${JSON.stringify(chatlog)}；注册表：${JSON.stringify(registry)}；联系人：${JSON.stringify(contacts)}`);
+  for (const file of files) console.log(`  ${file.name.padEnd(36)} ${(file.size / 1024).toFixed(1).padStart(9)} KB  ${file.sha256.slice(0, 12)}`);
+  console.log("恢复：官方 surreal import 导回记忆；SQLite/人格文件直接复制回去。");
 }
 
 main().catch((error: unknown) => {
-  console.error(`[备份失败] ${error instanceof Error ? error.message : String(error)}\n未完成备份不能用于完整恢复；请核对 SurrealDB 配置与输出目录。`);
+  console.error(`[备份失败] ${error instanceof Error ? error.message : String(error)}`);
   process.exitCode = 1;
 });

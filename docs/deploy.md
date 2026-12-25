@@ -160,6 +160,22 @@ docker compose exec -T pygmalion sh -c 'grep -c "特征字符串" /app/src/某�
 
 ---
 
+## 四点半、自动备份（每半天一次，改动快照）
+
+`deploy/backup-cron.sh`：SurrealDB 记忆用**官方 `surreal export` 流式导出**（不整表拉进
+Node，实测自造 SDK 全表导出把 512m 数据库容器打到 OOM 重启）；SQLite 三库用官方
+`VACUUM INTO`；人格/状态文件直接复制。与上一份完整备份逐文件哈希比对，**无改动不落
+新份**；保留最近 48 份。
+
+```bash
+# 服务器上 crontab -e 加一行（每天 03:17 / 15:17 各一次）：
+17 3,15 * * *  /www/ubuntu/pygmalion/deploy/backup-cron.sh >> /www/ubuntu/pygmalion/data/logs/backup-cron.log 2>&1
+```
+
+- 备份落在 `data/backups/<时间戳>/`：`memory-export.surql`（全库）+ 三个 SQLite + `personas/`；
+- 恢复：官方 `surreal import` 导回记忆，SQLite/人格文件复制回去；
+- 手动跑一次：`sh deploy/backup-cron.sh`。
+
 ## 五、nginx 反代到 /pygmalion 子路径
 
 证书和 server 块你那边已经有了，**只要在这个域名对应的 server 里加一段 location**：
