@@ -406,6 +406,11 @@ function describeConversationMember(participant: Participant): MemberDescriptor 
   }
   if (participant.kind === "human") {
     const contact = contactForParticipant(participant.id);
+    if (contact?.role === "host") {
+      // 对其他人来说，主显示为他的登录名；"你" 只适合主自己的视角
+      const account = getWebAccountByContact(contact.id);
+      return { kind: "human", name: account?.username ?? contact.displayName, contactId: contact.id };
+    }
     return {
       kind: "human",
       name: contact?.displayName ?? participant.displayName ?? participant.handle,
