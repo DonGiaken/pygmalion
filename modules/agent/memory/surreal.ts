@@ -180,15 +180,27 @@ function resultHits(value: unknown): MemorySearchHit[] {
   return hits;
 }
 
+/** 服务端把请求当匿名执行（token 因重连/数据库重启被作废，SDK 仍缓存着它）。 */
+function isAnonymousAccessError(error: unknown): boolean {
+  return error instanceof Error && error.name === "NotAllowedError" && /anonymous/i.test(error.message);
+}
+
 /**
  * Every SurrealDB RPC goes through here so the trace log can show each read/write,
  * its duration, row count and failure. Successful operations go to the debug trace;
  * failures also reach errors.log through the existing repository error reporting.
+ *
+ * 匿名访问错误（NotAllowedError: Anonymous access...）在这里自愈：用官方
+ * `invalidate()` 清掉会话与 resolver 的凭据缓存，下一次请求由 resolver 重新
+ * signin，然后重放一次当前语句。2026-12-26 服务器日志里 WS 重连后
+ * `UnexpectedConnectionError` → 后续请求全部匿名就是这个状态；SDK 的缓存
+ * 要等到 token 快过期才会重签，期间每条记忆操作都失败。
  */
 async function tracedQuery<T>(
   meta: SurrealQueryTrace,
   run: () => Promise<T>,
   rowsOf?: (result: T) => number | undefined,
+  recovered = false,
 ): Promise<T> {
   const startedAt = Date.now();
   const detail = traceEnabled()
@@ -207,6 +219,15 @@ async function tracedQuery<T>(
     emitSurreal("surreal-query", {
       ...meta, ...detail, ok: false, durationMs: Date.now() - startedAt, error: errorSummary(error),
     });
+    if (!recovered && isAnonymousAccessError(error) && sharedClient) {
+      logWarn("memory/surreal/re-auth", `session was treated as anonymous at stage ${meta.stage}; invalidating and retrying once`);
+      try {
+        await sharedClient.invalidate();
+      } catch (invalidateError: unknown) {
+        logWarn("memory/surreal/invalidate", invalidateError);
+      }
+      return tracedQuery(meta, run, rowsOf, true);
+    }
     throw error;
   }
 }
