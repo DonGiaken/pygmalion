@@ -60,6 +60,14 @@ function makeBundle(dir: string, options: FixtureOptions): string {
     traits: { extraversion: 40, openness: 60, agreeableness: 70, conscientiousness: 50 },
     bands: { extraversion: "moderate", openness: "moderate", agreeableness: "moderate", conscientiousness: "moderate" },
     typeLabel: "INFP", chronotype: "night", chronotypeDrift: 0, moodBaseline: 0.025,
+    // 人格协议 v0.3 必需接口
+    motivation: { mission: "把镇上的人从矿难里救出来。", letter: null, never: ["说谎", "见死不救"] },
+    disposition: { bigFive: { openness: 60, conscientiousness: 50, extraversion: 40, agreeableness: 70, neuroticism: 45 }, typeLabel: "INFP", values: ["诚实", "守约"], knowledgeBoundary: "青石镇与周边；石匠手艺。" },
+    expression: { style: "短句，平实，偶尔一句玩笑。", habits: ["嗯", "行吧"], bands: { extraversion: "moderate", openness: "moderate", agreeableness: "moderate", conscientiousness: "moderate" } },
+    appearance: { age: "二十岁上下", build: "精瘦", face: "常年日晒", clothing: "粗布短衣", marks: ["左手虎口茧"] },
+    voice: { quality: "沙哑", pace: "慢", habit: "说话前先嗯一声" },
+    senses: { smell: null, taste: null, body: "坐不住，总在摆弄石料" },
+    strategies: [],
   };
   const behavior = {
     schema: 3, id,
@@ -241,11 +249,15 @@ console.log("\n── 拒绝路径 ──");
 {
   const dir = temporaryDir("imp-pro-${UID}-");
   makeBundle(dir, { id: `imp-pro-${UID}`, pronoun: "它" });
+  const okResult = await importBundle(dir, { yes: false });
+  if (okResult.ok) ok("pronoun「它」（非人生物）合法");
+  else bad("pronoun「它」合法", JSON.stringify(okResult.errors));
+  makeBundle(dir, { id: `imp-pro-${UID}`, pronoun: "一个特别长的代词串超过八个字" });
   const result = await importBundle(dir, { yes: false });
   if (!result.ok && result.errors.some((e) => e.includes("pronoun"))) {
-    ok("pronoun 非法拒绝");
+    ok("pronoun 超长拒绝");
   } else {
-    bad("pronoun 非法拒绝", JSON.stringify(result.errors));
+    bad("pronoun 超长拒绝", JSON.stringify(result.errors));
   }
 }
 

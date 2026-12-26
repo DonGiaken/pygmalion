@@ -24,6 +24,7 @@ import { tmpdir } from "node:os";
 import { join, relative, sep } from "node:path";
 import { logError, logWarn } from "../shared/log.ts";
 import { personaDir, personaMemoryDir } from "../shared/paths.ts";
+import { renderPersonaMarkdown, type PersonaConfig } from "./persona/index.ts";
 import { getPersonaRecord, syncPersonaFromDisk } from "../shared/registry.ts";
 import { createMemoryRepository } from "./memory/surreal.ts";
 import {
@@ -236,7 +237,9 @@ function loadPersonaJson(dir: string, manifest: Record<string, unknown>, ctx: Im
   if (id !== manifest["personaId"]) ctx.fail(`persona.json 的 id 与 manifest.personaId 不一致：${String(id)} ≠ ${String(manifest["personaId"])}`);
   if (typeof persona["displayName"] !== "string" || persona["displayName"].trim() === "") ctx.fail("persona.json 缺 displayName");
   const pronoun = persona["pronoun"];
-  if (pronoun !== "她" && pronoun !== "他" && pronoun !== "TA") ctx.fail(`persona.json 的 pronoun 必须是 她/他/TA：${String(pronoun)}`);
+  if (typeof pronoun !== "string" || pronoun.trim() === "" || [...pronoun].length > 8) {
+    ctx.fail(`persona.json 的 pronoun 必须是非空的 1–8 字符自由字符串（他/她/它/祂/TA 等）：${String(pronoun)}`);
+  }
   const kind = persona["kind"];
   if (kind !== "persona" && kind !== "mira" && kind !== "character") ctx.fail(`persona.json 的 kind 未注册：${String(kind)}`);
   const traits = asObj(persona["traits"]);
@@ -251,6 +254,47 @@ function loadPersonaJson(dir: string, manifest: Record<string, unknown>, ctx: Im
   if (persona["chronotype"] !== "morning" && persona["chronotype"] !== "night") ctx.fail(`chronotype 必须是 morning/night：${String(persona["chronotype"])}`);
   const mood = persona["moodBaseline"];
   if (mood !== undefined && (typeof mood !== "number" || mood < -0.25 || mood > 0.25)) ctx.fail(`moodBaseline 必须在 [-0.25, 0.25]：${String(mood)}`);
+
+  // ── 人格协议 v0.3 必需接口：缺字段直接拒绝（像 TS interface，编译不过）──
+  const motivation = asObj(persona["motivation"]);
+  if (!motivation) ctx.fail("persona.json 缺 motivation（v0.3 必需：mission/letter/never）");
+  else {
+    if (typeof motivation["mission"] !== "string" || motivation["mission"].trim() === "") ctx.fail("motivation.mission 必须是非空字符串");
+    if (!Array.isArray(motivation["never"])) ctx.fail("motivation.never 必须是数组");
+    if (motivation["letter"] !== null && motivation["letter"] !== undefined && typeof motivation["letter"] !== "string") ctx.fail("motivation.letter 必须是字符串或 null");
+  }
+  const disposition = asObj(persona["disposition"]);
+  if (!disposition) ctx.fail("persona.json 缺 disposition（v0.3 必需：bigFive/typeLabel/values/knowledgeBoundary）");
+  else {
+    if (!Array.isArray(disposition["values"])) ctx.fail("disposition.values 必须是数组");
+    if (typeof disposition["knowledgeBoundary"] !== "string" || disposition["knowledgeBoundary"].trim() === "") ctx.fail("disposition.knowledgeBoundary 必须是非空字符串");
+  }
+  const expression = asObj(persona["expression"]);
+  if (!expression) ctx.fail("persona.json 缺 expression（v0.3 必需：style/habits/bands）");
+  else {
+    if (typeof expression["style"] !== "string" || expression["style"].trim() === "") ctx.fail("expression.style 必须是非空字符串");
+    if (!Array.isArray(expression["habits"])) ctx.fail("expression.habits 必须是数组");
+  }
+  const appearance = asObj(persona["appearance"]);
+  if (!appearance) ctx.fail("persona.json 缺 appearance（v0.3 必需：age/build/face/clothing/marks）");
+  else {
+    for (const key of ["age", "build", "face", "clothing"]) {
+      if (typeof appearance[key] !== "string" || appearance[key].trim() === "") ctx.fail(`appearance.${key} 必须是非空字符串（无记载写「无记载」）`);
+    }
+    if (!Array.isArray(appearance["marks"])) ctx.fail("appearance.marks 必须是数组");
+  }
+  const voice = asObj(persona["voice"]);
+  if (!voice) ctx.fail("persona.json 缺 voice（v0.3 必需：quality/pace/habit）");
+  else {
+    for (const key of ["quality", "pace", "habit"]) {
+      if (typeof voice[key] !== "string" || voice[key].trim() === "") ctx.fail(`voice.${key} 必须是非空字符串`);
+    }
+  }
+  const senses = asObj(persona["senses"]);
+  if (!senses) ctx.fail("persona.json 缺 senses（v0.3 必需：smell/taste/body）");
+  else if (typeof senses["body"] !== "string" || senses["body"].trim() === "") ctx.fail("senses.body 必须是非空字符串");
+  if (!Array.isArray(persona["strategies"])) ctx.fail("persona.json 缺 strategies 数组（v0.3 必需，可为空数组）");
+
   return persona;
 }
 
@@ -441,7 +485,11 @@ async function importDirectory(bundleDir: string, yes: boolean, ctx: ImportConte
   const pronoun = String(persona["pronoun"]);
 
   const behaviorJson = loadBehaviorJson(bundleDir, ctx);
-  const personaMd = readText(bundleDir, "persona.md", ctx);
+  // ★ persona.md = 确定性渲染产物：v0.3 包（含 motivation）一律由
+  //   renderPersonaMarkdown(persona.json) 重渲染，JSON 是唯一权威，
+  //   手改包里的 persona.md 不会生效。
+  const renderedMd = renderPersonaMarkdown(persona as unknown as PersonaConfig);
+  const personaMd = (persona["motivation"] ? renderedMd : readText(bundleDir, "persona.md", ctx));
   const selfNarrative = readText(bundleDir, "self_narrative.md", ctx);
   if (personaMd !== null && personaMd.trim().length === 0) ctx.fail("persona.md 为空");
   if (selfNarrative !== null && selfNarrative.trim().length === 0) ctx.fail("self_narrative.md 为空");

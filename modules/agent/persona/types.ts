@@ -40,8 +40,62 @@ export interface BigFive {
 
 export type Chronotype = "morning" | "night";
 
-/** 人称代词（用于提示词模板与展示）。缺省按「她」。 */
-export type Pronoun = "她" | "他" | "TA";
+/**
+ * 人称代词（用于提示词模板与展示）。缺省按「她」。
+ * ★ 自由字符串：他/她/它/祂/TA 等；非人生物与神明用「它」「祂」。
+ *   渲染层是纯替换，不挑字；协议 schema 限 1–8 字符。
+ */
+export type Pronoun = string;
+
+/** 人格协议 v0.3 · 动机（意根，最核心）：mission 必填，letter 是 loveletter 散文，never 是红线。 */
+export interface PersonaMotivation {
+  mission: string;
+  letter: string | null;
+  never: string[];
+}
+
+/** 人格协议 v0.3 · 底色补充（大五/typeLabel 已有顶层字段）。 */
+export interface PersonaDisposition {
+  values: string[];
+  knowledgeBoundary: string;
+}
+
+/** 人格协议 v0.3 · 表达（口）。bands 已有顶层字段。 */
+export interface PersonaExpression {
+  style: string;
+  habits: string[];
+}
+
+/** 人格协议 v0.3 · 外在（眼）。无记载的项显式写「无记载」。 */
+export interface PersonaAppearance {
+  age: string;
+  build: string;
+  face: string;
+  clothing: string;
+  marks: string[];
+}
+
+/** 人格协议 v0.3 · 声音（耳）。 */
+export interface PersonaVoice {
+  quality: string;
+  pace: string;
+  habit: string;
+}
+
+/** 人格协议 v0.3 · 鼻舌身。 */
+export interface PersonaSenses {
+  smell: string | null;
+  taste: string | null;
+  body: string;
+}
+
+/** 人格协议 v0.3 · 关系策略（L2.5）：对什么人用什么策略。 */
+export interface PersonaStrategy {
+  toward: string;
+  attitude: string;
+  tactics: string[];
+  basis?: string[];
+}
 
 export interface PersonaConfig {
   id: string;
@@ -66,4 +120,13 @@ export interface PersonaConfig {
   seed?: number;
   createdAt?: string;
   generatedBy?: string;
+
+  // ── 人格协议 v0.3 新增（旧包缺省：渲染时对应节省略）──
+  motivation?: PersonaMotivation;
+  disposition?: PersonaDisposition;
+  expression?: PersonaExpression;
+  appearance?: PersonaAppearance;
+  voice?: PersonaVoice;
+  senses?: PersonaSenses;
+  strategies?: PersonaStrategy[];
 }

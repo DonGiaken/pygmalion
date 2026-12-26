@@ -236,12 +236,66 @@ export function renderPersonaMarkdown(config: PersonaConfig): string {
     profileLines.push(`- **神经质** ${NEUROTICISM_PROFILE[neuroticismBandOf(neuroticism)]}`);
   }
 
+  // ── 人格协议 v0.3：动机/底色/表达/外在/声音/体感/策略按结构化字段确定性渲染 ──
+  const v03: string[] = [];
+  if (config.motivation) {
+    const m = config.motivation;
+    v03.push("## 动机", "", m.mission, "");
+    if (m.never.length > 0) v03.push("绝不做：", ...m.never.map((line) => `- ${line}`), "");
+    if (m.letter) v03.push("## 动机自白（loveletter）", "", m.letter, "");
+  }
+  const dispositionLines = [...profileLines];
+  if (config.disposition?.values.length) {
+    dispositionLines.push(`- **价值观** ${config.disposition.values.join("；")}`);
+  }
+  if (config.disposition?.knowledgeBoundary) {
+    dispositionLines.push(`- **知识边界** ${config.disposition.knowledgeBoundary}`);
+  }
+  if (config.expression) {
+    v03.push("## 表达", "", config.expression.style, "");
+    if (config.expression.habits.length > 0) {
+      v03.push("口头禅/习惯句式：", ...config.expression.habits.map((line) => `- ${line}`), "");
+    }
+  }
+  if (config.appearance) {
+    const a = config.appearance;
+    v03.push(
+      "## 外在（眼）", "",
+      `- 年龄：${a.age}`,
+      `- 体态：${a.build}`,
+      `- 面容：${a.face}`,
+      `- 衣着：${a.clothing}`,
+      a.marks.length > 0 ? `- 标志：${a.marks.join("；")}` : "- 标志：无",
+      "",
+    );
+  }
+  if (config.voice) {
+    const v = config.voice;
+    v03.push("## 声音（耳）", "", `- 音色：${v.quality}`, `- 语速：${v.pace}`, `- 习惯：${v.habit}`, "");
+  }
+  if (config.senses) {
+    const n = config.senses;
+    v03.push("## 体感（鼻舌身）", "", `- 身体/小动作：${n.body}`);
+    if (n.smell) v03.push(`- 气味：${n.smell}`);
+    if (n.taste) v03.push(`- 味觉：${n.taste}`);
+    v03.push("");
+  }
+  if (config.strategies && config.strategies.length > 0) {
+    v03.push("## 关系与策略", "");
+    for (const strategy of config.strategies) {
+      v03.push(`- **${strategy.toward}**：${strategy.attitude}`);
+      for (const tactic of strategy.tactics) v03.push(`  - ${tactic}`);
+    }
+    v03.push("");
+  }
+
   const markdown = `# ${config.displayName}
 
 > 由人格生成器（src/persona）生成。**不要手工编辑** —— 改人格应重新生成。
 > 类型标签：**${label}**（仅用于展示与调试；判断依据是下面的分数与底色）
 > 分档：${bandText}
 
+${v03.join("\n")}
 ## 分数
 
 | 维度 | 分数 | 含义 |
@@ -250,7 +304,7 @@ ${scoreRows.join("\n")}
 
 ## 人格底色
 
-${profileLines.join("\n")}
+${dispositionLines.join("\n")}
 
 ## 边界
 
