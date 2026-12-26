@@ -85,9 +85,15 @@ const RETRY_WRITE = {
 
 export class SurrealMemoryError extends Error {
   readonly code: SurrealMemoryErrorCode;
-  constructor(code: SurrealMemoryErrorCode, message: string) { super(message); this.name = "SurrealMemoryError"; this.code = code; }
+  constructor(code: SurrealMemoryErrorCode, message: string, cause?: unknown) {
+    super(message, cause === undefined ? undefined : { cause });
+    this.name = "SurrealMemoryError";
+    this.code = code;
+  }
 }
-function fail(code: SurrealMemoryErrorCode, message: string): never { throw new SurrealMemoryError(code, message); }
+function fail(code: SurrealMemoryErrorCode, message: string, cause?: unknown): never {
+  throw new SurrealMemoryError(code, message, cause);
+}
 
 /** 统一走同一条 trace：由 LLM_TRACE 开关控制，写入 logs/trace.log。 */
 function emitSurreal(event: string, data: Record<string, unknown>): void {
@@ -482,15 +488,15 @@ function mapMemoryFailure(stage: string, error: unknown): never {
   if (error instanceof SurrealMemoryError) throw error;
   reportMemoryFailure(stage, error);
   if (error instanceof TypeError && /fetch failed/i.test(error.message)) {
-    fail("transport", `SurrealDB memory ${stage} lost the HTTP connection to the database; retried automatically.`);
+    fail("transport", `SurrealDB memory ${stage} lost the HTTP connection to the database; retried automatically.`, error);
   }
   const name = error instanceof Error ? error.name : "";
-  if (name === "TimeoutError") fail("timeout", `SurrealDB memory ${stage} timed out.`);
-  if (name === "HttpConnectionError") fail("http", `SurrealDB memory ${stage} received an error response from the database.`);
+  if (name === "TimeoutError") fail("timeout", `SurrealDB memory ${stage} timed out.`, error);
+  if (name === "HttpConnectionError") fail("http", `SurrealDB memory ${stage} received an error response from the database.`, error);
   if (name === "NotAllowedError" || name === "AuthenticationError" || name === "AuthResolverError") {
-    fail("auth", `SurrealDB memory ${stage} lost authentication; the next request signs in again.`);
+    fail("auth", `SurrealDB memory ${stage} lost authentication; the next request signs in again.`, error);
   }
-  fail("unavailable", `SurrealDB memory ${stage} failed.`);
+  fail("unavailable", `SurrealDB memory ${stage} failed.`, error);
 }
 
 export class SurrealMemoryRepository implements MemoryRepository {
