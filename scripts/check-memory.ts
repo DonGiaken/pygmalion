@@ -19,10 +19,10 @@
 
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { createMemoryRepository } from "../src/memory/surreal.ts";
+import { createMemoryRepository } from "../modules/agent/memory/surreal.ts";
 
-import { personaMemoryDir } from "../src/paths.ts";
-import { resolveDefaultPersonaId } from "../src/registry.ts";
+import { personaMemoryDir } from "../modules/shared/paths.ts";
+import { resolveDefaultPersonaId } from "../modules/shared/registry.ts";
 
 /** mock 服务会用来冒充用户的固定假信息 */
 const MOCK_FIXTURES = ["团子", "产品经理", "上海", "失眠"];

@@ -14,11 +14,11 @@
  *   pnpm calibrate --pairs=500
  */
 
-import { createMemoryRepository } from "../src/memory/surreal.ts";
+import { createMemoryRepository } from "../modules/agent/memory/surreal.ts";
 
-import { cosine } from "../src/embed.ts";
-import { personaMemoryDir } from "../src/paths.ts";
-import { resolveDefaultPersonaId } from "../src/registry.ts";
+import { cosine } from "../modules/agent/embed.ts";
+import { personaMemoryDir } from "../modules/shared/paths.ts";
+import { resolveDefaultPersonaId } from "../modules/shared/registry.ts";
 
 const pairsArg = process.argv.find((a) => a.startsWith("--pairs="));
 const PAIRS = pairsArg ? Number(pairsArg.split("=")[1]) : 300;

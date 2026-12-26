@@ -11,11 +11,11 @@
  *   node --env-file=.env --experimental-strip-types scripts/migrate-avatar-scope.ts --yes      # 实际写入
  */
 import { Surreal } from "surrealdb";
-import { listAvatars } from "../src/registry.ts";
-import { personaMemoryDir } from "../src/paths.ts";
-import { avatarMemoryScope, CANONICAL_SCOPE_ID, memoryIdentity } from "../src/memory/repository.ts";
-import { resolveRemoteOptions } from "../src/memory/surreal.ts";
-import { createMemoryRepository } from "../src/memory/surreal.ts";
+import { listAvatars } from "../modules/shared/registry.ts";
+import { personaMemoryDir } from "../modules/shared/paths.ts";
+import { avatarMemoryScope, CANONICAL_SCOPE_ID, memoryIdentity } from "../modules/agent/memory/repository.ts";
+import { resolveRemoteOptions } from "../modules/agent/memory/surreal.ts";
+import { createMemoryRepository } from "../modules/agent/memory/surreal.ts";
 
 console.log("[migrate] 启动", new Date().toISOString());
 const yes = process.argv.includes("--yes");

@@ -16,11 +16,11 @@
  */
 
 import { existsSync } from "node:fs";
-import { createMemoryRepository } from "../src/memory/surreal.ts";
+import { createMemoryRepository } from "../modules/agent/memory/surreal.ts";
 import { DatabaseSync } from "node:sqlite";
 
-import { chatlogPath, dataRoot, personaMemoryDir } from "../src/paths.ts";
-import { resolveDefaultPersonaId } from "../src/registry.ts";
+import { chatlogPath, dataRoot, personaMemoryDir } from "../modules/shared/paths.ts";
+import { resolveDefaultPersonaId } from "../modules/shared/registry.ts";
 
 const JSON_ONLY = process.argv.includes("--json");
 const personaArg = process.argv.find((a) => a.startsWith("--persona="));

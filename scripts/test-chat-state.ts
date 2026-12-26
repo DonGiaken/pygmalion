@@ -27,7 +27,7 @@ import {
   tickChatState,
   tickVirgoState,
   virgoStatePath,
-} from "../src/chat-state.ts";
+} from "../modules/agent/chat-state.ts";
 
 let pass = 0;
 let fail = 0;

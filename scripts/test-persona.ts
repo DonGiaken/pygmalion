@@ -21,8 +21,8 @@ import {
   mbtiToTraits,
   renderPersonaMarkdown,
   typeLabelOf,
-} from "../src/persona/index.ts";
-import type { PersonaConfig, Traits } from "../src/types.ts";
+} from "../modules/agent/persona/index.ts";
+import type { PersonaConfig, Traits } from "../modules/agent/types.ts";
 
 let pass = 0;
 let fail = 0;

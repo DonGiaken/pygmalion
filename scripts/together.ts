@@ -15,12 +15,12 @@
  */
 
 import { basename, dirname, join, resolve } from "node:path";
-import { logWarn } from "../src/log.ts";
+import { logWarn } from "../modules/shared/log.ts";
 import { cpSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { createInterface } from "node:readline/promises";
 
-import { assertNotRealData, personaDir, personasRoot } from "../src/paths.ts";
-import { mirrorLine, shouldMirror } from "../src/mirror.ts";
+import { assertNotRealData, personaDir, personasRoot } from "../modules/shared/paths.ts";
+import { mirrorLine, shouldMirror } from "../modules/agent/mirror.ts";
 
 type Json = Record<string, unknown>;
 
@@ -40,7 +40,7 @@ function loadUser(path: string): string[] {
 
 // 演示只借用源人格文件；记忆使用进程内 test repository，绝不接触远端 owner。
 let temporaryDir: string | undefined;
-let session: import("../src/session.ts").Session | undefined;
+let session: import("../modules/agent/session.ts").Session | undefined;
 function createTestPersona(): string {
   const source = personaDir("virgo");
   process.env["PYGMALION_TEST"] = "1";
@@ -90,8 +90,8 @@ async function main(): Promise<void> {
   if (corpus.length < 20) { console.error(`样本不足：${corpus.length}`); process.exitCode = 1; return; }
 
   const dir = createTestPersona();
-  const { readLlmConfig } = await import("../src/llm.ts");
-  const { Session } = await import("../src/session.ts");
+  const { readLlmConfig } = await import("../modules/shared/llm.ts");
+  const { Session } = await import("../modules/agent/session.ts");
   session = new Session(basename(dir), readLlmConfig());
   await session.ready();
   const rl = createInterface({ input: process.stdin, output: process.stdout });

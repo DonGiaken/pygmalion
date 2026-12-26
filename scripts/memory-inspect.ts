@@ -13,9 +13,9 @@
  * 默认显示 100 条 trace；--filter=名字 只显示文本包含该子串的记录；
  * --limit=N 调整条数；--full 不截断文本。
  */
-import { personaMemoryDir } from "../src/paths.ts";
-import { logWarn } from "../src/log.ts";
-import { createMemoryRepository } from "../src/memory/surreal.ts";
+import { personaMemoryDir } from "../modules/shared/paths.ts";
+import { logWarn } from "../modules/shared/log.ts";
+import { createMemoryRepository } from "../modules/agent/memory/surreal.ts";
 
 interface Options {
   persona: string;

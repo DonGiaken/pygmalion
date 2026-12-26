@@ -12,8 +12,8 @@ let fail = 0;
 const ok = (name: string) => { pass++; console.log(`  ✓ ${name}`); };
 const bad = (name: string, detail: string) => { fail++; console.log(`  ✗ ${name} — ${detail}`); };
 
-const voice = await import("../src/voice.ts");
-const registry = await import("../src/registry.ts");
+const voice = await import("../modules/agent/voice.ts");
+const registry = await import("../modules/shared/registry.ts");
 
 // ── 纯函数 ────────────────────────────────────────────────
 console.log("\n── 音色参数校验 ──");

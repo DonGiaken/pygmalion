@@ -13,9 +13,9 @@
  * 全部不需要 API key。
  */
 
-import { thinkDelayMs, trimWindow } from "../src/session.ts";
-import { looksIncomplete } from "../src/timing.ts";
-import { describeEnergy, energyAt } from "../src/state.ts";
+import { thinkDelayMs, trimWindow } from "../modules/agent/session.ts";
+import { looksIncomplete } from "../modules/shared/timing.ts";
+import { describeEnergy, energyAt } from "../modules/agent/state.ts";
 import {
   applyAgentTurn,
   applyDecay,
@@ -26,14 +26,14 @@ import {
   caresFromFacts,
   defaultAffect,
   intimacyCeiling,
-} from "../src/affect.ts";
+} from "../modules/agent/affect.ts";
 import {
   addThought,
   dueThoughts,
   sampleThoughtDelay,
   tickMind,
   type Mind,
-} from "../src/mind.ts";
+} from "../modules/agent/mind.ts";
 
 let pass = 0;
 let fail = 0;

@@ -18,13 +18,13 @@
  */
 
 import { createHash } from "node:crypto";
-import { logWarn } from "../src/log.ts";
+import { logWarn } from "../modules/shared/log.ts";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 
-import { ChatLog, type Message } from "../src/chatlog/index.ts";
-import { chatlogPath, personaMemoryDir } from "../src/paths.ts";
-import { resolveDefaultPersonaId } from "../src/registry.ts";
+import { ChatLog, type Message } from "../modules/shared/chatlog/index.ts";
+import { chatlogPath, personaMemoryDir } from "../modules/shared/paths.ts";
+import { resolveDefaultPersonaId } from "../modules/shared/registry.ts";
 
 const args = process.argv.slice(2);
 const arg = (name: string): string | undefined =>

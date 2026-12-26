@@ -14,10 +14,10 @@ import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 
-import { createMemoryRepository } from "../src/memory/surreal.ts";
-import { memoryIdentity, validateMemoryChange, validateMemoryRecords, type MemoryChange, type MemoryRecord, type MemoryTable } from "../src/memory/repository.ts";
-import { personaMemoryDir } from "../src/paths.ts";
-import { resolveDefaultPersonaId } from "../src/registry.ts";
+import { createMemoryRepository } from "../modules/agent/memory/surreal.ts";
+import { memoryIdentity, validateMemoryChange, validateMemoryRecords, type MemoryChange, type MemoryRecord, type MemoryTable } from "../modules/agent/memory/repository.ts";
+import { personaMemoryDir } from "../modules/shared/paths.ts";
+import { resolveDefaultPersonaId } from "../modules/shared/registry.ts";
 
 const personaArg = process.argv.find((a) => a.startsWith("--persona="));
 const persona = personaArg ? personaArg.slice("--persona=".length) : (resolveDefaultPersonaId() ?? "virgo");

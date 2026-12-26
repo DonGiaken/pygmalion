@@ -5,7 +5,7 @@
  * 联网的部分（真去 X / B 站）由 `pnpm mira social --dry` 手工验证。
  */
 
-import { parseXTimeline, xReady } from "../src/social.ts";
+import { parseXTimeline, xReady } from "../modules/agent/social.ts";
 
 let pass = 0;
 let fail = 0;
@@ -68,7 +68,7 @@ console.log("\n── 配置守卫 ──");
 
 console.log("\n── 生活时刻：印象归一化与节律守卫 ──");
 {
-  const { coerceBrowseImpressions, shouldBrowse } = await import("../src/life.ts");
+  const { coerceBrowseImpressions, shouldBrowse } = await import("../modules/agent/life.ts");
 
   eq(
     "LLM 输出归一化",
@@ -112,7 +112,7 @@ console.log("\n── 生活时刻：印象归一化与节律守卫 ──");
 
 console.log("\n── 生活时刻：浏览记忆归一化（2026-12 用户拍板：浏览也要有记忆）──");
 {
-  const { coerceBrowseMemories } = await import("../src/life.ts");
+  const { coerceBrowseMemories } = await import("../modules/agent/life.ts");
 
   eq(
     "记忆输出归一化（confidence/importance 夹进低档）",

@@ -8,7 +8,7 @@
  */
 
 import { readFileSync } from "node:fs";
-import { logWarn } from "../src/log.ts";
+import { logWarn } from "../modules/shared/log.ts";
 
 import {
   FEATURE_NAMES,
@@ -18,7 +18,7 @@ import {
   messageFeatures,
   trainLogistic,
   predict,
-} from "../src/discriminator.ts";
+} from "../modules/agent/discriminator.ts";
 
 type Json = Record<string, unknown>;
 

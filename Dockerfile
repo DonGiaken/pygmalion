@@ -11,9 +11,10 @@ WORKDIR /app
 COPY package.json pnpm-lock.yaml ./
 RUN corepack enable && pnpm install --prod --frozen-lockfile
 COPY package.json ./
-COPY src ./src
+COPY modules ./modules
+COPY apps ./apps
 COPY prompts ./prompts
-COPY public ./public
+COPY modules/chat/public ./modules/chat/public
 COPY seed ./seed
 COPY deploy/entrypoint.sh ./entrypoint.sh
 RUN chmod +x ./entrypoint.sh

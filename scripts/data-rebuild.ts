@@ -22,10 +22,10 @@
  * NOT a claim of constant-memory rebuild overall. No content is printed.
  */
 import { resolve } from "node:path";
-import { logWarn } from "../src/log.ts";
+import { logWarn } from "../modules/shared/log.ts";
 import { pathToFileURL } from "node:url";
-import { ChatRebuildReader, MIRROR_CONVERSATION_ID, type RebuildMessage } from "../src/chatlog/rebuild-reader.ts";
-import { chatlogPath, personaMemoryDir } from "../src/paths.ts";
+import { ChatRebuildReader, MIRROR_CONVERSATION_ID, type RebuildMessage } from "../modules/shared/chatlog/rebuild-reader.ts";
+import { chatlogPath, personaMemoryDir } from "../modules/shared/paths.ts";
 
 export class RebuildCliError extends Error {}
 export interface RebuildOptions {
@@ -137,8 +137,8 @@ export async function main(args = process.argv.slice(2)): Promise<void> {
     // Keep all env/config/network-capable modules strictly behind write consent.
     console.log("正在加载应用同一 owner；只追加/去重，不清空、不导入旧 SQLite。目标缓存会加载完整 owner，非全流程常量内存。");
     const [{ MemoryStore }, { Extractor }, { readLlmConfig }, { rememberChatMessage }] = await Promise.all([
-      import("../src/memory.ts"), import("../src/extract.ts"), import("../src/llm.ts"),
-      import("../src/conversation-memory.ts"),
+      import("../modules/agent/memory.ts"), import("../modules/agent/extract.ts"), import("../modules/shared/llm.ts"),
+      import("../modules/agent/conversation-memory.ts"),
     ]);
     const memory = new MemoryStore(personaMemoryDir(options.avatar));
     const extractor = new Extractor(readLlmConfig());

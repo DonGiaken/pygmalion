@@ -18,11 +18,11 @@
  */
 
 import { readFileSync } from "node:fs";
-import { logWarn } from "../src/log.ts";
+import { logWarn } from "../modules/shared/log.ts";
 
-import { chat, readLlmConfig } from "../src/llm.ts";
-import { buildMiraProfile, generateAsMira } from "../src/mira.ts";
-import type { StyledMessage } from "../src/style.ts";
+import { chat, readLlmConfig } from "../modules/shared/llm.ts";
+import { buildMiraProfile, generateAsMira } from "../modules/agent/mira.ts";
+import type { StyledMessage } from "../modules/agent/style.ts";
 
 type Json = Record<string, unknown>;
 

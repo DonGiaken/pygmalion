@@ -15,14 +15,14 @@
  * - --keep=N：保留最近 N 份完整备份（默认 24）。
  */
 import { createHash } from "node:crypto";
-import { logWarn } from "../src/log.ts";
+import { logWarn } from "../modules/shared/log.ts";
 import {
   existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync,
 } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
-import { chatlogPath, contactsPath, dataRoot, personasRoot, registryPath } from "../src/paths.ts";
+import { chatlogPath, contactsPath, dataRoot, personasRoot, registryPath } from "../modules/shared/paths.ts";
 
 interface ManifestFile { name: string; size: number; sha256: string; }
 

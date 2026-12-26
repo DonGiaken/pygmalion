@@ -8,10 +8,10 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { after, test, type TestContext } from "node:test";
-import { bigramVector, testEmbedder, type Embedder } from "../src/embed.ts";
-import type { MemoryEvidence, MemoryWriteContext } from "../src/memory/model.ts";
+import { bigramVector, testEmbedder, type Embedder } from "../modules/agent/embed.ts";
+import type { MemoryEvidence, MemoryWriteContext } from "../modules/agent/memory/model.ts";
 
-import { InMemoryMemoryRepository, MemoryConflictError, type MemoryCommit, type MemorySnapshot, type MemoryTable } from "../src/memory/repository.ts";
+import { InMemoryMemoryRepository, MemoryConflictError, type MemoryCommit, type MemorySnapshot, type MemoryTable } from "../modules/agent/memory/repository.ts";
 
 const originalTestMode = process.env["PYGMALION_TEST"];
 const originalFetch = globalThis.fetch;
@@ -21,7 +21,7 @@ globalThis.fetch = async () => {
   networkAttempts++;
   throw new Error("Network access is forbidden in memory architecture tests");
 };
-const { MemoryStore, halfLifeDays } = await import("../src/memory.ts");
+const { MemoryStore, halfLifeDays } = await import("../modules/agent/memory.ts");
 type Store = InstanceType<typeof MemoryStore>;
 
 after(() => {

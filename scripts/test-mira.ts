@@ -11,7 +11,7 @@
  * 用法：node --experimental-strip-types scripts/test-mira.ts
  */
 
-import { enforceMessageCount } from "../src/session.ts";
+import { enforceMessageCount } from "../modules/agent/session.ts";
 import {
   auc,
   crossValidate,
@@ -20,20 +20,20 @@ import {
   fitStandardizer,
   applyStandardizer,
   predict,
-} from "../src/discriminator.ts";
-import { classifyFacet, facetConfidence, groupByFacet } from "../src/facets.ts";
+} from "../modules/agent/discriminator.ts";
+import { classifyFacet, facetConfidence, groupByFacet } from "../modules/agent/facets.ts";
 import {
   addThought,
   consumeThought,
   dueThoughts,
   sampleThoughtDelay,
   tickMind,
-} from "../src/mind.ts";
-import { describeFeatures, sampleTargetChars, sampleNoPunct } from "../src/mira.ts";
-import { mirrorLine, shouldMirror } from "../src/mirror.ts";
-import { sampleCount, defaultBehavior } from "../src/behavior.ts";
-import { extractStyle, bigrams } from "../src/style.ts";
-import { parseCorpusLines, splitTurns } from "../src/corpus.ts";
+} from "../modules/agent/mind.ts";
+import { describeFeatures, sampleTargetChars, sampleNoPunct } from "../modules/agent/mira.ts";
+import { mirrorLine, shouldMirror } from "../modules/agent/mirror.ts";
+import { sampleCount, defaultBehavior } from "../modules/agent/behavior.ts";
+import { extractStyle, bigrams } from "../modules/agent/style.ts";
+import { parseCorpusLines, splitTurns } from "../modules/agent/corpus.ts";
 import {
   behaviorFromCorpus,
   chronotypeFromTimes,
@@ -42,7 +42,7 @@ import {
   fitMessageCount,
   lengthSpecFromLengths,
   personaConfigFromTraits,
-} from "../src/mira-persona.ts";
+} from "../modules/agent/mira-persona.ts";
 
 let pass = 0;
 let fail = 0;
@@ -397,10 +397,10 @@ console.log("\n── behavior 映射 ──");
 console.log("\n── 人格注册表 ──");
 {
   const fs = await import("node:fs");
-  const { personaDir } = await import("../src/paths.ts");
-  const registry = await import("../src/registry.ts");
-  const promptMod = await import("../src/prompt.ts");
-  const behaviorMod = await import("../src/behavior.ts");
+  const { personaDir } = await import("../modules/shared/paths.ts");
+  const registry = await import("../modules/shared/registry.ts");
+  const promptMod = await import("../modules/agent/prompt.ts");
+  const behaviorMod = await import("../modules/agent/behavior.ts");
 
   const ID_A = "reg-test-a";
   const ID_B = "reg-test-b";

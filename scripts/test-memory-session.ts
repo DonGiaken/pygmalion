@@ -7,12 +7,12 @@ import assert from "node:assert/strict";
 import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
-import { ChatLog, type AppendMessageInput, type Message } from "../src/chatlog/index.ts";
-import type { MemoryStore } from "../src/memory.ts";
-import type { ChatMemoryInput } from "../src/conversation-memory.ts";
-import type { MemoryActivation, MemoryWriteContext, RecallOptions } from "../src/memory/model.ts";
-import type { LoadedPersona, MemorySelection } from "../src/prompt.ts";
-import type { Fact } from "../src/types.ts";
+import { ChatLog, type AppendMessageInput, type Message } from "../modules/shared/chatlog/index.ts";
+import type { MemoryStore } from "../modules/agent/memory.ts";
+import type { ChatMemoryInput } from "../modules/agent/conversation-memory.ts";
+import type { MemoryActivation, MemoryWriteContext, RecallOptions } from "../modules/agent/memory/model.ts";
+import type { LoadedPersona, MemorySelection } from "../modules/agent/prompt.ts";
+import type { Fact } from "../modules/agent/types.ts";
 
 const tempParent = realpathSync(tmpdir());
 const fixtureRoot = mkdtempSync(join(tempParent, "pygmalion-session-regression-"));
@@ -29,12 +29,12 @@ Object.assign(process.env, overrides);
 const originalFetch = globalThis.fetch;
 
 try {
-  const { Session } = await import("../src/session.ts");
-  const { buildContextPrompt, buildMemoryBlock } = await import("../src/prompt.ts");
-  const { defaultAffect } = await import("../src/affect.ts");
-  const { defaultBehavior } = await import("../src/behavior.ts");
-  const { defaultChatState, defaultVirgoState } = await import("../src/chat-state.ts");
-  const { defaultWorkingDrives } = await import("../src/working-memory.ts");
+  const { Session } = await import("../modules/agent/session.ts");
+  const { buildContextPrompt, buildMemoryBlock } = await import("../modules/agent/prompt.ts");
+  const { defaultAffect } = await import("../modules/agent/affect.ts");
+  const { defaultBehavior } = await import("../modules/agent/behavior.ts");
+  const { defaultChatState, defaultVirgoState } = await import("../modules/agent/chat-state.ts");
+  const { defaultWorkingDrives } = await import("../modules/agent/working-memory.ts");
   const now = new Date(overrides.PYGMALION_NOW);
   function makeWorkingMemory() {
     return {
@@ -390,14 +390,14 @@ try {
   const internal = success.session as unknown as {
     userMemoryInput(text: string, options: { messageId: string }, now: Date): ChatMemoryInput;
   };
-  const { conversationMemoryContext } = await import("../src/conversation-memory.ts");
+  const { conversationMemoryContext } = await import("../modules/agent/conversation-memory.ts");
   const retryContext = conversationMemoryContext(internal.userMemoryInput("小林换工作", { messageId: logged.id }, now));
   assert.equal(retryContext.episodeId, userWrite.context.episodeId);
   assert.equal(success.records.size, 2);
   console.log("✓ 预记 messageId 复用、稳定证据/情景、真实参与者、reported/generated 分离、flush 等待抽取");
 
   // 真实不可变证据校验：跨时间重放同一预记消息，generated 派生不能改发生时间。
-  const { MemoryGraph } = await import("../src/memory/graph.ts");
+  const { MemoryGraph } = await import("../modules/agent/memory/graph.ts");
   try {
     const graph = new MemoryGraph();
     const replay = makeSession();
@@ -503,9 +503,9 @@ try {
   console.log("✓ shutdown 等待后台记忆抽取及远端写回");
 
   // 同一存储的另一个会话已提交：响应必须先刷新，再进行本轮预提取写回。
-  const { MemoryStore: RealMemoryStore } = await import("../src/memory.ts");
-  const { InMemoryMemoryRepository } = await import("../src/memory/repository.ts");
-  const { testEmbedder } = await import("../src/embed.ts");
+  const { MemoryStore: RealMemoryStore } = await import("../modules/agent/memory.ts");
+  const { InMemoryMemoryRepository } = await import("../modules/agent/memory/repository.ts");
+  const { testEmbedder } = await import("../modules/agent/embed.ts");
   const sharedRepository = new InMemoryMemoryRepository("session-shared-store");
   const liveMemory = new RealMemoryStore(join(fixtureRoot, "session-shared"), testEmbedder(), () => 0.5, sharedRepository);
   const siblingMemory = new RealMemoryStore(join(fixtureRoot, "session-shared"), testEmbedder(), () => 0.5, sharedRepository);

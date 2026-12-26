@@ -13,13 +13,13 @@
  */
 
 import { readFileSync } from "node:fs";
-import { logWarn } from "../src/log.ts";
+import { logWarn } from "../modules/shared/log.ts";
 import { createInterface } from "node:readline/promises";
 
-import { chat, readLlmConfig } from "../src/llm.ts";
-import { FACET_LABELS, facetConfidence, groupByFacet, type Facet } from "../src/facets.ts";
-import { buildMiraProfile, generateAsMira, sampleNoPunct, sampleTargetChars } from "../src/mira.ts";
-import type { StyledMessage } from "../src/style.ts";
+import { chat, readLlmConfig } from "../modules/shared/llm.ts";
+import { FACET_LABELS, facetConfidence, groupByFacet, type Facet } from "../modules/agent/facets.ts";
+import { buildMiraProfile, generateAsMira, sampleNoPunct, sampleTargetChars } from "../modules/agent/mira.ts";
+import type { StyledMessage } from "../modules/agent/style.ts";
 
 type Json = Record<string, unknown>;
 

@@ -14,11 +14,11 @@
  */
 
 import { basename, dirname, join, resolve } from "node:path";
-import { logWarn } from "../src/log.ts";
+import { logWarn } from "../modules/shared/log.ts";
 import { cpSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 
-import { assertNotRealData, personaDir, personasRoot } from "../src/paths.ts";
-import { extractStyle, type StyledMessage } from "../src/style.ts";
+import { assertNotRealData, personaDir, personasRoot } from "../modules/shared/paths.ts";
+import { extractStyle, type StyledMessage } from "../modules/agent/style.ts";
 
 /** 强制长度模式下只用"有话可说"的话，避免拿「在吗」测长目标。全部是合成测试输入，不是用户记忆。 */
 const SUBSTANTIVE = [
@@ -51,7 +51,7 @@ const PROMPTS = [
 
 // 演示只借用源人格文件；记忆使用进程内 test repository，绝不接触远端 owner。
 let temporaryDir: string | undefined;
-let session: import("../src/session.ts").Session | undefined;
+let session: import("../modules/agent/session.ts").Session | undefined;
 function createTestPersona(): string {
   const source = personaDir("virgo");
   process.env["PYGMALION_TEST"] = "1";
@@ -91,8 +91,8 @@ async function main(): Promise<void> {
   const n = tArg ? Number(tArg.split("=")[1]) : 12;
 
   const dir = createTestPersona();
-  const { readLlmConfig } = await import("../src/llm.ts");
-  const { Session } = await import("../src/session.ts");
+  const { readLlmConfig } = await import("../modules/shared/llm.ts");
+  const { Session } = await import("../modules/agent/session.ts");
   session = new Session(basename(dir), readLlmConfig());
   await session.ready();
   const collected: string[] = [];
@@ -128,7 +128,7 @@ async function main(): Promise<void> {
   const v = extractStyle(styled, "user");
 
   // 参照：用户本人（技术切面）
-  const { user } = await import("../src/mira.ts").then(async () => {
+  const { user } = await import("../modules/agent/mira.ts").then(async () => {
     const { readFileSync } = await import("node:fs");
     const out: string[] = [];
     for (const line of readFileSync("/tmp/s1.jsonl", "utf8").split("\n")) {

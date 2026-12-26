@@ -12,9 +12,9 @@
  * 测试 embedder local-bigram-v1 = 384）。图像主行存图向量，概念行存文字向量。
  */
 
-import { personaMemoryDir } from "../src/paths.ts";
-import { resolveDefaultPersonaId } from "../src/registry.ts";
-import { createMemoryRepository } from "../src/memory/surreal.ts";
+import { personaMemoryDir } from "../modules/shared/paths.ts";
+import { resolveDefaultPersonaId } from "../modules/shared/registry.ts";
+import { createMemoryRepository } from "../modules/agent/memory/surreal.ts";
 
 const persona = process.argv.find((a) => a.startsWith("--persona="))?.slice("--persona=".length)
   ?? resolveDefaultPersonaId() ?? "virgo";

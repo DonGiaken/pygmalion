@@ -12,12 +12,12 @@
  * X 需要 .x-cookies 里的 TWIKIT_AUTH_TOKEN / TWIKIT_CT0，以及 X_PROXY 指向代理。
  */
 
-import { chat, readLlmConfig } from "../src/llm.ts";
-import { logWarn } from "../src/log.ts";
-import { addImpression, loadImpressions, prune, saveImpressions } from "../src/impression.ts";
-import { fetchBilibiliComments, fetchExternal, type SourceName } from "../src/social.ts";
-import { personaMemoryDir } from "../src/paths.ts";
-import { resolveDefaultPersonaId } from "../src/registry.ts";
+import { chat, readLlmConfig } from "../modules/shared/llm.ts";
+import { logWarn } from "../modules/shared/log.ts";
+import { addImpression, loadImpressions, prune, saveImpressions } from "../modules/agent/impression.ts";
+import { fetchBilibiliComments, fetchExternal, type SourceName } from "../modules/agent/social.ts";
+import { personaMemoryDir } from "../modules/shared/paths.ts";
+import { resolveDefaultPersonaId } from "../modules/shared/registry.ts";
 
 const IMPRESSION_PROMPT = `你在外面看了一圈（公开的视频、帖子和别人的评论），现在要留下**印象**。
 

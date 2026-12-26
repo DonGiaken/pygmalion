@@ -3,9 +3,9 @@
  * 用法：pnpm vectorcheck [--persona=virgo]
  * fact / image-detail 缺向量、多个模型或损坏的向量都会退出 1。
  */
-import { personaMemoryDir } from "../src/paths.ts";
-import { resolveDefaultPersonaId } from "../src/registry.ts";
-import { createMemoryRepository } from "../src/memory/surreal.ts";
+import { personaMemoryDir } from "../modules/shared/paths.ts";
+import { resolveDefaultPersonaId } from "../modules/shared/registry.ts";
+import { createMemoryRepository } from "../modules/agent/memory/surreal.ts";
 
 interface Row {
   kind: string;

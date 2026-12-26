@@ -6,7 +6,7 @@
 import { mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
-import type { Impression } from "../src/impression.ts";
+import type { Impression } from "../modules/agent/impression.ts";
 
 if (process.env["PYGMALION_TEST"] !== "1" || process.env["PYGMALION_ENV_FILE"] !== "/dev/null") {
   throw new Error("Run with PYGMALION_TEST=1 PYGMALION_ENV_FILE=/dev/null");
@@ -36,7 +36,7 @@ try {
   const {
     addImpression, aggregateMoodDelta, describeImpressions, freshness,
     impressionsPath, loadImpressions, prune, saveImpressions,
-  } = await import("../src/impression.ts");
+  } = await import("../modules/agent/impression.ts");
   const now = new Date("2026-11-24T15:00:00Z");
   const hoursAgo = (h: number) => new Date(now.getTime() - h * 3_600_000);
   const fresh: Impression = {

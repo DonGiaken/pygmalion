@@ -13,11 +13,11 @@
  */
 
 import { readFileSync } from "node:fs";
-import { logWarn } from "../src/log.ts";
+import { logWarn } from "../modules/shared/log.ts";
 
-import { readLlmConfig } from "../src/llm.ts";
-import { buildMiraProfile, generateAsMira, keepParticle, sampleNoPunct, sampleTargetChars } from "../src/mira.ts";
-import { extractStyle, type StyledMessage } from "../src/style.ts";
+import { readLlmConfig } from "../modules/shared/llm.ts";
+import { buildMiraProfile, generateAsMira, keepParticle, sampleNoPunct, sampleTargetChars } from "../modules/agent/mira.ts";
+import { extractStyle, type StyledMessage } from "../modules/agent/style.ts";
 
 type Json = Record<string, unknown>;
 

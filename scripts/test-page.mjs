@@ -15,7 +15,7 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
-import { PROJECT_ROOT } from "../src/paths.ts";
+import { PROJECT_ROOT } from "../modules/shared/paths.ts";
 
 let pass = 0;
 let fail = 0;
@@ -264,7 +264,7 @@ function boot(search = "") {
   const realSetInterval = globalThis.setInterval;
   globalThis.setInterval = (fn, ms) => { globalThis.__intervals.push({ fn, ms }); return 1; };
 
-  const html = readFileSync(join(PROJECT_ROOT, "public", "index.html"), "utf8");
+  const html = readFileSync(join(PROJECT_ROOT, "modules", "chat", "public", "index.html"), "utf8");
   const js = html.match(/<script>\n([\s\S]*?)<\/script>/)[1];
 
   return { js, inputs, bubbles, state, posts, realSetInterval };

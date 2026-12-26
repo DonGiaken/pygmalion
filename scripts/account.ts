@@ -18,8 +18,8 @@
 
 import { readFileSync } from "node:fs";
 
-import { ChatLog } from "../src/chatlog/index.ts";
-import { chatlogPath, contactsPath } from "../src/paths.ts";
+import { ChatLog } from "../modules/shared/chatlog/index.ts";
+import { chatlogPath, contactsPath } from "../modules/shared/paths.ts";
 import {
   accountForContact,
   bindAccount,
@@ -35,9 +35,9 @@ import {
   listWebAccounts,
   setWebAccountDisabled,
   setWebAccountPassword,
-} from "../src/contacts.ts";
-import { hashPassword, revokeSessionsForAccount, verifyPassword } from "../src/auth.ts";
-import { provisionGuestWebAccount, provisionHostWebAccount } from "../src/web-accounts.ts";
+} from "../modules/shared/contacts.ts";
+import { hashPassword, revokeSessionsForAccount, verifyPassword } from "../modules/shared/auth.ts";
+import { provisionGuestWebAccount, provisionHostWebAccount } from "../modules/shared/web-accounts.ts";
 
 const args = process.argv.slice(2);
 const command = args[0] ?? "list";

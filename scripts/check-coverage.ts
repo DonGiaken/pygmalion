@@ -14,7 +14,7 @@
  */
 
 import { existsSync, readFileSync, readdirSync } from "node:fs";
-import { logWarn } from "../src/log.ts";
+import { logWarn } from "../modules/shared/log.ts";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
 

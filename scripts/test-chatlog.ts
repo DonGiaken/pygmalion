@@ -11,7 +11,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { ChatLog } from "../src/chatlog/index.ts";
+import { ChatLog } from "../modules/shared/chatlog/index.ts";
 
 let pass = 0;
 let fail = 0;

@@ -9,7 +9,7 @@
  * 边界：只支持 seed；snapshot 明确拒绝。口令也可用 PERSONA_PASSPHRASE 环境变量。
  * 见 src/persona-import.ts 与 persona-protocol 仓的协议 v0.2。
  */
-import { importBundle } from "../src/persona-import.ts";
+import { importBundle } from "../modules/agent/persona-import.ts";
 
 async function main(): Promise<void> {
   const args = process.argv.slice(2);

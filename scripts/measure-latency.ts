@@ -19,7 +19,7 @@
 import { basename, dirname, join, resolve } from "node:path";
 import { cpSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 
-import { assertNotRealData, personaDir, personasRoot } from "../src/paths.ts";
+import { assertNotRealData, personaDir, personasRoot } from "../modules/shared/paths.ts";
 
 const PROMPTS = [
   "在吗",
@@ -35,7 +35,7 @@ const PROMPTS = [
 
 // 演示只借用源人格文件；记忆使用进程内 test repository，绝不接触远端 owner。
 let temporaryDir: string | undefined;
-let session: import("../src/session.ts").Session | undefined;
+let session: import("../modules/agent/session.ts").Session | undefined;
 function createTestPersona(): string {
   const source = personaDir("virgo");
   process.env["PYGMALION_TEST"] = "1";
@@ -74,8 +74,8 @@ async function main(): Promise<void> {
   const n = Math.min(tArg ? Number(tArg.split("=")[1]) : 8, PROMPTS.length);
 
   const dir = createTestPersona();
-  const { readLlmConfig } = await import("../src/llm.ts");
-  const { Session, interMessageDelayMs, thinkDelayMs } = await import("../src/session.ts");
+  const { readLlmConfig } = await import("../modules/shared/llm.ts");
+  const { Session, interMessageDelayMs, thinkDelayMs } = await import("../modules/agent/session.ts");
 
   process.env["PYGMALION_NOW"] ??= "2026-11-24T15:00:00";
   session = new Session(basename(dir), readLlmConfig());

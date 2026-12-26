@@ -3,9 +3,9 @@ import assert from "node:assert/strict";
 import { mkdtempSync, realpathSync, rmSync, writeFileSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
-import type { ChatMemoryInput } from "../src/conversation-memory.ts";
-import type { Extractor as ExtractorType, InitialStrengthRating } from "../src/extract.ts";
-import type { MemoryCommit } from "../src/memory/repository.ts";
+import type { ChatMemoryInput } from "../modules/agent/conversation-memory.ts";
+import type { Extractor as ExtractorType, InitialStrengthRating } from "../modules/agent/extract.ts";
+import type { MemoryCommit } from "../modules/agent/memory/repository.ts";
 
 const parent = realpathSync(tmpdir());
 const root = mkdtempSync(join(parent, "pygmalion-conversation-memory-"));
@@ -15,11 +15,11 @@ Object.assign(process.env, overrides);
 const oldFetch = globalThis.fetch;
 globalThis.fetch = async () => { throw new Error("Unexpected external fetch in offline test"); };
 try {
-  const { MemoryStore, halfLifeDays } = await import("../src/memory.ts");
-  const { InMemoryMemoryRepository } = await import("../src/memory/repository.ts");
-  const { testEmbedder, bigramVector } = await import("../src/embed.ts");
-  const { Extractor, coerceInitialStrength } = await import("../src/extract.ts");
-  const { rememberChatMessage, conversationMemoryContext } = await import("../src/conversation-memory.ts");
+  const { MemoryStore, halfLifeDays } = await import("../modules/agent/memory.ts");
+  const { InMemoryMemoryRepository } = await import("../modules/agent/memory/repository.ts");
+  const { testEmbedder, bigramVector } = await import("../modules/agent/embed.ts");
+  const { Extractor, coerceInitialStrength } = await import("../modules/agent/extract.ts");
+  const { rememberChatMessage, conversationMemoryContext } = await import("../modules/agent/conversation-memory.ts");
   const repository = new InMemoryMemoryRepository("conversation-test");
   const memory = new MemoryStore(root, testEmbedder(), () => 0.5, repository);
   // Opaque legacy files are irrelevant to an empty authoritative store, not imported/deleted.

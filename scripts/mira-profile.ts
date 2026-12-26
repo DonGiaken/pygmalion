@@ -12,9 +12,9 @@
  */
 
 import { readFileSync, writeFileSync } from "node:fs";
-import { logWarn } from "../src/log.ts";
+import { logWarn } from "../modules/shared/log.ts";
 
-import { extractStyle, formatStyleReport, type StyledMessage } from "../src/style.ts";
+import { extractStyle, formatStyleReport, type StyledMessage } from "../modules/agent/style.ts";
 
 type Json = Record<string, unknown>;
 

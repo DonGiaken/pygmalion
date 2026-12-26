@@ -15,9 +15,9 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 
-import { bigramVector, normalize, type Embedder } from "../src/embed.ts";
-import { makeRng } from "../src/rng.ts";
-import { MemoryStore, halfLifeDays, tokenize, type MemoryWriteContext } from "../src/memory.ts";
+import { bigramVector, normalize, type Embedder } from "../modules/agent/embed.ts";
+import { makeRng } from "../modules/shared/rng.ts";
+import { MemoryStore, halfLifeDays, tokenize, type MemoryWriteContext } from "../modules/agent/memory.ts";
 
 // ★ 单元测试走测试 embedder：测试模式（生产里不会写测试向量）
 process.env["PYGMALION_TEST"] = "1";

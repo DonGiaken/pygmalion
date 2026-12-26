@@ -15,9 +15,9 @@
  */
 
 import { readFileSync } from "node:fs";
-import { logWarn } from "../src/log.ts";
+import { logWarn } from "../modules/shared/log.ts";
 
-import { chat, readLlmConfig } from "../src/llm.ts";
+import { chat, readLlmConfig } from "../modules/shared/llm.ts";
 
 type Json = Record<string, unknown>;
 

@@ -11,13 +11,13 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { importBundle, packPersonaBundle } from "../src/persona-import.ts";
-import { personaDir, personaMemoryDir, personasRoot } from "../src/paths.ts";
-import { getPersonaRecord, syncAllFromDisk } from "../src/registry.ts";
-import { memoryIdentity, CANONICAL_SCOPE_ID } from "../src/memory/repository.ts";
-import { bindingVisibleTo } from "../src/memory/graph.ts";
-import { createMemoryRepository } from "../src/memory/surreal.ts";
-import { MemoryStore } from "../src/memory.ts";
+import { importBundle, packPersonaBundle } from "../modules/agent/persona-import.ts";
+import { personaDir, personaMemoryDir, personasRoot } from "../modules/shared/paths.ts";
+import { getPersonaRecord, syncAllFromDisk } from "../modules/shared/registry.ts";
+import { memoryIdentity, CANONICAL_SCOPE_ID } from "../modules/agent/memory/repository.ts";
+import { bindingVisibleTo } from "../modules/agent/memory/graph.ts";
+import { createMemoryRepository } from "../modules/agent/memory/surreal.ts";
+import { MemoryStore } from "../modules/agent/memory.ts";
 
 // ★ 测试数据根（tmpdir()/pygmalion-test-data）跨运行共享；
 //   用进程唯一 id 避免与历史运行残留冲突。

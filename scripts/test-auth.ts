@@ -7,7 +7,7 @@
  *   3. 登录失败会限速，挡住在线爆破
  */
 
-import { Auth, safeEqual } from "../src/auth.ts";
+import { Auth, safeEqual } from "../modules/shared/auth.ts";
 
 let pass = 0;
 let fail = 0;

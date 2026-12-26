@@ -11,9 +11,8 @@
  */
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import assert from "node:assert/strict";
 
-const chatSource = readFileSync(join(process.cwd(), "src", "chat.ts"), "utf8");
+const chatSource = readFileSync(join(process.cwd(), "modules", "chat", "chat.ts"), "utf8");
 
 const FORBIDDEN = [
   "./session.ts",
@@ -35,11 +34,11 @@ const FORBIDDEN = [
 ];
 
 const ALLOWED_ONLY = [
-  "./chatlog/index.ts",
-  "./paths.ts",
-  "./contacts.ts",
-  "./conversations.ts",
-  "./registry.ts",
+  "chatlog/index.ts",
+  "paths.ts",
+  "contacts.ts",
+  "conversations.ts",
+  "registry.ts",
 ];
 
 let failures = 0;
@@ -55,10 +54,10 @@ for (const line of chatSource.split("\n")) {
   const match = /from\s+"([^"]+)"/.exec(line);
   if (!match) continue;
   const target = match[1]!;
-  if (target.startsWith("node:") || target.startsWith("./chatlog") || target.startsWith("./paths")
-    || target.startsWith("./contacts") || target.startsWith("./conversations") || target.startsWith("./registry")) {
-    continue;
-  }
+  const allowedFiles = ["paths", "contacts", "conversations", "registry"];
+  const moduleName = target.split("/").pop()?.replace(/\.ts$/, "") ?? "";
+  const isChatlog = target.includes("/chatlog/");
+  if (target.startsWith("node:") || isChatlog || allowedFiles.includes(moduleName)) continue;
   failures++;
   console.error(`✗ chat.ts 的 import 不在白名单：${target}（白名单：chatlog/contacts/conversations/registry/paths）`);
 }
@@ -76,7 +75,7 @@ for (const forbiddenSymbol of ["sessionFor", "Session", "MemoryStore", "WorkingM
 
 // 白名单内的模块必须真的被用到（防呆：删错 import 会导致功能缺失，这里只做存在性检查）
 for (const allowed of ALLOWED_ONLY) {
-  if (!chatSource.includes(`from "${allowed}"`)) {
+  if (!chatSource.includes(`/${allowed}`)) {
     console.error(`⚠ chat.ts 未引用 ${allowed}（可能功能缺失）`);
   }
 }

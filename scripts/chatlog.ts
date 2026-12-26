@@ -17,9 +17,9 @@ import { writeFileSync } from "node:fs";
 import { existsSync } from "node:fs";
 import { dirname, join } from "node:path";
 
-import { ChatLog } from "../src/chatlog/index.ts";
-import { chatlogPath } from "../src/paths.ts";
-import { resolveDefaultPersonaId } from "../src/registry.ts";
+import { ChatLog } from "../modules/shared/chatlog/index.ts";
+import { chatlogPath } from "../modules/shared/paths.ts";
+import { resolveDefaultPersonaId } from "../modules/shared/registry.ts";
 
 
 const DEFAULT_CONV = "main";

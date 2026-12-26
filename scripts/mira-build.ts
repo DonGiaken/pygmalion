@@ -29,15 +29,15 @@
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 
-import { caresFromFacts, loadAffect, saveAffect } from "../src/affect.ts";
-import { parseCorpusFile, splitTurns } from "../src/corpus.ts";
-import { coerceExtraction, parseJsonLoose } from "../src/extract.ts";
-import { chat, readLlmConfig } from "../src/llm.ts";
-import { MemoryStore, type NewFactInput } from "../src/memory.ts";
-import { createMemoryRepository } from "../src/memory/surreal.ts";
-import type { MemoryRepository } from "../src/memory/repository.ts";
-import { loadMind, saveMind } from "../src/mind.ts";
-import { buildMiraProfile } from "../src/mira.ts";
+import { caresFromFacts, loadAffect, saveAffect } from "../modules/agent/affect.ts";
+import { parseCorpusFile, splitTurns } from "../modules/agent/corpus.ts";
+import { coerceExtraction, parseJsonLoose } from "../modules/agent/extract.ts";
+import { chat, readLlmConfig } from "../modules/shared/llm.ts";
+import { MemoryStore, type NewFactInput } from "../modules/agent/memory.ts";
+import { createMemoryRepository } from "../modules/agent/memory/surreal.ts";
+import type { MemoryRepository } from "../modules/agent/memory/repository.ts";
+import { loadMind, saveMind } from "../modules/agent/mind.ts";
+import { buildMiraProfile } from "../modules/agent/mira.ts";
 import {
   behaviorFromCorpus,
   chronotypeFromTimes,
@@ -45,11 +45,11 @@ import {
   extractLexicon,
   personaConfigFromTraits,
   type MiraTraits,
-} from "../src/mira-persona.ts";
-import { generatePersona } from "../src/persona/index.ts";
-import { personaDir, personaMemoryDir, personasRoot, PROJECT_ROOT } from "../src/paths.ts";
-import { syncPersonaFromDisk } from "../src/registry.ts";
-import { extractStyle, formatStyleReport, type StyledMessage } from "../src/style.ts";
+} from "../modules/agent/mira-persona.ts";
+import { generatePersona } from "../modules/agent/persona/index.ts";
+import { personaDir, personaMemoryDir, personasRoot, PROJECT_ROOT } from "../modules/shared/paths.ts";
+import { syncPersonaFromDisk } from "../modules/shared/registry.ts";
+import { extractStyle, formatStyleReport, type StyledMessage } from "../modules/agent/style.ts";
 
 // ---------------------------------------------------------------- 参数
 

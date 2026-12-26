@@ -1,6 +1,6 @@
 /** Query-planner contract: model output is coerced, never executed as SQL. */
 import assert from "node:assert/strict";
-import { coerceMemoryQueryPlan, planMemoryQuery } from "../src/memory-planner.ts";
+import { coerceMemoryQueryPlan, planMemoryQuery } from "../modules/agent/memory-planner.ts";
 
 const raw = coerceMemoryQueryPlan({
   query: "用户的姓名",

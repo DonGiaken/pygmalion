@@ -6,11 +6,11 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 
-import { WorkingMemoryStore, bumpWorkingDrive, defaultWorkingDrives } from "../src/working-memory.ts";
-import { defaultChatState, defaultVirgoState, saveChatState, saveVirgoState } from "../src/chat-state.ts";
-import { addThought, dueThoughts, markThoughtOffered, resolveOfferedThoughts, saveMindForConversation, tickMind } from "../src/mind.ts";
-import { dataRoot } from "../src/paths.ts";
-import { defaultAffect, shouldReachOut } from "../src/affect.ts";
+import { WorkingMemoryStore, bumpWorkingDrive, defaultWorkingDrives } from "../modules/agent/working-memory.ts";
+import { defaultChatState, defaultVirgoState, saveChatState, saveVirgoState } from "../modules/agent/chat-state.ts";
+import { addThought, dueThoughts, markThoughtOffered, resolveOfferedThoughts, saveMindForConversation, tickMind } from "../modules/agent/mind.ts";
+import { dataRoot } from "../modules/shared/paths.ts";
+import { defaultAffect, shouldReachOut } from "../modules/agent/affect.ts";
 
 const now = new Date("2026-12-16T08:00:00Z");
 const memoryDir = mkdtempSync(join(dataRoot(), "pyg-working-memory-"));

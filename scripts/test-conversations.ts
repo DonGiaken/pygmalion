@@ -9,14 +9,14 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { ChatLog, type Participant } from "../src/chatlog/index.ts";
+import { ChatLog, type Participant } from "../modules/shared/chatlog/index.ts";
 import {
   buildConversationView,
   isConversationMember,
   previewText,
   sortConversationViews,
   type MemberDescriptor,
-} from "../src/conversations.ts";
+} from "../modules/chat/conversations.ts";
 
 let pass = 0;
 let fail = 0;

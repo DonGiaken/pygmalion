@@ -8,10 +8,10 @@
  */
 
 import { readFileSync } from "node:fs";
-import { logWarn } from "../src/log.ts";
+import { logWarn } from "../modules/shared/log.ts";
 
-import { FACET_LABELS, facetConfidence, groupByFacet } from "../src/facets.ts";
-import { extractStyle } from "../src/style.ts";
+import { FACET_LABELS, facetConfidence, groupByFacet } from "../modules/agent/facets.ts";
+import { extractStyle } from "../modules/agent/style.ts";
 
 type Json = Record<string, unknown>;
 

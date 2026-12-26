@@ -5,11 +5,11 @@
 import { mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
-import { PROJECT_ROOT } from "../src/paths.ts";
-import { memoryStoreId, testMemoryRepository } from "../src/memory/repository.ts";
-import type { Fact, PersonaConfig } from "../src/types.ts";
-import type { MemoryWriteContext } from "../src/memory/model.ts";
-import type { PromptContext } from "../src/prompt.ts";
+import { PROJECT_ROOT } from "../modules/shared/paths.ts";
+import { memoryStoreId, testMemoryRepository } from "../modules/agent/memory/repository.ts";
+import type { Fact, PersonaConfig } from "../modules/agent/types.ts";
+import type { MemoryWriteContext } from "../modules/agent/memory/model.ts";
+import type { PromptContext } from "../modules/agent/prompt.ts";
 
 if (process.env["PYGMALION_TEST"] !== "1" || process.env["PYGMALION_ENV_FILE"] !== "/dev/null") {
   throw new Error("Run with PYGMALION_TEST=1 PYGMALION_ENV_FILE=/dev/null");
@@ -36,13 +36,13 @@ const eq = (name: string, actual: unknown, expected: unknown) =>
   check(name, JSON.stringify(actual) === JSON.stringify(expected), `期望 ${JSON.stringify(expected)}，实际 ${JSON.stringify(actual)}`);
 
 try {
-  const { defaultAffect } = await import("../src/affect.ts");
-  const { testEmbedder } = await import("../src/embed.ts");
-  const { MemoryStore } = await import("../src/memory.ts");
-  const { buildSystemPrompt, buildIdentityPrompt, buildContextPrompt, buildMemoryBlock, matchesSafeword } = await import("../src/prompt.ts");
-  const { isSilenceReply, renderDirective } = await import("../src/behavior.ts");
-  const { coerceFactExtraction } = await import("../src/extract.ts");
-  const { applyChatStateUpdate, defaultChatState, defaultVirgoState } = await import("../src/chat-state.ts");
+  const { defaultAffect } = await import("../modules/agent/affect.ts");
+  const { testEmbedder } = await import("../modules/agent/embed.ts");
+  const { MemoryStore } = await import("../modules/agent/memory.ts");
+  const { buildSystemPrompt, buildIdentityPrompt, buildContextPrompt, buildMemoryBlock, matchesSafeword } = await import("../modules/agent/prompt.ts");
+  const { isSilenceReply, renderDirective } = await import("../modules/agent/behavior.ts");
+  const { coerceFactExtraction } = await import("../modules/agent/extract.ts");
+  const { applyChatStateUpdate, defaultChatState, defaultVirgoState } = await import("../modules/agent/chat-state.ts");
   const now = new Date("2026-11-24T15:00:00Z");
   const personaId = "__test_prompt__";
   const localScope = `${personaId}:local`;

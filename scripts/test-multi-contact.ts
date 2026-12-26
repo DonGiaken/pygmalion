@@ -3,7 +3,7 @@
  * 全部使用临时数据根 / 合成消息，不读取真实数据。
  */
 import assert from "node:assert/strict";
-import { logWarn } from "../src/log.ts";
+import { logWarn } from "../modules/shared/log.ts";
 import { cpSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -21,8 +21,8 @@ Object.assign(process.env, overrides);
 let resetContacts: (() => void) | undefined;
 
 try {
-  const { chatlogPath, personaDir, personaMemoryDir } = await import("../src/paths.ts");
-  const { ChatLog } = await import("../src/chatlog/index.ts");
+  const { chatlogPath, personaDir, personaMemoryDir } = await import("../modules/shared/paths.ts");
+  const { ChatLog } = await import("../modules/shared/chatlog/index.ts");
   const {
     avatarContact,
     contactForParticipant,
@@ -38,14 +38,14 @@ try {
     resetContactsForTest,
     setWebAccountDisabled,
     setWebAccountPassword,
-  } = await import("../src/contacts.ts");
+  } = await import("../modules/shared/contacts.ts");
   resetContacts = resetContactsForTest;
-  const { Session } = await import("../src/session.ts");
-  const { defaultAffect } = await import("../src/affect.ts");
-  const { coerceFactExtraction } = await import("../src/extract.ts");
-  const { buildStateBlock } = await import("../src/prompt.ts");
-  const { Auth, hashPassword, verifyPassword } = await import("../src/auth.ts");
-  const { provisionGuestWebAccount, provisionHostWebAccount } = await import("../src/web-accounts.ts");
+  const { Session } = await import("../modules/agent/session.ts");
+  const { defaultAffect } = await import("../modules/agent/affect.ts");
+  const { coerceFactExtraction } = await import("../modules/agent/extract.ts");
+  const { buildStateBlock } = await import("../modules/agent/prompt.ts");
+  const { Auth, hashPassword, verifyPassword } = await import("../modules/shared/auth.ts");
+  const { provisionGuestWebAccount, provisionHostWebAccount } = await import("../modules/shared/web-accounts.ts");
 
   const personaId = "mc-persona";
   const avatarId = "mc-avatar";
@@ -193,7 +193,7 @@ try {
 
   // ── 旧会话成员懒补（多联系人改造前的 "main" 没有 members 行 → 403/列表消失）
   {
-    const { ensureDirectMembership } = await import("../src/conversations.ts");
+    const { ensureDirectMembership } = await import("../modules/chat/conversations.ts");
     const legacyUser = log.upsertParticipant({ handle: "legacy-chen", displayName: "你", kind: "human" });
     const legacyBot = log.upsertParticipant({ handle: "legacy-virgo", displayName: "她", kind: "bot" });
     log.createConversation({ id: "legacy-main", title: "默认会话", members: [] });
@@ -207,7 +207,7 @@ try {
 
   // ── 人格专属于像（plan-avatar-chat.md §1.5-4）：跨像挂载必须拒绝
   {
-    const { addPersonaToAvatar, createAvatarRow } = await import("../src/registry.ts");
+    const { addPersonaToAvatar, createAvatarRow } = await import("../modules/shared/registry.ts");
     const avA = "mc-av-a-ownership";
     const avB = "mc-av-b-ownership";
     createAvatarRow(avA, "像甲", [avA], avA);

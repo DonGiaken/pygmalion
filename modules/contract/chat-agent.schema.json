@@ -1,0 +1,197 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "pygmalion.chat-agent.contract.v1",
+  "title": "聊天模块 ↔ 像行为模块 通信契约",
+  "description": "两个模块之间唯一允许的通信格式。聊天模块可以被重写/换语言/拿走部署，只要实现这份 JSON 契约即可。",
+  "type": "object",
+  "oneOf": [
+    {
+      "$ref": "#/$defs/replyRequest"
+    },
+    {
+      "$ref": "#/$defs/replyResult"
+    },
+    {
+      "$ref": "#/$defs/statusRequest"
+    },
+    {
+      "$ref": "#/$defs/statusResult"
+    },
+    {
+      "$ref": "#/$defs/error"
+    }
+  ],
+  "$defs": {
+    "replyRequest": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "reply.request"
+        },
+        "id": {
+          "type": "string"
+        },
+        "avatarId": {
+          "type": "string"
+        },
+        "personaId": {
+          "type": "string"
+        },
+        "conversationId": {
+          "type": "string"
+        },
+        "text": {
+          "type": "string"
+        },
+        "contactId": {
+          "type": "string"
+        },
+        "clientId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "messageId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "recallBeforeAt": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "images": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "modelText": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "extractInput": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "type",
+        "id",
+        "avatarId",
+        "personaId",
+        "conversationId",
+        "text",
+        "contactId"
+      ],
+      "additionalProperties": false
+    },
+    "replyResult": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "reply.result"
+        },
+        "id": {
+          "type": "string"
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "messages": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "error": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "silent": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "type",
+        "id",
+        "ok",
+        "messages",
+        "error"
+      ],
+      "additionalProperties": false
+    },
+    "statusRequest": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "status.request"
+        },
+        "id": {
+          "type": "string"
+        },
+        "avatarId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "id",
+        "avatarId"
+      ],
+      "additionalProperties": false
+    },
+    "statusResult": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "status.result"
+        },
+        "id": {
+          "type": "string"
+        },
+        "busy": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "type",
+        "id",
+        "busy"
+      ],
+      "additionalProperties": false
+    },
+    "error": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "error"
+        },
+        "id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "message": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "message"
+      ],
+      "additionalProperties": false
+    }
+  }
+}

@@ -15,10 +15,10 @@
  * 用法：node --experimental-strip-types scripts/check-expression.ts
  */
 
-import { sampleTurnExpression } from "../src/expression.ts";
-import { generatePersonaConfig } from "../src/persona/index.ts";
-import { makeRng } from "../src/rng.ts";
-import type { Affect } from "../src/types.ts";
+import { sampleTurnExpression } from "../modules/agent/expression.ts";
+import { generatePersonaConfig } from "../modules/agent/persona/index.ts";
+import { makeRng } from "../modules/shared/rng.ts";
+import type { Affect } from "../modules/agent/types.ts";
 
 const persona = generatePersonaConfig({ id: "virgo", seed: 20 });
 

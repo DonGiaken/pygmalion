@@ -7,20 +7,20 @@ import { dirname, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { after, test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
-import { DDL } from "../src/chatlog/schema.ts";
-import { ChatRebuildReader, MIRROR_CONVERSATION_ID, type RebuildMessage } from "../src/chatlog/rebuild-reader.ts";
+import { DDL } from "../modules/shared/chatlog/schema.ts";
+import { ChatRebuildReader, MIRROR_CONVERSATION_ID, type RebuildMessage } from "../modules/shared/chatlog/rebuild-reader.ts";
 import { parseRebuildArgs, replayMessages } from "./data-rebuild.ts";
-import { testEmbedder } from "../src/embed.ts";
-import type { Extractor } from "../src/extract.ts";
-import { InMemoryMemoryRepository, type MemoryCommit } from "../src/memory/repository.ts";
+import { testEmbedder } from "../modules/agent/embed.ts";
+import type { Extractor } from "../modules/agent/extract.ts";
+import { InMemoryMemoryRepository, type MemoryCommit } from "../modules/agent/memory/repository.ts";
 
 const originalTest = process.env["PYGMALION_TEST"];
 const originalFetch = globalThis.fetch;
 let networkAttempts = 0;
 process.env["PYGMALION_TEST"] = "1";
 globalThis.fetch = async () => { networkAttempts++; throw new Error("Network forbidden in rebuild tests"); };
-const { MemoryStore } = await import("../src/memory.ts");
-const { rememberChatMessage } = await import("../src/conversation-memory.ts");
+const { MemoryStore } = await import("../modules/agent/memory.ts");
+const { rememberChatMessage } = await import("../modules/agent/conversation-memory.ts");
 after(() => {
   globalThis.fetch = originalFetch;
   if (originalTest === undefined) delete process.env["PYGMALION_TEST"];

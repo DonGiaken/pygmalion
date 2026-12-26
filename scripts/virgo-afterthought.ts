@@ -18,9 +18,9 @@
 
 import { basename, dirname, join, resolve } from "node:path";
 import { cpSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
-import { assertNotRealData, personaDir, personasRoot } from "../src/paths.ts";
+import { assertNotRealData, personaDir, personasRoot } from "../modules/shared/paths.ts";
 
-import type { Thought } from "../src/mind.ts";
+import type { Thought } from "../modules/agent/mind.ts";
 
 const TURNS = [
   "我今天面试没过，第二轮被刷了，前面聊得都还行",
@@ -43,7 +43,7 @@ function readThoughts(): readonly Thought[] {
 
 // 演示只借用源人格文件；记忆使用进程内 test repository，绝不接触远端 owner。
 let temporaryDir: string | undefined;
-let session: import("../src/session.ts").Session | undefined;
+let session: import("../modules/agent/session.ts").Session | undefined;
 function createTestPersona(): string {
   const source = personaDir("virgo");
   process.env["PYGMALION_TEST"] = "1";
@@ -87,8 +87,8 @@ async function main(): Promise<void> {
   process.env["LLM_TRACE"] = "1";
   process.env["PYGMALION_NOW"] ??= "2026-11-24T15:00:00";
 
-  const { readLlmConfig } = await import("../src/llm.ts");
-  const { Session } = await import("../src/session.ts");
+  const { readLlmConfig } = await import("../modules/shared/llm.ts");
+  const { Session } = await import("../modules/agent/session.ts");
 
   session = new Session(basename(DIR), readLlmConfig());
   await session.ready();

@@ -6,7 +6,7 @@
  *   - formatSearchResults 的拼装与空结果
  */
 
-import { formatSearchResults, runTime, SEARCH_TOOL, TIME_TOOL } from "../src/tools.ts";
+import { formatSearchResults, runTime, SEARCH_TOOL, TIME_TOOL } from "../modules/agent/tools.ts";
 
 let pass = 0;
 let fail = 0;

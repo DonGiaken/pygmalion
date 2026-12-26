@@ -28,11 +28,11 @@ const eq = (name: string, actual: unknown, expected: unknown) =>
   check(name, JSON.stringify(actual) === JSON.stringify(expected), `期望 ${JSON.stringify(expected)}，实际 ${JSON.stringify(actual)}`);
 
 try {
-  const { MemoryStore } = await import("../src/memory.ts");
-  const { InMemoryMemoryRepository } = await import("../src/memory/repository.ts");
-  const { testEmbedder } = await import("../src/embed.ts");
-  const { conversationMemoryContext } = await import("../src/conversation-memory.ts");
-  const { RECALL_TOOL, runRecall } = await import("../src/recall.ts");
+  const { MemoryStore } = await import("../modules/agent/memory.ts");
+  const { InMemoryMemoryRepository } = await import("../modules/agent/memory/repository.ts");
+  const { testEmbedder } = await import("../modules/agent/embed.ts");
+  const { conversationMemoryContext } = await import("../modules/agent/conversation-memory.ts");
+  const { RECALL_TOOL, runRecall } = await import("../modules/agent/recall.ts");
   const repository = new InMemoryMemoryRepository("recall-test");
   const store = new MemoryStore(join(dir, "memory"), testEmbedder(), () => 0.5, repository);
   await store.load();
