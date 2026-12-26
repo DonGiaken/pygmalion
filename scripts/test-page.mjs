@@ -834,11 +834,11 @@ console.log("\n── 会话列表：多联系人 + 群聊，点进去切换 ─
   if (virgoItem && String(virgoItem.className).includes("active")) ok("默认直聊（当前像）高亮");
   else bad("默认直聊（当前像）高亮", String(virgoItem?.className));
 
-  // 点群聊 → 跳到 ?conv=g1
+  // 点群聊 → 原地切换：不再整页跳转，而是重拉列表并按 conv=g1 拉历史
   for (const fn of items[0].handlers["click"] || []) await fn();
   await new Promise((r) => setTimeout(r, 10));
-  if (String(globalThis.location.href).includes("?conv=g1")) ok("点群聊切到该群会话");
-  else bad("点群聊切到该群会话", String(globalThis.location.href));
+  if (b.state.urls.some((u) => u.includes("conv=g1"))) ok("点群聊原地切到该群会话（按 conv=g1 拉历史）");
+  else bad("点群聊原地切到该群会话", JSON.stringify(b.state.urls));
 
   // 点别的像 → 换当前像
   globalThis.location.href = "http://x/";
@@ -1119,8 +1119,8 @@ console.log("\n── 真人直聊：按会话切换，不换像、不显示设�
   const items = b.inputs.conversationList.children;
   for (const fn of items[1].handlers["click"] || []) await fn();
   await new Promise((r) => setTimeout(r, 10));
-  if (String(globalThis.location.href).includes("?conv=hm")) ok("真人直聊按会话切进去");
-  else bad("真人直聊按会话切进去", String(globalThis.location.href));
+  if (b.state.urls.some((u) => u.includes("conv=hm"))) ok("真人直聊原地切进去（按 conv=hm 拉历史）");
+  else bad("真人直聊原地切进去", JSON.stringify(b.state.urls));
   if (!b.posts.some((p) => p.__avatarPost === "api/avatars/switch")) ok("真人直聊不触发切换像");
   else bad("真人直聊不触发切换像", JSON.stringify(b.posts));
 }

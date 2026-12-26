@@ -16,7 +16,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 
 import {
   avatarIdForBotParticipant as avatarIdForBotChatParticipant,
@@ -970,6 +970,26 @@ const SETTINGS_PATH = join(PROJECT_ROOT, "modules", "chat", "public", "settings.
  */
 function indexHtml(): string {
   return readFileSync(INDEX_PATH, "utf8");
+}
+
+/**
+ * HTML 协商缓存：ETag 是内容哈希，前端文件一变 tag 就变；
+ * 浏览器每次带 If-None-Match 验证，未变回 304（不下正文），变了回 200 全量。
+ * 相比 no-store：保留"改前端不用重启、立即生效"，但页面外壳不再每次整包下载。
+ */
+function serveHtml(req: IncomingMessage, res: ServerResponse, html: string): void {
+  const tag = `"${createHash("sha256").update(html).digest("hex").slice(0, 16)}"`;
+  if (req.headers["if-none-match"] === tag) {
+    res.writeHead(304, { "ETag": tag, "Cache-Control": "no-cache" });
+    res.end();
+    return;
+  }
+  res.writeHead(200, {
+    "Content-Type": "text/html; charset=utf-8",
+    "Cache-Control": "no-cache",
+    "ETag": tag,
+  });
+  res.end(html);
 }
 
 /** 人格与语音设置的独立页面；同样每次重读，改前端不用重启。 */
@@ -1959,20 +1979,12 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
   if (!guard(req, res, url)) return;
 
   if (req.method === "GET" && (url.pathname === "/" || url.pathname === "/index.html")) {
-    res.writeHead(200, {
-      "Content-Type": "text/html; charset=utf-8",
-      "Cache-Control": "no-store",
-    });
-    res.end(indexHtml());
+    serveHtml(req, res, indexHtml());
     return;
   }
 
   if (req.method === "GET" && (url.pathname === "/settings" || url.pathname === "/settings.html")) {
-    res.writeHead(200, {
-      "Content-Type": "text/html; charset=utf-8",
-      "Cache-Control": "no-store",
-    });
-    res.end(settingsHtml());
+    serveHtml(req, res, settingsHtml());
     return;
   }
 
