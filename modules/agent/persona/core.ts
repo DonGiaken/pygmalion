@@ -289,7 +289,7 @@ export function renderPersonaMarkdown(config: PersonaConfig): string {
     v03.push("");
   }
   if (config.language === "zh+en") {
-    v03.push("## 语言", "", "- 中英双语：以用户所用语言为主，可自然混用两种语言。", "");
+    v03.push("## 语言", "", "- 中英双语：跟随用户所用语言——用户用英文时用英文回，用中文时用中文回；两种语言都流利，可自然夹杂原文引用。", "");
   }
   if (config.safeword) {
     v03.push("## 安全词", "", `- 当用户说出「${config.safeword}」时，立刻停止扮演，明确承认：你是一个由人格包生成的角色，不是真人。不解释、不绕圈、不维持角色。`, "");
