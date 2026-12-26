@@ -26,7 +26,7 @@ import {
 } from "../modules/chat/chat.ts";
 import { avatarMemoryScope } from "../modules/agent/memory/repository.ts";
 import { isConversationMember } from "../modules/chat/conversations.ts";
-import { decode, encode, inProcessPort, newId, type ReplyResult } from "../modules/contract/chat-agent.ts";
+import { decode, encode, inProcessPort, newId, type ContractMessage, type ImageResult, type ReplyResult } from "../modules/contract/chat-agent.ts";
 import {
   accountForContact,
   bindAccount,
@@ -571,20 +571,202 @@ function groupSessionFor(
   return s;
 }
 
-/** QQ 入站消息：写聊天库、走会话、把她的回复返回给桥。 */
-async function respondAsQq(s: Session, incoming: QqIncoming): Promise<string[]> {
-  const messageId = `qq:${incoming.messageId}`;
-  const logged = s.logUserMessage(incoming.text, messageId);
-  const messages = await s.respond(incoming.text, {
-    messageId: logged?.id ?? messageId,
-    logUserMessage: false,
-    recallBeforeAt: logged?.createdAt,
-  });
-  for (const message of messages) s.logAgentMessage(message);
-  if (messages.length > 0) {
-    void s.flush().catch((error) => { logError("server/qq-flush", error); reportProblem(`QQ 后台记忆写入失败：${(error as Error).message}`); });
+/**
+ * ★ 像行为模块的统一入口：聊天模块（含 QQ/图片/群聊）只通过 chat-agent
+ *   JSON 契约调用。契约消息 encode→handle→decode 全程字节往返，
+ *   将来 agent 拆成独立进程/换语言，只需要把 inProcessPort 换成 HTTP 传输。
+ */
+const agentPort = inProcessPort(async (message): Promise<ContractMessage> => {
+  if (message.type === "reply.request") {
+    try {
+      const agentSession = message.groupSpeaker
+        ? groupSessionFor(message.avatarId, message.personaId, message.conversationId, {
+            contactId: message.groupSpeaker.contactId,
+            userParticipantId: message.groupSpeaker.userParticipantId,
+            label: message.groupSpeaker.label,
+            participantNames: new Map(Object.entries(message.groupSpeaker.participantNames ?? {})),
+          })
+        : sessionFor(message.personaId, message.avatarId, false, message.contactId);
+      if (message.groupSpeaker) {
+        agentSession.setGroupSpeaker({
+          contactId: message.groupSpeaker.contactId,
+          userParticipantId: message.groupSpeaker.userParticipantId,
+          label: message.groupSpeaker.label,
+          participantNames: new Map(Object.entries(message.groupSpeaker.participantNames ?? {})),
+        });
+      }
+      const reply = await agentSession.respond(message.text, {
+        messageId: message.messageId ?? undefined,
+        logUserMessage: false,
+        recallBeforeAt: message.recallBeforeAt ?? undefined,
+        ...(message.images ? { images: message.images } : {}),
+        ...(message.modelText != null ? { modelText: message.modelText } : {}),
+        ...(message.extractInput != null ? { extractInput: message.extractInput } : {}),
+      });
+      // 记忆抽取/落盘是 agent 侧职责；聊天侧不等它
+      void agentSession.flush().catch((error) => {
+        logError("server/agent-flush", error);
+        reportProblem("后台记忆任务失败；请查看 logs/errors.log 与 logs/trace.log，不能视为已经记住");
+      });
+      return {
+        type: "reply.result", id: message.id, ok: true,
+        messages: reply, error: null, silent: agentSession.lastTurnSilent,
+        energy: agentSession.energyNow(),
+      };
+    } catch (error) {
+      return { type: "error", id: message.id, message: (error as Error).message };
+    }
   }
-  return messages;
+
+  if (message.type === "image.request") {
+    try {
+      const agentSession = sessionFor(message.personaId, message.avatarId, false, message.contactId);
+      await agentSession.ready();
+      await agentSession.memory.refresh();
+      const logged = chatlog.getMessage(message.messageId);
+      if (logged) agentSession.rememberLoggedMessage(logged);
+      const turnScopeId = avatarMemoryScope(message.avatarId);
+      const userParticipantId = accountForContact(message.contactId)?.participantId ?? "";
+      const b64 = message.image.dataUrl.slice(message.image.dataUrl.indexOf(";base64,") + 8);
+      // ① 编码：图 → 向量 + 概念清单（原图不参与记忆存储）
+      const vImage = await agentSession.memory.embedImageForMemory(message.image.dataUrl);
+      let concepts: Awaited<ReturnType<typeof describeImage>> = null;
+      const visionCfg = readVisionConfig() ?? llm;
+      try {
+        concepts = await describeImage(visionCfg, b64, message.image.mime);
+      } catch (error) {
+        reportProblem(`图片识别失败：${(error as Error).message}`);
+      }
+      if (!concepts) {
+        try {
+          const described = await chatVision(llm, message.image.dataUrl);
+          if (described?.trim()) {
+            concepts = {
+              objects: [], palette: [], mood: "", composition: "",
+              caption: `他给我看过一张照片，${described.trim().slice(0, 200)}`,
+            };
+          }
+        } catch (error) {
+          reportProblem(`图片识别失败：${(error as Error).message}`);
+        }
+      }
+      if (concepts) {
+        const conceptRows = [...concepts.objects, ...concepts.palette].map((text) => ({ text }));
+        const imageMemoryId = await agentSession.memory.addImageMemory({
+          caption: concepts.caption || `${agentSession.contactLabel}给我看过一张照片`,
+          concepts: conceptRows,
+          vImage,
+          meta: {
+            mood: concepts.mood, composition: concepts.composition, palette: concepts.palette,
+            bytes: b64.length, mime: message.image.mime,
+            chatMessageId: logged?.id ?? null,
+          },
+        }, {
+          evidence: {
+            id: `${turnScopeId}:message:${message.messageId}:image`,
+            scopeId: turnScopeId, observerId: message.personaId,
+            participantIds: [userParticipantId, botIdFor(message.avatarId)],
+            modality: "image", source: "user",
+            sourceRef: logged ? `chatlog:${logged.id}` : `uploads/${message.image.name}`,
+            occurredAt: logged ? logged.createdAt / 1000 : Date.now() / 1000,
+          },
+          episodeId: `${turnScopeId}:turn:${message.messageId}`,
+          subjectIds: [], representation: "episodic", epistemic: "inferred",
+        });
+        const encoded = await encodeImageElements(
+          visionCfg, b64, message.image.mime,
+          (images) => agentSession.memory.embedImages(images),
+        );
+        if (encoded.length > 0) {
+          await agentSession.memory.addImageElements(
+            imageMemoryId,
+            encoded.map((el) => ({ label: el.label, box: el.box, weight: el.weight, vec: el.vec })),
+          );
+        }
+      }
+      // ② 主对话直接吃原图；modelText 只放用户自己附带说的话
+      const viewCaption = concepts?.caption
+        ? concepts.caption.replace(/^他给我看过一张照片[，,]\s*/, "")
+        : null;
+      const imageQuery = viewCaption
+        ? `${message.text ? message.text + "\n" : ""}（${agentSession.contactLabel}发来一张图片，你看到的是：${viewCaption}）`
+        : `${message.text ? message.text + "\n" : ""}（${agentSession.contactLabel}发来一张图片，但你没能看清里面是什么）`;
+      lastUserTextByContact.set(message.contactId, imageQuery);
+      const messages = await agentSession.respond(imageQuery, {
+        messageId: logged?.id ?? message.messageId,
+        logUserMessage: false,
+        recallBeforeAt: logged?.createdAt,
+        images: [message.image.dataUrl],
+        modelText: message.text,
+        extractInput: message.text,
+      });
+      void agentSession.flush().catch((error) => {
+        logError("server/agent-flush", error);
+        reportProblem("后台记忆任务失败；请查看 logs/errors.log 与 logs/trace.log，不能视为已经记住");
+      });
+      return {
+        type: "image.result", id: message.id, ok: true,
+        messages, error: null, silent: agentSession.lastTurnSilent,
+        energy: agentSession.energyNow(),
+      };
+    } catch (error) {
+      return { type: "error", id: message.id, message: (error as Error).message };
+    }
+  }
+
+  return { type: "error", id: (message as { id?: string }).id ?? null, message: "未知契约消息类型" };
+});
+
+/** 契约请求助手：encode → handle → decode，全程字节往返。 */
+async function requestContract(payload: ContractMessage): Promise<ContractMessage> {
+  const raw = await agentPort.handle(encode(payload));
+  return decode(raw);
+}
+
+/** QQ 入站消息：聊天侧写聊天库 → 契约请求像模块 → 把她的回复写回聊天库。 */
+async function respondAsQq(
+  request: {
+    avatarId: string;
+    personaId: string;
+    conversationId: string;
+    contactId: string;
+    userParticipantId: string;
+    text: string;
+    messageId: string;
+    groupSpeaker?: { contactId: string; userParticipantId: string; label: string; participantNames?: Record<string, string> } | null;
+  },
+): Promise<string[]> {
+  // 聊天侧记用户消息（纯 chatlog）
+  chatlog.appendMessage({
+    id: request.messageId,
+    conversationId: request.conversationId,
+    senderId: request.userParticipantId,
+    content: request.text,
+    type: "text",
+  });
+  const result = await requestContract({
+    type: "reply.request", id: newId(),
+    avatarId: request.avatarId, personaId: request.personaId,
+    conversationId: request.conversationId,
+    text: request.text, contactId: request.contactId, clientId: null,
+    messageId: request.messageId,
+    ...(request.groupSpeaker ? { groupSpeaker: request.groupSpeaker } : {}),
+  });
+  if (result.type === "error") {
+    reportProblem(`QQ 回复失败：${result.message}`);
+    return [];
+  }
+  if (result.ok) {
+    for (const message of result.messages) {
+      chatlog.appendMessage({
+        conversationId: request.conversationId,
+        senderId: botIdFor(request.avatarId),
+        content: message,
+        type: "text",
+      });
+    }
+  }
+  return result.messages;
 }
 
 async function handleQqIncoming(incoming: QqIncoming): Promise<string[]> {
@@ -594,9 +776,17 @@ async function handleQqIncoming(incoming: QqIncoming): Promise<string[]> {
 
   if (incoming.kind === "private") {
     return enqueueTurnResult(async () => {
-      const s = sessionFor(personaId, avatarId, false, contact.id);
-      await s.ready();
-      return respondAsQq(s, incoming);
+      const account = accountForContact(contact.id);
+      if (!account) throw new Error(`QQ 联系人没有可用的聊天账号：${contact.id}`);
+      return respondAsQq({
+        avatarId,
+        personaId,
+        conversationId: conversationIdFor(avatarId, contact.id),
+        contactId: contact.id,
+        userParticipantId: account.participantId,
+        text: incoming.text,
+        messageId: `qq:${incoming.messageId}`,
+      });
     }, contact.id);
   }
 
@@ -617,20 +807,21 @@ async function handleQqIncoming(incoming: QqIncoming): Promise<string[]> {
   );
 
   return enqueueTurnResult(async () => {
-    const s = groupSessionFor(avatarId, personaId, conversationId, {
+    return respondAsQq({
+      avatarId,
+      personaId,
+      conversationId,
       contactId: contact.id,
       userParticipantId: account.participantId,
-      label,
-      participantNames,
+      text: incoming.text,
+      messageId: `qq:${incoming.messageId}`,
+      groupSpeaker: {
+        contactId: contact.id,
+        userParticipantId: account.participantId,
+        label,
+        participantNames: Object.fromEntries(participantNames),
+      },
     });
-    await s.ready();
-    s.setGroupSpeaker({
-      contactId: contact.id,
-      userParticipantId: account.participantId,
-      label,
-      participantNames,
-    });
-    return respondAsQq(s, incoming);
   }, contact.id);
 }
 
@@ -859,19 +1050,23 @@ async function maybeReachOut(): Promise<void> {
 }
 
 /** 按真人节奏逐条推送 */
-async function pushMessages(messages: string[], sender: Session): Promise<void> {
-  const energy = sender.energyNow();
-  sendingContacts.add(sender.contactId);
-  const conversationId = sender.conversationId;
-  if (conversationId) sendingConversations.add(conversationId);
-
+/**
+ * 聊天侧发送：把契约返回的消息按打字节奏写进聊天库。
+ * ★ 只碰 chatlog —— 记忆落盘是 agent 侧的事（handler 里 flush）。
+ */
+async function pushMessages(
+  messages: string[],
+  opts: { contactId: string; conversationId: string; botParticipantId: string; energy: number },
+): Promise<void> {
+  sendingContacts.add(opts.contactId);
+  if (opts.conversationId) sendingConversations.add(opts.conversationId);
   try {
     // ★ 先等他打完 —— 他还在敲的时候插话是最不像人的地方
-    if (SIMULATE_DELAY) await waitForUserToStopTyping(sender.contactId);
+    if (SIMULATE_DELAY) await waitForUserToStopTyping(opts.contactId);
 
     const replyChars = messages.join("").length;
     if (SIMULATE_DELAY) await sleep(
-      thinkDelayMs(energy, replyChars, lastUserTextByContact.get(sender.contactId) ?? ""),
+      thinkDelayMs(opts.energy, replyChars, lastUserTextByContact.get(opts.contactId) ?? ""),
     );
 
     for (const [index, message] of messages.entries()) {
@@ -879,17 +1074,17 @@ async function pushMessages(messages: string[], sender: Session): Promise<void> 
         await sleep(interMessageDelayMs(message));
       }
       // ★ 记录点在这里：真正"发出去"的那一刻，而不是生成完就写库。
-      //   这样界面轮询到的节奏，和她打字发出的节奏一致。
-      sender.logAgentMessage(message);
+      chatlog.appendMessage({
+        conversationId: opts.conversationId,
+        senderId: opts.botParticipantId,
+        content: message,
+        type: "text",
+      });
     }
   } finally {
-    sendingContacts.delete(sender.contactId);
-    if (conversationId) sendingConversations.delete(conversationId);
+    sendingContacts.delete(opts.contactId);
+    if (opts.conversationId) sendingConversations.delete(opts.conversationId);
   }
-
-  // 记忆抽取在后台跑；等它结束再让状态可查，
-  // 否则界面上"她记得的事"要刷新页面才更新。
-  void sender.flush().catch((error) => { logError("server/sender-flush", error); reportProblem("后台记忆任务失败；请查看 logs/errors.log 与 logs/trace.log，不能视为已经记住"); });
 }
 
 async function handleSend(req: IncomingMessage, res: ServerResponse): Promise<void> {
@@ -1086,7 +1281,7 @@ async function handleSend(req: IncomingMessage, res: ServerResponse): Promise<vo
     return;
   }
 
-  // ── 图片消息：落盘 + 视觉转述，她"看"的是转述文字 ──
+  // ── 图片消息：聊天侧只落盘+写聊天库；视觉/记忆/回应全部经契约交给像模块 ──
   if (image) {
     const img = image;
     mkdirSync(UPLOADS_DIR, { recursive: true });
@@ -1102,125 +1297,38 @@ async function handleSend(req: IncomingMessage, res: ServerResponse): Promise<vo
       content: `uploads/${fileName}`,
       type: "image",
     });
-    // Persist the received attachment reference even if vision processing later fails.
-    s.rememberLoggedMessage(logged);
 
     lastUserTypingAtByContact.delete(identity.contactId);
     json(res, 202, { ok: true });
 
     enqueueTurn(async () => {
-      await s.flush();
-      await s.memory.refresh();
-      // ★ ① 编码（docs/feature-image-memory.md §2）：图 → 向量 + 概念清单。
-      //   向量与概念一起进图像记忆（原图不参与记忆存储）；
-      //   这轮结束图片 base64 即弃（文件本体作为聊天附件留在 uploads/，UI 显示用）。
-      const vImage = await s.memory.embedImageForMemory(img.dataUrl);
-
-      let concepts: Awaited<ReturnType<typeof describeImage>> = null;
-      // VISION_* 未配置时回退主模型（deepseek-flash 原生支持图像输入）
-      const visionCfg = readVisionConfig() ?? llm;
       try {
-        concepts = await describeImage(visionCfg, b64, img.mime);
-      } catch (error) {
-        reportProblem(`图片识别失败：${(error as Error).message}`);
-      }
-      // 结构化提取失败 → 旧路径的纯文本转述兜底（只有 caption，没有概念拆行）
-      if (!concepts) {
-        try {
-          const described = await chatVision(llm, img.dataUrl);
-          if (described?.trim()) {
-            concepts = {
-              objects: [],
-              palette: [],
-              mood: "",
-              composition: "",
-              caption: `他给我看过一张照片，${described.trim().slice(0, 200)}`,
-            };
-          }
-        } catch (error) {
-          reportProblem(`图片识别失败：${(error as Error).message}`);
-        }
-      }
-
-      if (concepts) {
-        // 要素 + 色彩各拆成一条概念行（细节先忘 → 回想时生成图自动失真）
-        const conceptRows = [...concepts.objects, ...concepts.palette].map(
-          (text) => ({ text }),
-        );
-        const imageMemoryId = await s.memory.addImageMemory({
-          caption: concepts.caption || `${s.contactLabel}给我看过一张照片`,
-          concepts: conceptRows,
-          vImage,
-          meta: {
-            mood: concepts.mood,
-            composition: concepts.composition,
-            palette: concepts.palette,
-            bytes: b64.length,
-            mime: img.mime,
-            // 反查锚：聊天消息 id → 记忆行（回想接口按这个找）
-            chatMessageId: logged?.id ?? clientId ?? null,
-          },
-        }, {
-          evidence: {
-            id: `${turnScopeId}:message:${logged?.id ?? fileName}:image`,
-            scopeId: turnScopeId, observerId: turnPersonaId,
-            participantIds: [actorParticipant, botIdFor(turnAvatarId)],
-            modality: "image", source: "user",
-            sourceRef: logged ? `chatlog:${logged.id}` : `uploads/${fileName}`,
-            occurredAt: logged ? logged.createdAt / 1000 : Date.now() / 1000,
-          },
-          episodeId: `${turnScopeId}:turn:${logged?.id ?? fileName}`,
-          subjectIds: [], representation: "episodic", epistemic: "inferred",
+        const result = await requestContract({
+          type: "image.request", id: newId(),
+          avatarId: turnAvatarId, personaId: turnPersonaId,
+          conversationId: turnConversationId,
+          contactId: identity.contactId, clientId,
+          messageId: logged.id, createdAt: logged.createdAt,
+          text,
+          image: { dataUrl: img.dataUrl, mime: img.mime, name: fileName, path: logged.content },
         });
-
-        // ③ 要素级特征（docs §11）：检测 → 裁剪 → 批量 embed → 落库。
-        //    失败静默降级（要素层是增强，不是必需）。
-        const encoded = await encodeImageElements(
-          visionCfg,
-          b64,
-          img.mime,
-          (images) => s.memory.embedImages(images),
-        );
-        if (encoded.length > 0) {
-          await s.memory.addImageElements(
-            imageMemoryId,
-            encoded.map((el) => ({
-              label: el.label,
-              box: el.box,
-              weight: el.weight,
-              vec: el.vec,
-            })),
-          );
-        }
-      }
-
-      // ② 图像记忆的 caption 只用于记忆检索/编码；对话里把原图直接交给主模型。
-      const viewCaption = concepts?.caption
-        ? concepts.caption.replace(/^他给我看过一张照片[，,]\s*/, "")
-        : null;
-      const imageQuery = viewCaption
-        ? `${text ? text + "\n" : ""}（${s.contactLabel}发来一张图片，你看到的是：${viewCaption}）`
-        : `${text ? text + "\n" : ""}（${s.contactLabel}发来一张图片，但你没能看清里面是什么）`;
-      lastUserTextByContact.set(identity.contactId, imageQuery);
-      try {
-        const messages = await s.respond(imageQuery, {
-          messageId: logged?.id ?? clientId,
-          logUserMessage: false, // 图片消息已经记过了，别再记一遍
-          recallBeforeAt: logged?.createdAt,
-          // 主对话直接吃原图；modelText 只放用户自己附带说的话（纯图则为空）。
-          images: [img.dataUrl],
-          modelText: text,
-          // caption 已作为图像记忆落库，这里只抽用户自己附带说的话（纯图则不抽）
-          extractInput: text,
-        });
-        if (messages.length === 0) {
+        if (result.type !== "image.result") {
           sendingContacts.delete(identity.contactId);
-          if (s.lastTurnSilent) return;
-          reportProblem("她这次没有输出");
+          reportProblem(result.type === "error" ? result.message : "图片处理失败");
           return;
         }
-        await pushMessages(messages, s);
-        traceEvent("sent", { messages });
+        if (result.messages.length === 0) {
+          sendingContacts.delete(identity.contactId);
+          if (!result.silent) reportProblem(result.error ?? "她这次没有输出");
+          return;
+        }
+        await pushMessages(result.messages, {
+          contactId: identity.contactId,
+          conversationId: turnConversationId,
+          botParticipantId: botIdFor(turnAvatarId),
+          energy: result.energy ?? 0.3,
+        });
+        traceEvent("sent", { messages: result.messages });
       } catch (error) {
         sendingContacts.delete(identity.contactId);
         reportProblem((error as Error).message);
@@ -1246,36 +1354,13 @@ async function handleSend(req: IncomingMessage, res: ServerResponse): Promise<vo
     try {
       // ★ 模块契约：聊天模块与像行为模块之间只通过 JSON 契约通信
       //   （chat-agent.schema.json）。任何一侧重写/换语言/拆进程，线格式不变。
-      const agentPort = inProcessPort(async (message) => {
-        if (message.type !== "reply.request") {
-          return { type: "error", id: message.id, message: "不是 reply.request" };
-        }
-        try {
-          const agentSession = sessionFor(message.personaId, message.avatarId, false, message.contactId);
-          const reply = await agentSession.respond(message.text, {
-            messageId: message.messageId ?? undefined,
-            logUserMessage: false,
-            recallBeforeAt: message.recallBeforeAt ?? undefined,
-            ...(message.images ? { images: message.images } : {}),
-            ...(message.modelText != null ? { modelText: message.modelText } : {}),
-            ...(message.extractInput != null ? { extractInput: message.extractInput } : {}),
-          });
-          return {
-            type: "reply.result", id: message.id, ok: true,
-            messages: reply, error: null, silent: agentSession.lastTurnSilent,
-          };
-        } catch (error) {
-          return { type: "error", id: message.id, message: (error as Error).message };
-        }
-      });
-      const rawResult = await agentPort.handle(encode({
+      const result = await requestContract({
         type: "reply.request", id: newId(),
         avatarId: turnAvatarId, personaId: turnPersonaId,
         conversationId: turnConversationId,
         text, contactId: identity.contactId, clientId,
         messageId: logged?.id ?? clientId, recallBeforeAt: logged?.createdAt,
-      }));
-      const result = decode(rawResult);
+      });
       const messages = result.type === "reply.result" && result.ok ? result.messages : [];
       if (messages.length === 0) {
         sendingContacts.delete(identity.contactId);
@@ -1284,7 +1369,12 @@ async function handleSend(req: IncomingMessage, res: ServerResponse): Promise<vo
         reportProblem(result.type === "error" ? result.message : "她这次没有输出");
         return;
       }
-      await pushMessages(messages, s);
+      await pushMessages(messages, {
+        contactId: identity.contactId,
+        conversationId: turnConversationId,
+        botParticipantId: botIdFor(turnAvatarId),
+        energy: result.type === "reply.result" ? (result.energy ?? 0.3) : 0.3,
+      });
       traceEvent("sent", { messages });
     } catch (error) {
       sendingContacts.delete(identity.contactId);
@@ -1339,20 +1429,34 @@ async function handleGroupSend(input: {
   enqueueTurn(async () => {
     for (const target of targets) {
       try {
-        const s = groupSessionFor(target.avatarId, target.personaId, conversationId, speaker);
-        await s.ready();
-        s.setGroupSpeaker(speaker);
-        const messages = await s.respond(text, {
-          messageId: logged.id,
-          logUserMessage: false,
-          recallBeforeAt: logged.createdAt,
+        const result = await requestContract({
+          type: "reply.request", id: newId(),
+          avatarId: target.avatarId, personaId: target.personaId,
+          conversationId,
+          text, contactId: identity.contactId, clientId: null,
+          messageId: logged.id, recallBeforeAt: logged.createdAt,
+          groupSpeaker: {
+            contactId: speaker.contactId,
+            userParticipantId: speaker.userParticipantId,
+            label: speaker.label,
+            participantNames: Object.fromEntries(speaker.participantNames),
+          },
         });
-        if (messages.length === 0) {
-          if (!s.lastTurnSilent) reportProblem(`群聊里 ${target.avatarId} 这次没有输出`);
+        if (result.type === "error") {
+          reportProblem(`群聊回复失败（${target.avatarId}）：${result.message}`);
           continue;
         }
-        await pushMessages(messages, s);
-        traceEvent("sent", { messages, avatarId: target.avatarId, conversationId });
+        if (result.messages.length === 0) {
+          if (!result.silent) reportProblem(`群聊里 ${target.avatarId} 这次没有输出`);
+          continue;
+        }
+        await pushMessages(result.messages, {
+          contactId: identity.contactId,
+          conversationId,
+          botParticipantId: botIdFor(target.avatarId),
+          energy: result.energy ?? 0.3,
+        });
+        traceEvent("sent", { messages: result.messages, avatarId: target.avatarId, conversationId });
       } catch (error) {
         logError("server/group-send", error);
         reportProblem(`群聊回复失败（${target.avatarId}）：${(error as Error).message}`);

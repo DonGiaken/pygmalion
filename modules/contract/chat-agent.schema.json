@@ -18,6 +18,12 @@
       "$ref": "#/$defs/statusResult"
     },
     {
+      "$ref": "#/$defs/imageRequest"
+    },
+    {
+      "$ref": "#/$defs/imageResult"
+    },
+    {
       "$ref": "#/$defs/error"
     }
   ],
@@ -81,6 +87,35 @@
             "string",
             "null"
           ]
+        },
+        "groupSpeaker": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "properties": {
+            "contactId": {
+              "type": "string"
+            },
+            "userParticipantId": {
+              "type": "string"
+            },
+            "label": {
+              "type": "string"
+            },
+            "participantNames": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "string"
+              }
+            }
+          },
+          "required": [
+            "contactId",
+            "userParticipantId",
+            "label"
+          ],
+          "additionalProperties": true
         }
       },
       "required": [
@@ -120,6 +155,9 @@
         },
         "silent": {
           "type": "boolean"
+        },
+        "energy": {
+          "type": "number"
         }
       },
       "required": [
@@ -190,6 +228,119 @@
       "required": [
         "type",
         "message"
+      ],
+      "additionalProperties": false
+    },
+    "imageRequest": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "image.request"
+        },
+        "id": {
+          "type": "string"
+        },
+        "avatarId": {
+          "type": "string"
+        },
+        "personaId": {
+          "type": "string"
+        },
+        "conversationId": {
+          "type": "string"
+        },
+        "contactId": {
+          "type": "string"
+        },
+        "clientId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "messageId": {
+          "type": "string"
+        },
+        "createdAt": {
+          "type": "number"
+        },
+        "text": {
+          "type": "string"
+        },
+        "image": {
+          "type": "object",
+          "properties": {
+            "dataUrl": {
+              "type": "string"
+            },
+            "mime": {
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            },
+            "path": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "dataUrl",
+            "mime",
+            "name",
+            "path"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "type",
+        "id",
+        "avatarId",
+        "personaId",
+        "conversationId",
+        "contactId",
+        "messageId",
+        "image"
+      ],
+      "additionalProperties": false
+    },
+    "imageResult": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "image.result"
+        },
+        "id": {
+          "type": "string"
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "messages": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "error": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "silent": {
+          "type": "boolean"
+        },
+        "energy": {
+          "type": "number"
+        }
+      },
+      "required": [
+        "type",
+        "id",
+        "ok",
+        "messages",
+        "error"
       ],
       "additionalProperties": false
     }

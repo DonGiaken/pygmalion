@@ -20,6 +20,37 @@ export interface ReplyRequest {
   images?: string[];
   modelText?: string | null;
   extractInput?: string | null;
+  /** 群聊：发言者上下文（会话由 agent 侧按群会话构造） */
+  groupSpeaker?: {
+    contactId: string;
+    userParticipantId: string;
+    label: string;
+    participantNames?: Record<string, string>;
+  } | null;
+}
+
+/** 图片消息：聊天侧已把附件落盘并写入聊天库，其余全部交给像行为模块。 */
+export interface ImageRequest {
+  type: "image.request";
+  id: string;
+  avatarId: string;
+  personaId: string;
+  conversationId: string;
+  contactId: string;
+  clientId: string | null;
+  messageId: string;
+  createdAt: number;
+  text: string;
+  image: { dataUrl: string; mime: string; name: string; path: string };
+}
+
+export interface ImageResult {
+  type: "image.result";
+  id: string;
+  ok: boolean;
+  messages: string[];
+  error: string | null;
+  silent?: boolean;
 }
 
 export interface ReplyResult {
@@ -30,6 +61,8 @@ export interface ReplyResult {
   error: string | null;
   /** 像选择了不回复（沉默是合法结局，不是出错） */
   silent?: boolean;
+  /** 当前精力（聊天侧做打字节奏的延迟用；属于展示层信息） */
+  energy?: number;
 }
 
 export interface StatusRequest {
@@ -50,7 +83,7 @@ export interface ContractError {
   message: string;
 }
 
-export type ContractMessage = ReplyRequest | ReplyResult | StatusRequest | StatusResult | ContractError;
+export type ContractMessage = ReplyRequest | ReplyResult | StatusRequest | StatusResult | ImageRequest | ImageResult | ContractError;
 
 export function newId(): string {
   return crypto.randomUUID();
@@ -70,6 +103,8 @@ export function decode(raw: string): ContractMessage {
     case "reply.result":
     case "status.request":
     case "status.result":
+    case "image.request":
+    case "image.result":
     case "error":
       return parsed as ContractMessage;
     default:
