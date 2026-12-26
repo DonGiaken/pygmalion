@@ -2254,31 +2254,19 @@ setInterval(poll, 1000);
     }
 
     // ★ 界面显示全部历史；她只看到窗口内的那些（这是两件事）
-    async function loadHistory(before, beforeSeq) {
-      let q = before ? `?before=${before}` : "";
-      // 同毫秒并列的消息光靠时间戳翻页会漏 —— seq 一起当游标
-      if (beforeSeq !== null && beforeSeq !== undefined) {
-        q += (q ? "&" : "?") + "beforeSeq=" + beforeSeq;
-      }
-      q += (q ? "&" : "?") + "limit=50";
-      q += mode === "mira"
-        ? "&conv=mirror"
-        : (convParam ? "&conv=" + encodeURIComponent(convParam) : "");   // 主会话由服务端按当前像取
-      let d;
-      try {
-        const r = await fetch("api/history" + q);
-        d = await r.json();
-      } catch {
-        addSys("（历史记录没加载出来）");
-        historyLoaded = true;   // 就算失败也放行轮询，别整个页面卡死
-        return;
-      }
-      const msgs = d.messages || [];
-      if (msgs.length === 0) {
-        historyLoaded = true;
-        return;
-      }
-      // 一次性渲染（历史在最前，所以 prepend 到 log 顶部）
+    function clearLogArea() {
+      log.innerHTML = "";
+      seen.clear();
+    }
+
+    function messageCacheKey() {
+      // 主会话按"当前像"取：切换像后服务端会给新会话，缓存按 conv 参数区分；
+      // 无 conv 时按镜像/主区分。
+      return "pyg-msgs:" + (mode === "mira" ? "mirror" : (convParam || "current"));
+    }
+
+    // 把消息数组画进对话区（复用 loadHistory 与缓存渲染两条路径）
+    function appendMessages(msgs) {
       const frag = document.createDocumentFragment();
       for (const m of msgs) {
         const mine = typeof m.fromMe === "boolean" ? m.fromMe : !m.self;
@@ -2309,6 +2297,53 @@ setInterval(poll, 1000);
         frag.appendChild(row);
       }
       log.insertBefore(frag, log.firstChild);
+    }
+
+    async function loadHistory(before, beforeSeq) {
+      let q = before ? `?before=${before}` : "";
+      // 同毫秒并列的消息光靠时间戳翻页会漏 —— seq 一起当游标
+      if (beforeSeq !== null && beforeSeq !== undefined) {
+        q += (q ? "&" : "?") + "beforeSeq=" + beforeSeq;
+      }
+      q += (q ? "&" : "?") + "limit=50";
+      q += mode === "mira"
+        ? "&conv=mirror"
+        : (convParam ? "&conv=" + encodeURIComponent(convParam) : "");   // 主会话由服务端按当前像取
+      if (!before) {
+        // ★ 前端缓存：切窗口/刷新先秒开本地记录，服务器数据到达后再覆盖校正
+        try {
+          const cached = JSON.parse(localStorage.getItem(messageCacheKey()) || "null");
+          if (cached && Array.isArray(cached.messages) && cached.messages.length > 0) {
+            clearLogArea();
+            appendMessages(cached.messages);
+          }
+        } catch (error) {
+          console.error("本地聊天缓存渲染失败", error);
+        }
+      }
+      let d;
+      try {
+        const r = await fetch("api/history" + q);
+        d = await r.json();
+      } catch {
+        addSys("（历史记录没加载出来）");
+        historyLoaded = true;   // 就算失败也放行轮询，别整个页面卡死
+        return;
+      }
+      const msgs = d.messages || [];
+      if (msgs.length === 0) {
+        historyLoaded = true;
+        return;
+      }
+      if (!before) {
+        clearLogArea();   // 服务器是唯一真相：清掉缓存渲染再画
+        try {
+          localStorage.setItem(messageCacheKey(), JSON.stringify({ at: Date.now(), messages: msgs }));
+        } catch (error) {
+          console.error("写本地聊天缓存失败", error);
+        }
+      }
+      appendMessages(msgs);
       oldestAt = msgs[0].at;
       oldestSeq = typeof msgs[0].seq === "number" ? msgs[0].seq : null;
       if (lastSeenAt === 0) lastSeenAt = msgs[msgs.length - 1].at;

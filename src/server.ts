@@ -939,9 +939,8 @@ function swapSessionTo(avatarId: string, personaId: string, avatarName: string):
     await old.flush();
     // 同人格编辑也必须新建；新快照准备成功前保留旧会话和缓存映射。
     const next = sessionFor(personaId, avatarId, true);
-    // ★ 切换像不拉记忆图谱；第一条消息时 ready() 再加载
-    await next.readyView();
-    next.rebaselineMood();
+    // ★ 聊天模块纪律：切换窗口不初始化会话——不加载工作记忆、不碰 SurrealDB。
+    //   会话首次真正需要（第一条消息触发 ready()）时才做全部初始化。
     sessions.set(`${avatarId}:${personaId}:${HOST_CONTACT_ID}`, next);
     currentAvatar.id = avatarId;
     currentAvatar.name = avatarName;
@@ -2348,15 +2347,23 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     // ?persona= 指定人格（默认当前像的当前人格）—— 每个人格的状态各自独立
     const pid = url.searchParams.get("persona") ?? currentAvatar.currentPersona;
     const s = sessionFor(pid, currentAvatar.id);
-    // ★ 状态轮询/切换像只做轻量初始化：不下载记忆图谱（那是发消息时才需要的重操作）
-    await s.readyView();
-    // State polling is every 10s per open page; do not re-read the whole owner snapshot here.
-    // The session's in-memory store is kept current by its own writes; cross-session refresh
-    // remains explicit where a fresh read is actually required.
+    // ★ 聊天模块纪律：状态轮询是聊天场景，不得触发 SurrealDB。
+    //   - 会话视图已初始化（她在这页说过话）→ 复用内存里的状态与记忆；
+    //   - 未初始化（只是切了窗口/在浏览）→ 只给配置文件与状态文件能算出的轻量状态，
+    //     工作记忆/记忆图谱等第一条消息的 ready() 才加载。
+    if (s.isViewReady) {
+      await s.readyView();
+      json(res, 200, {
+        persona: pid,
+        state: s.stateSummary(),
+        memory: await s.memorySummary(),
+      });
+      return;
+    }
     json(res, 200, {
       persona: pid,
-      state: s.stateSummary(),
-      memory: await s.memorySummary(),
+      state: s.lightStateSummary(),
+      memory: [],
     });
     return;
   }

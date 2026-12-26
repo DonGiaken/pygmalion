@@ -512,6 +512,11 @@ export class Session {
   }
 
   /** 所有入口先等待权威快照；初始化失败不伪装成空记忆。 */
+  /** 视图是否已初始化过（未初始化 = 纯聊天窗口场景，绝不碰 SurrealDB）。 */
+  get isViewReady(): boolean {
+    return this.viewInitPromise !== null || this.initialization !== null;
+  }
+
   /** 轻量视图初始化：加载窗口/状态，**不碰长期记忆**（切换像、状态轮询用）。
    *  长期记忆 owner 快照下载 + 向量补算是重操作——只是切换聊天对象/看面板
    *  不应该把整个记忆图谱拉进内存。真正发消息时 ready() 再补记忆加载。 */
@@ -769,6 +774,28 @@ export class Session {
   /** 最近若干轮对话（供照见逻辑取"你最近说的话"） */
   recentTurns(n: number) {
     return this.messages.slice(-n);
+  }
+
+  /** 轻量状态（聊天窗口/轮询用）：只用配置文件与状态文件，不碰 SurrealDB。 */
+  lightStateSummary(): SessionState {
+    const config = this.persona.config;
+    this.refreshAffectFromStorage(this.clock());
+    const energy = this.energyNow();
+    return {
+      personaId: this.personaId,
+      displayName: config.displayName ?? this.personaId,
+      typeLabel: config.typeLabel ?? "?",
+      chronotype: config.chronotype === "night" ? "夜型" : "晨型",
+      model: this.llm.model,
+      energy,
+      energyText: describeEnergy(energy).split("\n")[0] ?? "",
+      mood: this.affect.mood,
+      moodBaseline: this.affect.moodBaseline,
+      intimacy: this.affect.intimacy,
+      withdrawal: this.affect.withdrawal,
+      factCount: 0,
+      archived: 0,
+    };
   }
 
   stateSummary(): SessionState {
@@ -1263,6 +1290,9 @@ export class Session {
 
   /** 排空后台抽取/远端写回；失败必须由调用方看见，不能假称本地已保存。 */
   async flush(): Promise<void> {
+    // ★ 懒会话（只切了窗口、从没说过话）没有任何待落盘任务：
+    //   不为此触发 ready()——那会加载工作记忆/记忆图谱，聊天场景禁止碰 SurrealDB。
+    if (!this.initialization && !this.viewInitPromise) return;
     await this.ready();
     while (this.pendingTasks.size > 0) {
       await Promise.all([...this.pendingTasks]);
