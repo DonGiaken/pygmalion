@@ -31,7 +31,7 @@ import {
   validateMemoryRecords, type MemoryRecord, type MemoryRepository, type MemoryTable,
 } from "./memory/repository.ts";
 
-export const SUPPORTED_PROTOCOL_VERSION = "0.2.0";
+export const SUPPORTED_PROTOCOL_VERSION = "0.3.0";
 
 // ---------------------------------------------------------------- 加密包（协议 §7.1）
 

@@ -10,10 +10,50 @@
  * 见 src/persona-import.ts 与 persona-protocol 仓的协议 v0.2。
  */
 import { importBundle } from "../modules/agent/persona-import.ts";
+import { createMemoryRepository } from "../modules/agent/memory/surreal.ts";
+import { personaDir, personaMemoryDir } from "../modules/shared/paths.ts";
+import { getPersonaRecord, removePersona } from "../modules/shared/registry.ts";
+import { existsSync, rmSync } from "node:fs";
+import { logWarn } from "../modules/shared/log.ts";
+
+/** wipe —— 换人重导的显式前置：清注册表 + 删目录 + 清远端记忆（owner 全部记录）。 */
+async function wipePersona(id: string): Promise<void> {
+  const record = getPersonaRecord(id);
+  if (record) {
+    removePersona(id);
+    console.log(`  已从注册表移除 ${id}`);
+  } else {
+    console.log(`  ${id} 不在注册表（跳过）`);
+  }
+  if (existsSync(personaDir(id))) {
+    rmSync(personaDir(id), { recursive: true, force: true });
+    console.log(`  已删除 ${personaDir(id)}`);
+  }
+  for (const dir of [personaMemoryDir(id), personaMemoryDir(id) + "/working"]) {
+    try {
+      const repository = createMemoryRepository(dir);
+      if (repository.wipeAll) await repository.wipeAll();
+    } catch (error) {
+      logWarn("persona/wipe", error);
+    }
+  }
+  console.log(`已清空 ${id} 的记忆（远端记录 + revision 归零）。`);
+}
 
 async function main(): Promise<void> {
   const args = process.argv.slice(2);
   const sub = args[0];
+  if (sub === "wipe") {
+    const id = args[1];
+    const yes = args.includes("--yes");
+    if (!id || !yes) {
+      console.error("用法: pnpm persona wipe <personaId> --yes（换人重导的显式前置，会清空该人格的注册表/目录/记忆）");
+      process.exitCode = 2;
+      return;
+    }
+    await wipePersona(id);
+    return;
+  }
   if (sub !== "import" || !args[1]) {
     console.error("用法: pnpm persona import <bundle-dir|file.persona.tgz> [--yes] [--password=…]");
     process.exitCode = 2;

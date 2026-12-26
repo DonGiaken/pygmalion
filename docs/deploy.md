@@ -354,3 +354,29 @@ docker compose up -d pygmalion
 | 页面能开但没回复 | `docker compose logs`，现在失败会打日志也会显示在界面上 |
 | 发了很多条她都没回 | 按钮不再锁：她回上一条时也能继续发，消息会排队逐条回应；持续没回应看日志 |
 | 数据没了 | 检查 `data/` 有没有挂进去（`docker compose exec pygmalion ls /data`） |
+
+---
+
+## 人格协议 v0.3 升级（耶稣/让德雷 换新包，2026-12-26）
+
+新包由 yanshi v0.3 重建（动机/外在/策略等必需接口 + 协议版本 0.3.0），旧包（0.2.0）**导入器直接拒绝**。升级 = 显式 wipe + 重导：
+
+```bash
+cd /www/ubuntu/pygmalion && git pull && docker compose restart pygmalion
+
+# 1) wipe（清注册表 + 删目录 + 清远端记忆，revision 归零）
+docker compose exec -T pygmalion node --experimental-strip-types scripts/persona-import.ts wipe 耶稣 --yes
+docker compose exec -T pygmalion node --experimental-strip-types scripts/persona-import.ts wipe 让德雷 --yes
+
+# 2) 上传新包（网页 设置→像→导入），或 CLI：
+docker compose exec -T pygmalion node --experimental-strip-types scripts/persona-import.ts import /tmp/耶稣.persona.tgz --yes
+docker compose exec -T pygmalion node --experimental-strip-types scripts/persona-import.ts import /tmp/让德雷.persona.tgz --yes
+
+# 3) 重启生效
+docker compose restart pygmalion
+```
+
+- 新包 tgz 在 yanshi 仓 `outputs/`（yanshi 重跑 `pnpm re-persona` 后 `pnpm pack` 生成）；
+- 聊天记录（chatlog SQLite）不受 wipe 影响——wipe 只动人格目录与人格记忆；
+- 验收：`data/personas/耶稣/persona.md` 开头有「## 动机」节；发消息能想起旧事。
+

@@ -111,7 +111,7 @@ function makeBundle(dir: string, options: FixtureOptions): string {
     entries[rel] = { sha256: sha(buf), bytes: buf.length };
   }
   const manifest: Record<string, unknown> = {
-    protocolVersion: "0.2.0",
+    protocolVersion: "0.3.0",
     artifactKind: options.artifactKind ?? "seed",
     personaId: id,
     authority: "yanshi",

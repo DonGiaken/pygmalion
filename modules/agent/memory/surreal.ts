@@ -847,6 +847,27 @@ export class SurrealMemoryRepository implements MemoryRepository {
   }
 
   /** 缺向量的 fact 批次（远程补算用；LIMIT 有界，不整表下载）。 */
+  /** 清空 owner 全部记录 + revision（运维用；逐表 DELETE WHERE storeId=$sid）。 */
+  async wipeAll(): Promise<void> {
+    const db = await this.#db();
+    const params = { sid: this.storeId };
+    for (const table of MEMORY_TABLES) {
+      const sql = `DELETE FROM ${memoryPhysicalTable(table)} WHERE storeId = $sid;`;
+      await tracedQuery(
+        { op: "write", stage: "wipe", storeId: this.storeId, table: memoryPhysicalTable(table), action: "delete", sql, params },
+        () => db.query(sql, params).requestTimeout(QUERY_TIMEOUT_MS).retry(RETRY_WRITE).collect(),
+        firstStatementRows,
+      );
+    }
+    const ownerSql = `DELETE FROM ${MEMORY_PREFIX}owner WHERE storeId = $sid;`;
+    await tracedQuery(
+      { op: "write", stage: "wipe", storeId: this.storeId, table: `${MEMORY_PREFIX}owner`, action: "delete", sql: ownerSql, params },
+      () => db.query(ownerSql, params).requestTimeout(QUERY_TIMEOUT_MS).retry(RETRY_WRITE).collect(),
+      firstStatementRows,
+    );
+    logWarn("memory/wipe", `已清空 ${this.storeId}`);
+  }
+
   async unembeddedBatch(limit: number): Promise<Array<{ id: string; text: string }>> {
     const db = await this.#db();
     try {

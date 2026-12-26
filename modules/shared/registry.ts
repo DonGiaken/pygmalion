@@ -201,7 +201,12 @@ export function syncAllFromDisk(): void {
     }
   }
 
-  // 保证有且仅有一个 active：优先 virgo，否则按 id 排序取第一个。
+  ensureSingleActive();
+}
+
+/** 保证有且仅有一个 active：优先 virgo，否则按 id 排序取第一个。 */
+export function ensureSingleActive(): void {
+  const d = open();
   const rows = d.prepare("SELECT id FROM personas ORDER BY id").all() as Array<{ id: string }>;
   if (rows.length === 0) return;
   const activeCount = (
@@ -237,6 +242,13 @@ export function upsertPersona(rec: PersonaRecord): void {
     rec.createdAt,
     rec.updatedAt,
   );
+}
+
+/** 显式移除人格（换人重导等运维操作）。SQLite 注册表记录 + 落盘 config.json 都由导入器/归档流程配合处理。 */
+export function removePersona(id: string): void {
+  const d = open();
+  d.prepare("DELETE FROM personas WHERE id = ?").run(id);
+  ensureSingleActive();
 }
 
 export function getPersonaRecord(id: string): PersonaRecord | null {

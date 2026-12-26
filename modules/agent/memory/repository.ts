@@ -81,6 +81,11 @@ export interface MemoryRepository {
   search?(input: MemorySearchInput): Promise<MemorySearchHit[]>;
   /** Database-side KNN over raw chat-message memories. */
   searchMessages?(input: MemoryMessageSearchInput): Promise<MemorySearchHit[]>;
+  /**
+   * 清空该 owner 的全部记录（含 revision 归零）。
+   * 仅给「换人重导」这类显式运维操作用；会话运行期间禁止调用。
+   */
+  wipeAll?(): Promise<void>;
 }
 
 /** Deep equality for memory values; avoids serializing large embedding arrays to JSON just to diff. */
