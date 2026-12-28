@@ -121,6 +121,8 @@ interface SurrealQueryTrace {
   /** 实际执行的 SurrealQL 与绑定参数。 */
   sql?: string;
   params?: unknown;
+  /** 批量语句的绑定参数条数（批量写不落 params 全文，避免 750KB+ 数据载荷进日志）。 */
+  paramCount?: number;
 }
 
 /** 日志里保留内容，但把 1024 维向量压缩成摘要，避免一行几 MB。 */
@@ -374,7 +376,8 @@ async function commitBulkChanges(db: Surreal, storeId: string, input: MemoryComm
     await tracedQuery(
       {
         op: "write", stage: "commit-bulk", storeId, table: "bulk", action: "upsert",
-        index: start, total, sql: `${statements[0] ?? ""}\n…（本批 ${statements.length} 条语句）`, params,
+        index: start, total, sql: `${statements[0] ?? ""}\n…（本批 ${statements.length} 条语句）`,
+        paramCount: Object.keys(params).length, // ★ 不落 params 全文：500 条数据载荷 ≈750KB/批，拖慢导入并撑爆日志盘
       },
       () => db.query(sql, { sid: storeId, ...params }).requestTimeout(bulkTimeoutMs()).retry(RETRY_WRITE).collect(),
     );
@@ -863,8 +866,10 @@ export class SurrealMemoryRepository implements MemoryRepository {
   async writeEmbeddings(entries: Array<{ id: string; vector: number[]; model: string }>): Promise<void> {
     if (entries.length === 0) return;
     const db = await this.#db();
-    for (let start = 0; start < entries.length; start += 200) {
-      const batch = entries.slice(start, start + 200);
+    // ★ 向量 JSON ≈30KB/条：200 条/RPC = 6MB 单请求，512m 库易内存尖峰；32 条 ≈ 1MB。
+    const EMBED_WRITE_BATCH = 32;
+    for (let start = 0; start < entries.length; start += EMBED_WRITE_BATCH) {
+      const batch = entries.slice(start, start + EMBED_WRITE_BATCH);
       const statements: string[] = [];
       const params: Record<string, unknown> = { sid: this.storeId };
       batch.forEach((entry, j) => {
@@ -878,7 +883,7 @@ export class SurrealMemoryRepository implements MemoryRepository {
         params[`id${j}`] = entry.id;
       });
       await tracedQuery(
-        { op: "write", stage: "embed-backfill", storeId: this.storeId, table: memoryPhysicalTable("memory_trace"), action: "upsert", index: start, total: entries.length, sql: `${statements[0] ?? ""}\n…（本批 ${statements.length} 条 UPDATE）`, params },
+        { op: "write", stage: "embed-backfill", storeId: this.storeId, table: memoryPhysicalTable("memory_trace"), action: "upsert", index: start, total: entries.length, sql: `${statements[0] ?? ""}\n…（本批 ${statements.length} 条 UPDATE）`, paramCount: Object.keys(params).length },
         () => db.query(statements.join("\n"), params).requestTimeout(bulkTimeoutMs()).retry(RETRY_WRITE).collect(),
         firstStatementRows,
       );
