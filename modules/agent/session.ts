@@ -106,6 +106,7 @@ import {
 import { PROJECT_ROOT, personaMemoryDir } from "../shared/paths.ts";
 import {
   buildContextPrompt,
+  replyLanguageOf,
   buildIdentityPrompt,
   loadExpressionBaseline,
   loadPersona,
@@ -1395,6 +1396,7 @@ export class Session {
         ownState: this.virgoState,
         drives: this.drives,
         contactName: this.contactLabel,
+        replyLanguage: replyLanguageOf(this.persona.config.language, cue),
       };
       // ★ 三段式（docs/agent-architecture.md）：设定 / 本轮资料 / 纯对话
       const reply = await chat(this.llm, [
@@ -1884,6 +1886,7 @@ export class Session {
       ...(plan.createdFrom === undefined ? {} : { memoryCreatedFrom: plan.createdFrom }),
       ...(plan.createdTo === undefined ? {} : { memoryCreatedTo: plan.createdTo }),
       contactName: this.contactLabel,
+      replyLanguage: replyLanguageOf(this.persona.config.language, userText),
       turnDirective: renderDirective(sample, this.behavior),
       canRecall: this.chatlog !== null,
       recentTurns: CONTEXT_WINDOW_ROUNDS,

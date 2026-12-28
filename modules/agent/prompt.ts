@@ -400,6 +400,8 @@ export interface PromptContext {
   affect: Affect;
   /** 当前用户输入，用于检索 */
   query: string;
+  /** 本轮回复语言（zh+en 人格按用户消息语种确定性判定；undefined = 模型自决）。 */
+  replyLanguage?: "zh" | "en";
   /** 规划器改写后的检索线索；缺省时用 query。只影响召回，不改变用户原话。 */
   memoryQuery?: string;
   /** 规划器选定的来源白名单；缺省为 personal + browse 全开。 */
@@ -443,6 +445,16 @@ export interface PromptContext {
  * ★ 铁律（docs/agent-architecture.md）：只放设定，不放记忆、不放本轮资料。
  *   跨轮稳定，不参与任何运行时改写。
  */
+/** 用户消息主导语种（仅 zh+en 双语人格用）；混合/无字 → undefined 交给模型。 */
+export function replyLanguageOf(language: string | undefined, userText: string): "zh" | "en" | undefined {
+  if (language !== "zh+en") return undefined;
+  const cjk = (userText.match(/[\u4e00-\u9fff]/g) ?? []).length;
+  const latin = (userText.match(/[A-Za-z]/g) ?? []).length;
+  if (cjk === 0 && latin > 0) return "en";
+  if (latin === 0 && cjk > 0) return "zh";
+  return undefined;
+}
+
 export function buildIdentityPrompt(context: PromptContext): string {
   const { persona, personaId, baseline } = context;
   const selfNarrative = loadSelfNarrative(personaId);
@@ -609,6 +621,13 @@ export function buildContextPrompt(context: PromptContext): string {
     "  人格设定只是底色，记忆只在你觉得自然时才提。",
     "",
   ];
+
+  // ★ 双语人格的语言镜像：按用户这句话的语种确定性指令，不靠模型读设定自觉。
+  if (context.replyLanguage === "en") {
+    blocks.push("★ 用户这句话用的是英文：这一轮请用英文回复。", "");
+  } else if (context.replyLanguage === "zh") {
+    blocks.push("★ 用户这句话用的是中文：这一轮请用中文回复。", "");
+  }
 
   // ★ 时间问题：把要说的那句话原样写好，让她照抄。
   //   只给时间戳她抄不对（实测：22:37 回成十点二十三/十点四十一）；

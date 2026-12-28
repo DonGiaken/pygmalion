@@ -39,7 +39,7 @@ try {
   const { defaultAffect } = await import("../modules/agent/affect.ts");
   const { testEmbedder } = await import("../modules/agent/embed.ts");
   const { MemoryStore } = await import("../modules/agent/memory.ts");
-  const { buildSystemPrompt, buildIdentityPrompt, buildContextPrompt, buildMemoryBlock, matchesSafeword } = await import("../modules/agent/prompt.ts");
+  const { buildSystemPrompt, buildIdentityPrompt, buildContextPrompt, buildMemoryBlock, matchesSafeword, replyLanguageOf } = await import("../modules/agent/prompt.ts");
   const { isSilenceReply, renderDirective } = await import("../modules/agent/behavior.ts");
   const { coerceFactExtraction } = await import("../modules/agent/extract.ts");
   const { applyChatStateUpdate, defaultChatState, defaultVirgoState } = await import("../modules/agent/chat-state.ts");
@@ -389,6 +389,24 @@ try {
     check("安全词触发时注入硬指令（最高优先）", buildContextPrompt(triggered.ctx).startsWith("★ 安全词触发"));
     const calm = await build({ query: "你最近好吗", safeword: "I am Lucifer" });
     check("未触发时不注入", !buildContextPrompt(calm.ctx).includes("安全词触发"));
+  }
+
+  // ---------------------------------------------------------------- 双语镜像
+  {
+    eq("英文消息 → 英文指令",
+      buildContextPrompt({ ...(await build({ query: "Hello there" })).ctx,
+        persona: { ...persona(), config: { ...persona().config, language: "zh+en" } },
+        replyLanguage: replyLanguageOf("zh+en", "Hello there") }).includes("这一轮请用英文回复"),
+      true);
+    eq("中文消息 → 中文指令",
+      buildContextPrompt({ ...(await build({ query: "你好啊" })).ctx,
+        persona: { ...persona(), config: { ...persona().config, language: "zh+en" } },
+        replyLanguage: replyLanguageOf("zh+en", "你好啊") }).includes("这一轮请用中文回复"),
+      true);
+    eq("混合消息 → 无指令", replyLanguageOf("zh+en", "你好 hello"), undefined);
+    eq("纯 zh 人格 → 无指令", replyLanguageOf("zh", "Hello"), undefined);
+    eq("英文判定", replyLanguageOf("zh+en", "Hello, my friend!"), "en");
+    eq("中文判定", replyLanguageOf("zh+en", "你最近好吗"), "zh");
   }
 } finally {
   cleanup();
