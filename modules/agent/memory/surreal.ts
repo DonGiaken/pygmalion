@@ -243,6 +243,12 @@ export function memoryPhysicalTable(table: MemoryTable): string { return MEMORY_
 const NS = "pygmalion";
 const DB = "memory";
 const QUERY_TIMEOUT_MS = 15_000;
+/** 批量写（导入/重建的 commitBulk、wipe 整表 DELETE）的超时：单条语句可带数百条 1536 维向量，
+ *  慢机器（服务器 512m SurrealDB）实测可能超过 15s；默认 120s，可用环境变量覆盖。 */
+function bulkTimeoutMs(env: NodeJS.ProcessEnv = process.env): number {
+  const raw = Number(env["PYGMALION_MEMORY_BULK_TIMEOUT_MS"] ?? 120_000);
+  return Number.isFinite(raw) && raw >= 15_000 ? raw : 120_000;
+}
 /** schema/建索引专用超时：大表 DEFINE INDEX 可能远超 15s，建库阶段不能用查询超时卡死引导。 */
 const SCHEMA_TIMEOUT_MS = 120_000;
 
@@ -337,14 +343,20 @@ async function commitChanges(db: Surreal, storeId: string, input: MemoryCommit):
 
 /** 每条语句合并进一次 RPC 的条数上限（导入 9217 条 ≈ 19 次 RPC ≈ 半分钟）。 */
 const BULK_STATEMENT_BATCH = 500;
+/** 批量语句条数可配置：慢机器把批调小（如 100），单语句更快、更不容易撞超时。 */
+function bulkBatchSize(env: NodeJS.ProcessEnv = process.env): number {
+  const raw = Number(env["PYGMALION_MEMORY_BULK_BATCH"] ?? BULK_STATEMENT_BATCH);
+  return Number.isFinite(raw) && raw >= 50 && raw <= 500 ? Math.floor(raw) : BULK_STATEMENT_BATCH;
+}
 
 /** 快照导出（loadSnapshot）分页大小：防整表 SELECT 打穿 SurrealDB 内存。 */
 const SNAPSHOT_PAGE_SIZE = 500;
 
 async function commitBulkChanges(db: Surreal, storeId: string, input: MemoryCommit): Promise<number> {
   const total = input.changes.length;
-  for (let start = 0; start < input.changes.length; start += BULK_STATEMENT_BATCH) {
-    const batch = input.changes.slice(start, start + BULK_STATEMENT_BATCH);
+  const batchSize = bulkBatchSize();
+  for (let start = 0; start < input.changes.length; start += batchSize) {
+    const batch = input.changes.slice(start, start + batchSize);
     const statements: string[] = [];
     const params: Record<string, unknown> = {};
     batch.forEach((change, j) => {
@@ -364,7 +376,7 @@ async function commitBulkChanges(db: Surreal, storeId: string, input: MemoryComm
         op: "write", stage: "commit-bulk", storeId, table: "bulk", action: "upsert",
         index: start, total, sql: `${statements[0] ?? ""}\n…（本批 ${statements.length} 条语句）`, params,
       },
-      () => db.query(sql, { sid: storeId, ...params }).requestTimeout(QUERY_TIMEOUT_MS).retry(RETRY_WRITE).collect(),
+      () => db.query(sql, { sid: storeId, ...params }).requestTimeout(bulkTimeoutMs()).retry(RETRY_WRITE).collect(),
     );
   }
   const ownerSql = `UPSERT ${MEMORY_PREFIX}owner CONTENT { storeId: $sid, data: { revision: $rev } } WHERE storeId = $sid;`;
@@ -855,7 +867,7 @@ export class SurrealMemoryRepository implements MemoryRepository {
       const sql = `DELETE FROM ${memoryPhysicalTable(table)} WHERE storeId = $sid;`;
       await tracedQuery(
         { op: "write", stage: "wipe", storeId: this.storeId, table: memoryPhysicalTable(table), action: "delete", sql, params },
-        () => db.query(sql, params).requestTimeout(QUERY_TIMEOUT_MS).retry(RETRY_WRITE).collect(),
+        () => db.query(sql, params).requestTimeout(bulkTimeoutMs()).retry(RETRY_WRITE).collect(),
         firstStatementRows,
       );
     }
