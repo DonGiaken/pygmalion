@@ -60,6 +60,7 @@ function makeBundle(dir: string, options: FixtureOptions): string {
     traits: { extraversion: 40, openness: 60, agreeableness: 70, conscientiousness: 50 },
     bands: { extraversion: "moderate", openness: "moderate", agreeableness: "moderate", conscientiousness: "moderate" },
     typeLabel: "INFP", chronotype: "night", chronotypeDrift: 0, moodBaseline: 0.025,
+    languages: ["zh", "en"],
     // 人格协议 v0.3 必需接口
     motivation: { mission: "把镇上的人从矿难里救出来。", letter: null, never: ["说谎", "见死不救"] },
     disposition: { bigFive: { openness: 60, conscientiousness: 50, extraversion: 40, agreeableness: 70, neuroticism: 45 }, typeLabel: "INFP", values: ["诚实", "守约"], knowledgeBoundary: "青石镇与周边；石匠手艺。" },

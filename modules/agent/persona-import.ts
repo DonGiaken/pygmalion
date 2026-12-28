@@ -240,6 +240,11 @@ function loadPersonaJson(dir: string, manifest: Record<string, unknown>, ctx: Im
   if (typeof pronoun !== "string" || pronoun.trim() === "" || [...pronoun].length > 8) {
     ctx.fail(`persona.json 的 pronoun 必须是非空的 1–8 字符自由字符串（他/她/它/祂/TA 等）：${String(pronoun)}`);
   }
+  // 可对话语言：languages（ISO 639-1 列表）必需；旧 language 字段兼容派生。
+  const languages = Array.isArray(persona["languages"]) ? (persona["languages"] as unknown[]).filter((l): l is string => typeof l === "string") : [];
+  if (languages.length === 0 && persona["language"] !== "zh+en" && persona["language"] !== "zh") {
+    ctx.fail('persona.json 缺 languages（或旧 language 字段）：如 ["zh","en"] / ["ja"]');
+  }
   const kind = persona["kind"];
   if (kind !== "persona" && kind !== "mira" && kind !== "character") ctx.fail(`persona.json 的 kind 未注册：${String(kind)}`);
   const traits = asObj(persona["traits"]);

@@ -400,8 +400,8 @@ export interface PromptContext {
   affect: Affect;
   /** 当前用户输入，用于检索 */
   query: string;
-  /** 本轮回复语言（zh+en 人格按用户消息语种确定性判定；undefined = 模型自决）。 */
-  replyLanguage?: "zh" | "en";
+  /** 本轮回复语言（语言模块确定性判定：镜像用户语种或回落主要语言）。 */
+  replyLanguage?: { code: string; name: string };
   /** 规划器改写后的检索线索；缺省时用 query。只影响召回，不改变用户原话。 */
   memoryQuery?: string;
   /** 规划器选定的来源白名单；缺省为 personal + browse 全开。 */
@@ -445,16 +445,6 @@ export interface PromptContext {
  * ★ 铁律（docs/agent-architecture.md）：只放设定，不放记忆、不放本轮资料。
  *   跨轮稳定，不参与任何运行时改写。
  */
-/** 用户消息主导语种（仅 zh+en 双语人格用）；混合/无字 → undefined 交给模型。 */
-export function replyLanguageOf(language: string | undefined, userText: string): "zh" | "en" | undefined {
-  if (language !== "zh+en") return undefined;
-  const cjk = (userText.match(/[\u4e00-\u9fff]/g) ?? []).length;
-  const latin = (userText.match(/[A-Za-z]/g) ?? []).length;
-  if (cjk === 0 && latin > 0) return "en";
-  if (latin === 0 && cjk > 0) return "zh";
-  return undefined;
-}
-
 export function buildIdentityPrompt(context: PromptContext): string {
   const { persona, personaId, baseline } = context;
   const selfNarrative = loadSelfNarrative(personaId);
@@ -614,11 +604,9 @@ export function buildContextPrompt(context: PromptContext): string {
 
   const blocks: string[] = [
     // ★ 双语人格的语言镜像：放资料块最顶，优先级最高，不靠模型读设定自觉。
-    ...(context.replyLanguage === "en"
-      ? ["★ 语言指令（优先级最高）：用户这句话用的是英文——这一轮你的回复整条都用英文，包括回忆和引用。", ""]
-      : context.replyLanguage === "zh"
-        ? ["★ 语言指令（优先级最高）：用户这句话用的是中文——这一轮你的回复整条都用中文，包括回忆和引用。", ""]
-        : []),
+    ...(context.replyLanguage
+      ? [`★ 语言指令（优先级最高）：用户这句话用的是${context.replyLanguage.name}——这一轮你的回复整条都用${context.replyLanguage.name}，包括回忆和引用。`, ""]
+      : []),
     nowLine(now),
     "",
     "# 本轮资料（这不是对话，是你这轮可以参考的东西）",

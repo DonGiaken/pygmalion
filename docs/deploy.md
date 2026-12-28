@@ -380,3 +380,20 @@ docker compose restart pygmalion
 - 聊天记录（chatlog SQLite）不受 wipe 影响——wipe 只动人格目录与人格记忆；
 - 验收：`data/personas/耶稣/persona.md` 开头有「## 动机」节；发消息能想起旧事。
 
+---
+
+## 依赖变更时的升级（2026-12-28：franc-min 语言识别）
+
+新增 npm 依赖后**必须重建镜像**（restart 不够；node_modules 在镜像里）：
+
+```bash
+cd /www/ubuntu/pygmalion && git pull
+docker compose build pygmalion
+docker compose up -d pygmalion
+```
+
+- node_modules 已改为**具名卷** `pygmalion-node-modules`：首次 up 会从新镜像重建，旧的匿名卷自动弃用；
+- 之后如果只改依赖不改 Dockerfile，可以省一次 build：
+  `docker compose run --rm pygmalion sh -c 'corepack enable && pnpm install --prod --frozen-lockfile'` 再 restart；
+- 判据：`docker compose exec -T pygmalion sh -c 'ls /app/node_modules/franc-min'` 有输出。
+

@@ -39,7 +39,8 @@ try {
   const { defaultAffect } = await import("../modules/agent/affect.ts");
   const { testEmbedder } = await import("../modules/agent/embed.ts");
   const { MemoryStore } = await import("../modules/agent/memory.ts");
-  const { buildSystemPrompt, buildIdentityPrompt, buildContextPrompt, buildMemoryBlock, matchesSafeword, replyLanguageOf } = await import("../modules/agent/prompt.ts");
+  const { buildSystemPrompt, buildIdentityPrompt, buildContextPrompt, buildMemoryBlock, matchesSafeword } = await import("../modules/agent/prompt.ts");
+  const { detectUserLanguage, replyLanguageFor } = await import("../modules/agent/language.ts");
   const { isSilenceReply, renderDirective } = await import("../modules/agent/behavior.ts");
   const { coerceFactExtraction } = await import("../modules/agent/extract.ts");
   const { applyChatStateUpdate, defaultChatState, defaultVirgoState } = await import("../modules/agent/chat-state.ts");
@@ -391,22 +392,27 @@ try {
     check("未触发时不注入", !buildContextPrompt(calm.ctx).includes("安全词触发"));
   }
 
-  // ---------------------------------------------------------------- 双语镜像
+  // ---------------------------------------------------------------- 语言镜像（franc 识别 + 镜像/回落）
   {
+    eq("英文判定", detectUserLanguage("Do you remember the storm?"), "en");
+    eq("中文判定", detectUserLanguage("你记得那场风浪吗"), "zh");
+    eq("日语判定", detectUserLanguage("こんにちは、元気ですか"), "ja");
+    eq("西班牙语判定", detectUserLanguage("Hola, ¿cómo estás?"), "es");
+    eq("法语判定", detectUserLanguage("Bonjour, comment ça va?"), "fr");
+    eq("短拉丁词不硬认", detectUserLanguage("hi"), null);
     eq("英文消息 → 英文指令",
-      buildContextPrompt({ ...(await build({ query: "Hello there" })).ctx,
-        persona: { ...persona(), config: { ...persona().config, language: "zh+en" } },
-        replyLanguage: replyLanguageOf("zh+en", "Hello there") }).includes("这一轮你的回复整条都用英文"),
+      buildContextPrompt({ ...(await build({ query: "Do you remember the storm?" })).ctx,
+        persona: { ...persona(), config: { ...persona().config, languages: ["zh", "en"] } },
+        replyLanguage: replyLanguageFor({ languages: ["zh", "en"] }, "Do you remember the storm?") }).includes("这一轮你的回复整条都用英文"),
       true);
     eq("中文消息 → 中文指令",
-      buildContextPrompt({ ...(await build({ query: "你好啊" })).ctx,
-        persona: { ...persona(), config: { ...persona().config, language: "zh+en" } },
-        replyLanguage: replyLanguageOf("zh+en", "你好啊") }).includes("这一轮你的回复整条都用中文"),
+      buildContextPrompt({ ...(await build({ query: "你记得那场风浪吗" })).ctx,
+        persona: { ...persona(), config: { ...persona().config, languages: ["zh", "en"] } },
+        replyLanguage: replyLanguageFor({ languages: ["zh", "en"] }, "你记得那场风浪吗") }).includes("这一轮你的回复整条都用中文"),
       true);
-    eq("混合消息 → 无指令", replyLanguageOf("zh+en", "你好 hello"), undefined);
-    eq("纯 zh 人格 → 无指令", replyLanguageOf("zh", "Hello"), undefined);
-    eq("英文判定", replyLanguageOf("zh+en", "Hello, my friend!"), "en");
-    eq("中文判定", replyLanguageOf("zh+en", "你最近好吗"), "zh");
+    eq("西班牙语不在列表 → 回落主要语言", replyLanguageFor({ languages: ["zh", "en"] }, "Hola, ¿cómo estás?").code, "zh");
+    eq("日语人格 → 日语镜像", replyLanguageFor({ languages: ["ja"] }, "こんにちは、元気ですか").code, "ja");
+    eq("日语人格收到英文 → 回落日语", replyLanguageFor({ languages: ["ja"] }, "Hello there").code, "ja");
   }
 } finally {
   cleanup();

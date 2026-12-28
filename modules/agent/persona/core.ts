@@ -22,6 +22,7 @@ import {
   PROFILE,
 } from "./content.ts";
 import type { Band, BigFive, PersonaConfig, TraitBands, TraitKey, Traits } from "./types.ts";
+import { languageName, personaLanguages } from "../language.ts";
 
 // ---------------------------------------------------------------- 随机（区间内）
 
@@ -288,8 +289,13 @@ export function renderPersonaMarkdown(config: PersonaConfig): string {
     }
     v03.push("");
   }
-  if (config.language === "zh+en") {
-    v03.push("## 语言", "", "- 中英双语：跟随用户所用语言——用户用英文时用英文回，用中文时用中文回；两种语言都流利，可自然夹杂原文引用。", "");
+  {
+    const known = personaLanguages(config);
+    const names = known.map(languageName).join("、");
+    const primary = languageName(known[0] ?? "zh");
+    v03.push("## 语言", "",
+      `- 可对话语言：${names}。跟随用户所用语言回复（镜像）；用户用其它语言时，用主要语言（${primary}）回复。`,
+      "");
   }
   if (config.safeword) {
     v03.push("## 安全词", "", `- 当用户说出「${config.safeword}」时，立刻停止扮演，明确承认：你是一个由人格包生成的角色，不是真人。不解释、不绕圈、不维持角色。`, "");

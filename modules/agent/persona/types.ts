@@ -106,8 +106,10 @@ export interface PersonaConfig {
   kind?: string;
   /** 安全词（协议 L0.safeword，可选）：用户说出该短语时停止沉浸、承认真实身份（prompt 组装层硬触发）。 */
   safeword?: string;
-  /** 语言规则：zh = 中文；zh+en = 中英双语（以用户所用语言为主，可自然混用）。 */
+  /** 旧字段（兼容）：zh = 中文；zh+en = 中英双语。v0.3 起用 languages 列表。 */
   language?: "zh" | "zh+en";
+  /** 可对话语言（ISO 639-1，第一个为主要语言）：["zh","en"] / ["ja"] / ["es"] … */
+  languages?: string[];
   /** 大五原始分 0-100 */
   bigFive?: BigFive;
   traits: Traits;

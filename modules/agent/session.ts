@@ -104,9 +104,9 @@ import {
   type WorkingDrives,
 } from "./working-memory.ts";
 import { PROJECT_ROOT, personaMemoryDir } from "../shared/paths.ts";
+import { replyLanguageFor } from "./language.ts";
 import {
   buildContextPrompt,
-  replyLanguageOf,
   buildIdentityPrompt,
   loadExpressionBaseline,
   loadPersona,
@@ -1396,7 +1396,7 @@ export class Session {
         ownState: this.virgoState,
         drives: this.drives,
         contactName: this.contactLabel,
-        replyLanguage: replyLanguageOf(this.persona.config.language, cue),
+        replyLanguage: replyLanguageFor(this.persona.config, cue),
       };
       // ★ 三段式（docs/agent-architecture.md）：设定 / 本轮资料 / 纯对话
       const reply = await chat(this.llm, [
@@ -1599,17 +1599,24 @@ export class Session {
     identityBlock: string,
     contextBlock: string,
     recallBeforeAt?: number,
+    languageBlock?: string,
   ): Promise<string> {
     // ★ 三段式（docs/agent-architecture.md）：设定 / 本轮资料 / 纯对话
     const head: ChatMessage[] = [
       { role: "system", content: identityBlock },
       { role: "system", content: contextBlock },
+      // 语言镜像第三条保险：紧贴对话流的独立 system 指令（工具循环里也全程在场）
+      ...(languageBlock ? [{ role: "system" as const, content: languageBlock }] : []),
     ];
 
     if (!this.chatlog || !this.chatlogConversationId) {
       return chat(this.llm, [...head, ...this.messages]);
     }
 
+    traceEvent("gen-head", {
+      languageBlock: languageBlock ?? null,
+      window: this.messages.slice(-6).map((m) => `${m.role}:${String(typeof m.content === "string" ? m.content : "(块)").slice(0, 80)}`),
+    });
     const convo: ChatMessage[] = [...head, ...this.messages];
 
     // 三个工具：翻记录 / 查时间 / 联网搜索。
@@ -1886,7 +1893,7 @@ export class Session {
       ...(plan.createdFrom === undefined ? {} : { memoryCreatedFrom: plan.createdFrom }),
       ...(plan.createdTo === undefined ? {} : { memoryCreatedTo: plan.createdTo }),
       contactName: this.contactLabel,
-      replyLanguage: replyLanguageOf(this.persona.config.language, userText),
+      replyLanguage: replyLanguageFor(this.persona.config, userText),
       turnDirective: renderDirective(sample, this.behavior),
       canRecall: this.chatlog !== null,
       recentTurns: CONTEXT_WINDOW_ROUNDS,
@@ -1912,11 +1919,9 @@ export class Session {
 
     // ★ 窗口恒定：只保留最近 CONTEXT_WINDOW_ROUNDS 轮。否则服务跑得越久上下文越长，
     //   和提示词里写的窗口轮数自相矛盾（见 CONTEXT_WINDOW_ROUNDS）。
-    //   双语镜像：语言提示直接附在用户消息上，模型在对话里就能看到（比资料块更强）。
-    const replyLang = replyLanguageOf(this.persona.config.language, userText);
-    const langHint = replyLang === "en"
-      ? "\n（这一轮请用英文回复。）"
-      : replyLang === "zh" ? "\n（这一轮请用中文回复。）" : "";
+    //   语言镜像：语言提示直接附在用户消息上，模型在对话里就能看到（比资料块更强）。
+    const replyLang = replyLanguageFor(this.persona.config, userText);
+    const langHint = `\n（这一轮请用${replyLang.name}回复。）`;
     this.pushUserWindowMessage(modelText + langHint, images);
     // 原始用户消息已经在抽取前保存/复用，不能在这里再次追加。
 
@@ -1936,7 +1941,9 @@ export class Session {
 
     let reply: string;
     try {
-      reply = await this.generateWithRecall(identityBlock, contextBlock, options.recallBeforeAt);
+      const lang = replyLanguageFor(this.persona.config, userText);
+      const languageBlock = `★ 这一轮请用${lang.name}回复（用户这句话用的是${lang.name}）。`;
+      reply = await this.generateWithRecall(identityBlock, contextBlock, options.recallBeforeAt, languageBlock);
     } catch (error) {
       this.messages.pop();
       throw error;
