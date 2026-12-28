@@ -397,3 +397,21 @@ docker compose up -d pygmalion
   `docker compose run --rm pygmalion sh -c 'corepack enable && pnpm install --prod --frozen-lockfile'` 再 restart；
 - 判据：`docker compose exec -T pygmalion sh -c 'ls /app/node_modules/franc-min'` 有输出。
 
+---
+
+## 服务器导入铁律（2026-12-28 补）
+
+- **导入期间必须停掉应用**：运行中的 pygmalion 有主动搭话/浏览定时器 + 嵌入回填自续循环，
+  都在写 SurrealDB；与导入并发 = 双写流内存尖峰（这次服务器库被压崩的直接嫌疑）。
+  导入用一次性容器跑（应用停着也能 exec 不了，要用 run）：
+
+```bash
+cd /www/ubuntu/pygmalion && git pull
+docker compose stop pygmalion
+docker compose run --rm -e PYGMALION_MEMORY_BULK_BATCH=100 pygmalion   node --experimental-strip-types scripts/persona-import.ts wipe 耶稣 --yes
+docker compose run --rm -e PYGMALION_MEMORY_BULK_BATCH=100 pygmalion   node --experimental-strip-types scripts/persona-import.ts import /app/deploy/persona-upgrade/耶稣.persona.tgz --yes
+docker compose start pygmalion
+```
+
+- 批量写审计结论：导入是分批的（500 条语句/RPC，`PYGMALION_MEMORY_BULK_BATCH` 50–500 可调）；
+  低内存机器固定用 100。向量回填每 RPC 32 条（≈1MB）。
