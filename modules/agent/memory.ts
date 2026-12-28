@@ -228,6 +228,15 @@ function toIso(epoch: number): string {
 
 // ---------------------------------------------------------------- MemoryStore
 
+/**
+ * 远程回填的批次大小与批间间隔。
+ * ★ 服务器教训：64 条/批的 VL 嵌入单次调用常超 15s（外部 API 慢），
+ *   失败即重试的紧循环会在聊天时把数据库压到 WS 握手失败；
+ *   批次 32 + 批间 3s + 失败即停 = 回填永远"慢但无害"。
+ */
+const BACKFILL_BATCH_LIMIT = 32;
+const BACKFILL_INTERVAL_MS = 3_000;
+
 export class MemoryStore {
   dir: string;
 
@@ -370,7 +379,7 @@ export class MemoryStore {
           unembeddedBatch(limit: number): Promise<Array<{ id: string; text: string }>>;
           writeEmbeddings?(entries: Array<{ id: string; vector: number[]; model: string }>): Promise<void>;
         };
-        const batch = await repo.unembeddedBatch(EMBED_BATCH_LIMIT);
+        const batch = await repo.unembeddedBatch(BACKFILL_BATCH_LIMIT);
         if (batch.length > 0) {
           const vectors = await this.embedder.embed(batch.map((row) => row.text));
           if (vectors.length !== batch.length) {
@@ -382,19 +391,24 @@ export class MemoryStore {
             })));
           }
           traceEvent("embed-backfill", { batch: batch.length });
+          // 自续：批次之间留间隔——回填是低优先级后台任务，不能把数据库
+          // 和嵌入 API 打满（服务器实测：无间隔自续 + 大包回填期间，数据库
+          // 被连续写压到 WS 握手失败，会话匿名化，聊天报错）。
+          await new Promise((resolve) => setTimeout(resolve, BACKFILL_INTERVAL_MS));
+          this.remoteEmbedBusy = false;
+          this.trackRemoteEmbedBackfill();
+          return;
         }
+        this.remoteEmbedBusy = false;
       } catch (error) {
+        // ★ 失败即停：不再热循环重试。嵌入 API 超时/数据库繁忙时持续重试
+        //   = 持续制造负载（这次服务器日志里的死循环：embedChain 超时 →
+        //   DB 被压 → WS 断开 → 匿名风暴）。下一次 ready()/load() 自然再触发。
         if (!this.embeddingError) {
           this.embeddingError = error;
           logError("memory/embedChain", error);
         }
-      } finally {
         this.remoteEmbedBusy = false;
-        // 自续：还有未补算的继续补（下一次链节点，不影响已排队的实时写入）
-        const repo = this.repository as unknown as { unembeddedBatch(limit: number): Promise<Array<{ id: string; text: string }>> };
-        void repo.unembeddedBatch(1).then((rest) => {
-          if (rest.length > 0) this.trackRemoteEmbedBackfill();
-        }).catch(() => {});
       }
     });
   }
