@@ -12,7 +12,7 @@
 import { importBundle } from "../modules/agent/persona-import.ts";
 import { createMemoryRepository } from "../modules/agent/memory/surreal.ts";
 import { personaDir, personaMemoryDir } from "../modules/shared/paths.ts";
-import { getPersonaRecord, removePersona } from "../modules/shared/registry.ts";
+import { getPersonaRecord, removePersona, repairAvatarPersonaDuplicates } from "../modules/shared/registry.ts";
 import { existsSync, rmSync } from "node:fs";
 import { logWarn } from "../modules/shared/log.ts";
 
@@ -45,6 +45,11 @@ async function wipePersona(id: string): Promise<void> {
 async function main(): Promise<void> {
   const args = process.argv.slice(2);
   const sub = args[0];
+  if (sub === "repair-avatar") {
+    const removed = repairAvatarPersonaDuplicates();
+    console.log(removed > 0 ? `已删除 ${removed} 行跨像重复人格挂载，唯一索引已重建。` : "没有重复，无需修复。");
+    return;
+  }
   if (sub === "wipe") {
     const id = args[1];
     const yes = args.includes("--yes");

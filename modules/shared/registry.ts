@@ -244,6 +244,35 @@ export function upsertPersona(rec: PersonaRecord): void {
   );
 }
 
+/** 修复跨像重复人格：同一 persona_id 只保留一行（优先保留 current_persona 指向它的像），
+ *  删掉多余挂载后重建唯一索引。幂等；返回删除的行数。 */
+export function repairAvatarPersonaDuplicates(): number {
+  const d = open();
+  const rows = d.prepare(
+    `SELECT ap.rowid AS rowid, ap.avatar_id AS avatar_id, ap.persona_id AS persona_id, a.current_persona AS current_persona
+     FROM avatar_personas ap LEFT JOIN avatars a ON a.id = ap.avatar_id
+     ORDER BY ap.persona_id, CASE WHEN a.current_persona = ap.persona_id THEN 0 ELSE 1 END, ap.rowid`,
+  ).all() as Array<{ rowid: number; persona_id: string }>;
+  let removed = 0;
+  const seen = new Set<string>();
+  for (const row of rows) {
+    if (seen.has(row.persona_id)) {
+      d.prepare("DELETE FROM avatar_personas WHERE rowid = ?").run(row.rowid);
+      removed++;
+    } else {
+      seen.add(row.persona_id);
+    }
+  }
+  if (removed > 0) {
+    try {
+      d.exec("CREATE UNIQUE INDEX IF NOT EXISTS ux_avatar_personas_persona ON avatar_personas(persona_id);");
+    } catch (error) {
+      logWarn("registry/repair-avatar", error);
+    }
+  }
+  return removed;
+}
+
 /** 显式移除人格（换人重导等运维操作）。SQLite 注册表记录 + 落盘 config.json 都由导入器/归档流程配合处理。 */
 export function removePersona(id: string): void {
   const d = open();
