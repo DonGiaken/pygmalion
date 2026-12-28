@@ -20,7 +20,7 @@
 import { Surreal } from "surrealdb";
 import { isTestMode } from "../../shared/paths.ts";
 import { traceEnabled, traceEvent } from "../../shared/llm.ts";
-import { errorSummary, logError, logWarn } from "../../shared/log.ts";
+import { errorSummary, errorTrace, logError, logWarn } from "../../shared/log.ts";
 import {
   CANONICAL_SCOPE_ID, MEMORY_TABLES, MemoryConflictError, isId, isObject,
   memoryStoreId, testMemoryRepository,
@@ -250,7 +250,7 @@ async function tracedQuery<T>(
     return result;
   } catch (error: unknown) {
     emitSurreal("surreal-query", {
-      ...meta, ...detail, ok: false, durationMs: Date.now() - startedAt, error: errorSummary(error),
+      ...meta, ...detail, ...errorTrace(error), ok: false, durationMs: Date.now() - startedAt, error: errorSummary(error),
     });
     if (!recovered && isAnonymousAccessError(error) && sharedClient) {
       logWarn("memory/surreal/re-auth", `session was treated as anonymous at stage ${meta.stage}; waiting for single-flight re-auth and retrying once`);
