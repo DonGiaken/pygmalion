@@ -859,6 +859,32 @@ export class SurrealMemoryRepository implements MemoryRepository {
   }
 
   /** 缺向量的 fact 批次（远程补算用；LIMIT 有界，不整表下载）。 */
+  /** 向量写回（后台补算用）：只更新 embedding/embeddingModel 字段，批量 UPDATE。 */
+  async writeEmbeddings(entries: Array<{ id: string; vector: number[]; model: string }>): Promise<void> {
+    if (entries.length === 0) return;
+    const db = await this.#db();
+    for (let start = 0; start < entries.length; start += 200) {
+      const batch = entries.slice(start, start + 200);
+      const statements: string[] = [];
+      const params: Record<string, unknown> = { sid: this.storeId };
+      batch.forEach((entry, j) => {
+        statements.push(
+          `UPDATE ${memoryPhysicalTable("memory_trace")} SET ` +
+          `data.embedding = $vec${j}, data.embeddingModel = $model${j} ` +
+          `WHERE storeId = $sid AND sourceId = $id${j};`,
+        );
+        params[`vec${j}`] = entry.vector;
+        params[`model${j}`] = entry.model;
+        params[`id${j}`] = entry.id;
+      });
+      await tracedQuery(
+        { op: "write", stage: "embed-backfill", storeId: this.storeId, table: memoryPhysicalTable("memory_trace"), action: "upsert", index: start, total: entries.length, sql: `${statements[0] ?? ""}\n…（本批 ${statements.length} 条 UPDATE）`, params },
+        () => db.query(statements.join("\n"), params).requestTimeout(bulkTimeoutMs()).retry(RETRY_WRITE).collect(),
+        firstStatementRows,
+      );
+    }
+  }
+
   /** 清空 owner 全部记录 + revision（运维用；逐表 DELETE WHERE storeId=$sid）。 */
   async wipeAll(onProgress?: (step: string) => void): Promise<void> {
     const db = await this.#db();

@@ -354,16 +354,35 @@ export class MemoryStore {
     if (!this.isRemote) this.reindexMissing();
   }
 
-  /** 远程补算缺失向量（分页批次，后台链式；一次只补一批，不整库重嵌入）。 */
+  /**
+   * 远程补算缺失向量（分页批次，后台链式；一次只补一批，不整库重嵌入）。
+   * ★ 远程模式内存里没有 rows：不能走 embedIds（它从 this.rows 过滤）。
+   *   正确路径：unembeddedBatch 拿 (id,text) → 云嵌入 text → writeEmbeddings 写回向量；
+   *   写完一批自续下一批，直到 unembeddedBatch 返回空。
+   */
   private remoteEmbedBusy = false;
   private trackRemoteEmbedBackfill(): void {
     if (this.remoteEmbedBusy) return;
     this.remoteEmbedBusy = true;
     this.embedChain = this.embedChain.then(async () => {
       try {
-        const repo = this.repository as unknown as { unembeddedBatch(limit: number): Promise<Array<{ id: string; text: string }>> };
+        const repo = this.repository as unknown as {
+          unembeddedBatch(limit: number): Promise<Array<{ id: string; text: string }>>;
+          writeEmbeddings?(entries: Array<{ id: string; vector: number[]; model: string }>): Promise<void>;
+        };
         const batch = await repo.unembeddedBatch(EMBED_BATCH_LIMIT);
-        if (batch.length > 0) await this.embedIds(batch.map((row) => row.id));
+        if (batch.length > 0) {
+          const vectors = await this.embedder.embed(batch.map((row) => row.text));
+          if (vectors.length !== batch.length) {
+            throw new Error(`Embedding returned ${vectors.length} vectors for ${batch.length} memories`);
+          }
+          if (repo.writeEmbeddings) {
+            await repo.writeEmbeddings(batch.map((row, i) => ({
+              id: row.id, vector: Array.from(vectors[i]!), model: this.embedder.model,
+            })));
+          }
+          traceEvent("embed-backfill", { batch: batch.length });
+        }
       } catch (error) {
         if (!this.embeddingError) {
           this.embeddingError = error;
@@ -371,6 +390,11 @@ export class MemoryStore {
         }
       } finally {
         this.remoteEmbedBusy = false;
+        // 自续：还有未补算的继续补（下一次链节点，不影响已排队的实时写入）
+        const repo = this.repository as unknown as { unembeddedBatch(limit: number): Promise<Array<{ id: string; text: string }>> };
+        void repo.unembeddedBatch(1).then((rest) => {
+          if (rest.length > 0) this.trackRemoteEmbedBackfill();
+        }).catch(() => {});
       }
     });
   }
