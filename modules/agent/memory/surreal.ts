@@ -237,7 +237,10 @@ async function tracedQuery<T>(
     ? { sql: meta.sql, params: traceSafe(meta.params) }
     : {};
   try {
-    const result = await run();
+    const hardMs = meta.stage === "commit-bulk" || meta.stage === "embed-backfill" || meta.stage === "wipe"
+      ? bulkTimeoutMs() + 5_000
+      : QUERY_TIMEOUT_MS + 5_000;
+    const result = await withHardTimeout(run, hardMs);
     const rows = rowsOf ? rowsOf(result) : undefined;
     emitSurreal("surreal-query", {
       ...meta, ...detail, ...(traceEnabled() ? { result: traceSafe(result) } : {}),
@@ -423,6 +426,56 @@ interface SharedConnectionOptions {
 let sharedClient: Surreal | null = null;
 let sharedConnect: Promise<Surreal> | null = null;
 
+/**
+ * 丢弃当前共享客户端：SDK 断连/硬超时后，旧客户端不再复用。
+ * ★ 服务器事故根因：数据库重启后 SDK 的自动重连挂死（进程活着、CPU 0%、
+ *   定时器停转、HTTP 无响应），所有查询都排队等这个死连接 —— 修复方式是
+ *   **丢弃**而不是等待：下一次操作建全新客户端，用旧连接的在途操作由硬超时兜底。
+ */
+function dropSharedClient(reason: string): void {
+  const old = sharedClient;
+  sharedClient = null;
+  sharedConnect = null;
+  if (old) {
+    logWarn("memory/surreal/drop-client", reason);
+    try {
+      void old.close();
+    } catch (error) {
+      logWarn("memory/surreal/close", error);
+    }
+  }
+}
+
+/**
+ * 硬超时：任何数据库操作都不能永远挂着。到点无条件拒绝 + 丢弃客户端
+ * （SDK 自带的 requestTimeout 在断连重连期间不生效 —— 服务器实测挂死 3.5 小时）。
+ */
+function withHardTimeout<T>(run: () => Promise<T>, timeoutMs: number): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      dropSharedClient(`hard timeout after ${timeoutMs}ms`);
+      reject(new Error(`SurrealDB operation did not finish within ${timeoutMs}ms; client dropped for a fresh reconnect.`));
+    }, timeoutMs);
+    run().then(
+      (value) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (error: unknown) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        reject(error);
+      },
+    );
+  });
+}
+
 /** The one client every repository uses. A failed first connect is retried by the next call. */
 function sharedMemoryClient(options: SharedConnectionOptions): Promise<Surreal> {
   if (sharedClient) return Promise.resolve(sharedClient);
@@ -443,6 +496,9 @@ async function openSharedMemoryClient(options: SharedConnectionOptions): Promise
     // Surface SDK-level failures (transport, auth renewal, reconnect) in the log
     // instead of leaving them only on an unobserved event emitter.
     db.subscribe("error", (error: unknown) => logWarn("memory/surreal/sdk-error", error));
+    // SDK 官方事件：断连/关闭后丢弃客户端，下一次操作走全新连接（不赌它的自动重连）
+    db.subscribe("disconnected", () => dropSharedClient("SDK disconnected"));
+
     // Official SDK recipe for a long-lived service connection: resolve the
     // database credentials per request, so a session which expires (or is
     // invalidated server-side) is signed in again by the next request.
