@@ -32,9 +32,11 @@ async function wipePersona(id: string): Promise<void> {
   for (const dir of [personaMemoryDir(id), personaMemoryDir(id) + "/working"]) {
     try {
       const repository = createMemoryRepository(dir);
-      if (repository.wipeAll) await repository.wipeAll();
+      console.log(`清空记忆 ${dir}…（逐表 DELETE，慢机器需要一两分钟，别以为卡死）`);
+      if (repository.wipeAll) await repository.wipeAll((step) => console.log(step));
     } catch (error) {
       logWarn("persona/wipe", error);
+      console.error(`  ✗ 清空 ${dir} 失败：${(error as Error).message}`);
     }
   }
   console.log(`已清空 ${id} 的记忆（远端记录 + revision 归零）。`);
@@ -88,7 +90,10 @@ async function main(): Promise<void> {
   process.exitCode = result.ok ? 0 : 1;
 }
 
-main().catch((error: unknown) => {
+main().then(() => {
+  // CLI 显式退出：服务器上 SurrealDB SDK 的长连接可能把事件循环挂住，导致命令不返回。
+  process.exit(process.exitCode ?? 0);
+}).catch((error: unknown) => {
   console.error(`\n[错误] ${(error as Error).message}`);
-  process.exitCode = 1;
+  process.exit(1);
 });

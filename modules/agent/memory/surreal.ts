@@ -860,7 +860,7 @@ export class SurrealMemoryRepository implements MemoryRepository {
 
   /** 缺向量的 fact 批次（远程补算用；LIMIT 有界，不整表下载）。 */
   /** 清空 owner 全部记录 + revision（运维用；逐表 DELETE WHERE storeId=$sid）。 */
-  async wipeAll(): Promise<void> {
+  async wipeAll(onProgress?: (step: string) => void): Promise<void> {
     const db = await this.#db();
     const params = { sid: this.storeId };
     for (const table of MEMORY_TABLES) {
@@ -870,6 +870,7 @@ export class SurrealMemoryRepository implements MemoryRepository {
         () => db.query(sql, params).requestTimeout(bulkTimeoutMs()).retry(RETRY_WRITE).collect(),
         firstStatementRows,
       );
+      onProgress?.(`  已清空表 ${table}（store=${this.storeId}）`);
     }
     const ownerSql = `DELETE FROM ${MEMORY_PREFIX}owner WHERE storeId = $sid;`;
     await tracedQuery(
