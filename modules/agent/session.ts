@@ -1912,7 +1912,12 @@ export class Session {
 
     // ★ 窗口恒定：只保留最近 CONTEXT_WINDOW_ROUNDS 轮。否则服务跑得越久上下文越长，
     //   和提示词里写的窗口轮数自相矛盾（见 CONTEXT_WINDOW_ROUNDS）。
-    this.pushUserWindowMessage(modelText, images);
+    //   双语镜像：语言提示直接附在用户消息上，模型在对话里就能看到（比资料块更强）。
+    const replyLang = replyLanguageOf(this.persona.config.language, userText);
+    const langHint = replyLang === "en"
+      ? "\n（这一轮请用英文回复。）"
+      : replyLang === "zh" ? "\n（这一轮请用中文回复。）" : "";
+    this.pushUserWindowMessage(modelText + langHint, images);
     // 原始用户消息已经在抽取前保存/复用，不能在这里再次追加。
 
     // ★ 强制沉默钩子（只用于测试"沉默时也不能丢抽取"）。

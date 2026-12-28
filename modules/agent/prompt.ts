@@ -613,6 +613,12 @@ export function buildContextPrompt(context: PromptContext): string {
   const related = context.precomputed ? context.precomputed.related : memory.spread(spreadSeeds, now, readOptions);
 
   const blocks: string[] = [
+    // ★ 双语人格的语言镜像：放资料块最顶，优先级最高，不靠模型读设定自觉。
+    ...(context.replyLanguage === "en"
+      ? ["★ 语言指令（优先级最高）：用户这句话用的是英文——这一轮你的回复整条都用英文，包括回忆和引用。", ""]
+      : context.replyLanguage === "zh"
+        ? ["★ 语言指令（优先级最高）：用户这句话用的是中文——这一轮你的回复整条都用中文，包括回忆和引用。", ""]
+        : []),
     nowLine(now),
     "",
     "# 本轮资料（这不是对话，是你这轮可以参考的东西）",
@@ -622,12 +628,7 @@ export function buildContextPrompt(context: PromptContext): string {
     "",
   ];
 
-  // ★ 双语人格的语言镜像：按用户这句话的语种确定性指令，不靠模型读设定自觉。
-  if (context.replyLanguage === "en") {
-    blocks.push("★ 用户这句话用的是英文：这一轮请用英文回复。", "");
-  } else if (context.replyLanguage === "zh") {
-    blocks.push("★ 用户这句话用的是中文：这一轮请用中文回复。", "");
-  }
+
 
   // ★ 时间问题：把要说的那句话原样写好，让她照抄。
   //   只给时间戳她抄不对（实测：22:37 回成十点二十三/十点四十一）；

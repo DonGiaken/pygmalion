@@ -396,12 +396,12 @@ try {
     eq("英文消息 → 英文指令",
       buildContextPrompt({ ...(await build({ query: "Hello there" })).ctx,
         persona: { ...persona(), config: { ...persona().config, language: "zh+en" } },
-        replyLanguage: replyLanguageOf("zh+en", "Hello there") }).includes("这一轮请用英文回复"),
+        replyLanguage: replyLanguageOf("zh+en", "Hello there") }).includes("这一轮你的回复整条都用英文"),
       true);
     eq("中文消息 → 中文指令",
       buildContextPrompt({ ...(await build({ query: "你好啊" })).ctx,
         persona: { ...persona(), config: { ...persona().config, language: "zh+en" } },
-        replyLanguage: replyLanguageOf("zh+en", "你好啊") }).includes("这一轮请用中文回复"),
+        replyLanguage: replyLanguageOf("zh+en", "你好啊") }).includes("这一轮你的回复整条都用中文"),
       true);
     eq("混合消息 → 无指令", replyLanguageOf("zh+en", "你好 hello"), undefined);
     eq("纯 zh 人格 → 无指令", replyLanguageOf("zh", "Hello"), undefined);
