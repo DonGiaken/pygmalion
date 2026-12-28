@@ -190,7 +190,29 @@ function resultHits(value: unknown): MemorySearchHit[] {
 
 /** 服务端把请求当匿名执行（token 因重连/数据库重启被作废，SDK 仍缓存着它）。 */
 function isAnonymousAccessError(error: unknown): boolean {
-  return error instanceof Error && error.name === "NotAllowedError" && /anonymous/i.test(error.message);
+  if (!(error instanceof Error) || error.name !== "NotAllowedError") return false;
+  // 匿名访问 + 会话在认证进行中被签出：都是"会话失效"家族，走同一条重认证路径。
+  return /anonymous/i.test(error.message) || /signed out/i.test(error.message);
+}
+
+/** 单飞重认证：并发请求同时撞上匿名错误时，只有一次 invalidate + 一次重签，
+ *  其余请求等它完成再各自重试一次 —— 杜绝"认证进行中会话被签出"的签入风暴
+ *  （2026-12-22 事故的根因模式；per-query invalidate 会在会话失效瞬间放大成风暴）。 */
+let reAuthInFlight: Promise<void> | null = null;
+function reAuthenticateOnce(): Promise<void> {
+  if (!sharedClient) return Promise.resolve();
+  if (!reAuthInFlight) {
+    reAuthInFlight = (async () => {
+      try {
+        await sharedClient!.invalidate();
+      } catch (error) {
+        logWarn("memory/surreal/invalidate", error);
+      }
+    })().finally(() => {
+      reAuthInFlight = null;
+    });
+  }
+  return reAuthInFlight;
 }
 
 /**
@@ -228,12 +250,8 @@ async function tracedQuery<T>(
       ...meta, ...detail, ok: false, durationMs: Date.now() - startedAt, error: errorSummary(error),
     });
     if (!recovered && isAnonymousAccessError(error) && sharedClient) {
-      logWarn("memory/surreal/re-auth", `session was treated as anonymous at stage ${meta.stage}; invalidating and retrying once`);
-      try {
-        await sharedClient.invalidate();
-      } catch (invalidateError: unknown) {
-        logWarn("memory/surreal/invalidate", invalidateError);
-      }
+      logWarn("memory/surreal/re-auth", `session was treated as anonymous at stage ${meta.stage}; waiting for single-flight re-auth and retrying once`);
+      await reAuthenticateOnce();
       return tracedQuery(meta, run, rowsOf, true);
     }
     throw error;
