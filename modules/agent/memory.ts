@@ -403,7 +403,7 @@ export class MemoryStore {
       } catch (error) {
         // ★ 失败即停：不再热循环重试。嵌入 API 超时/数据库繁忙时持续重试
         //   = 持续制造负载（这次服务器日志里的死循环：embedChain 超时 →
-        //   DB 被压 → WS 断开 → 匿名风暴）。下一次 ready()/load() 自然再触发。
+        //   DB 被压 → WS 断开 → 匿名风暴）。下一次写入/ready()/load() 自然再触发。
         if (!this.embeddingError) {
           this.embeddingError = error;
           logError("memory/embedChain", error);
@@ -2086,6 +2086,13 @@ export class MemoryStore {
    */
   private queueEmbed(ids: readonly string[]): void {
     if (!ids.length) return;
+    if (this.isRemote) {
+      // ★ 远程模式本地没有 rows，embedIds 是空操作——新事实的向量只能由回填循环补。
+      //   每次写入新事实就重新武装回填：循环自限（取不到未嵌入批次即停），
+      //   正在跑时 remoteEmbedBusy 守卫直接跳过，当前批之后自然会取到新行。
+      this.trackRemoteEmbedBackfill();
+      return;
+    }
     // Always handle background rejection immediately. flushEmbeddings surfaces it to the owner.
     this.embedChain = this.embedChain.then(() => this.embedIds([...ids])).catch((error: unknown) => {
       if (!this.embeddingError) {
