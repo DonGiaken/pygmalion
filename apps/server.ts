@@ -847,8 +847,6 @@ try {
   traceEvent("startup-memory-failed", { message: (error as Error).message });
 }
 
-// 遗忘维护排期：按当前人格的作息曲线算好入睡时刻，到点执行（一天一次）
-scheduleForgetting();
 
 /** 人格的"设定摘要"——给人设面板看的（类型标签/作息/性格分/情绪基线 + persona.md 全文） */
 function personaDetails(rec: {
@@ -3881,6 +3879,10 @@ function scheduleForgetting(fromOffsetMs = 0): void {
   }, delay);
   forgettingTimer.unref?.();
 }
+
+// 启动排期：按当前人格的作息曲线算好入睡时刻，到点执行（一天一次）。
+// ★ 必须放在 forgettingTimer 声明之后（模块加载顺序，TDZ）。
+scheduleForgetting();
 
 for (const signal of ["SIGINT", "SIGTERM"] as const) {
   process.on(signal, () => {
