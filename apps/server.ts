@@ -3831,23 +3831,32 @@ if (process.env["PYGMALION_BROWSE_ON_BOOT"] === "1") {
 }
 
 /**
- * 遗忘维护（日更型后台任务）：从会话初始化移出。
- * 全店扫遗忘候选 + 批量归档 + revision 递增是维护成本，不该卡在发消息那一刻；
- * 6 小时一次，走回合队列，不与聊天并发踩踏。失败只记日志，下个周期再试。
+ * 遗忘维护（后台任务）：只在"她睡着"时跑——精力低于 15%（用户暂定阈值），
+ * 不打扰聊天。每 10 分钟检查一次精力；每次入睡只跑一轮，醒来后重置。
+ * 全店扫遗忘候选 + 批量归档 + revision 递增是维护成本，不放在消息路径上。
  */
-async function runForgettingMaintenance(): Promise<void> {
+const FORGET_ENERGY_THRESHOLD = 0.15;
+let forgettingRanThisSleep = false;
+
+async function runForgettingMaintenanceIfAsleep(): Promise<void> {
   const browsingSession = session;
+  if (browsingSession.energyNow() >= FORGET_ENERGY_THRESHOLD) {
+    forgettingRanThisSleep = false;
+    return;
+  }
+  if (forgettingRanThisSleep) return;
   try {
     await browsingSession.ready();
     await browsingSession.memory.applyForgetting(new Date());
+    forgettingRanThisSleep = true;
   } catch (error) {
     logWarn("server/forgetting", error);
   }
 }
 
 setInterval(() => {
-  enqueueTurn(runForgettingMaintenance, HOST_CONTACT_ID);
-}, 6 * 60 * 60_000);
+  enqueueTurn(runForgettingMaintenanceIfAsleep, HOST_CONTACT_ID);
+}, 10 * 60_000);
 
 for (const signal of ["SIGINT", "SIGTERM"] as const) {
   process.on(signal, () => {

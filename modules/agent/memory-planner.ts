@@ -91,13 +91,13 @@ function calendarFor(
 }
 
 /**
- * 规划器开关：默认关（直查，每条消息少一次 LLM 调用）。
- * 规划器把原句翻译成检索词 + 日期区间，但也意味着每条消息多一次 LLM 往返，
- * LLM 不稳定时多一个失败点（服务器 2026-12-29 实测 null 响应报错）；
- * PYGMALION_MEMORY_PLANNER=1 打开。
+ * 规划器开关：默认开。直查只能命中语义向量相近的记录，查不到关联性与
+ * 上下文相关的记忆——这正是当初引入规划器的原因（它把原句 + 最近对话
+ * 翻译成检索词与日期区间）。PYGMALION_MEMORY_PLANNER=0 可临时关闭
+ * （如 LLM 服务故障时降级为直查）。
  */
 function plannerEnabled(): boolean {
-  return process.env["PYGMALION_MEMORY_PLANNER"] === "1";
+  return process.env["PYGMALION_MEMORY_PLANNER"] !== "0";
 }
 
 export async function planMemoryQuery(
