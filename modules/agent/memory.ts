@@ -256,13 +256,6 @@ let lastInteractiveAt = 0;
 export function enterInteractiveTurn(): void { interactiveTurns++; lastInteractiveAt = Date.now(); }
 /** 聊天层在处理完一条用户消息后调用。 */
 export function leaveInteractiveTurn(): void { interactiveTurns--; }
-/** 回填批间等待：先冷却一轮，再等交互结束并空闲足够久，才允许下一批。 */
-async function waitForBackfillSlot(): Promise<void> {
-  await new Promise((resolve) => setTimeout(resolve, BACKFILL_COOLDOWN_MS));
-  while (interactiveTurns > 0 || Date.now() - lastInteractiveAt < BACKFILL_IDLE_REQUIRED_MS) {
-    await new Promise((resolve) => setTimeout(resolve, BACKFILL_POLL_MS));
-  }
-}
 
 export class MemoryStore {
   dir: string;
@@ -418,14 +411,12 @@ export class MemoryStore {
             })));
           }
           traceEvent("embed-backfill", { batch: batch.length });
-          // 自续：批间冷却 5 分钟 + 交互优先让路——回填是低优先级后台任务，
-          // 一轮最多补一批，永不连轴转（宿主机被自托管嵌入服务打满的事故教训）。
-          await waitForBackfillSlot();
-          this.remoteEmbedBusy = false;
-          this.trackRemoteEmbedBackfill();
-          return;
         }
         this.remoteEmbedBusy = false;
+        // ★ 链里只补一批就结束；批间冷却与交互让路在链外排期——
+        //   flushEmbeddings() 会 await embedChain，冷却睡眠若留在链内，
+        //   聊天中的 flush 会被堵住几分钟（服务器 12-29 实测整轮回复卡死）。
+        if (batch.length > 0) this.scheduleNextBackfill();
       } catch (error) {
         // ★ 失败即停：不再热循环重试。嵌入 API 超时/数据库繁忙时持续重试
         //   = 持续制造负载（这次服务器日志里的死循环：embedChain 超时 →
@@ -437,6 +428,20 @@ export class MemoryStore {
         this.remoteEmbedBusy = false;
       }
     });
+  }
+
+  /**
+   * 下一批回填的排期（链外）：批间冷却 + 交互空闲等待。
+   * 回填是低优先级后台任务，一轮最多补一批、永不连轴转
+   * （宿主机被自托管嵌入服务打满的事故教训）；busy 守卫防重复排期。
+   */
+  private scheduleNextBackfill(): void {
+    setTimeout(async () => {
+      while (interactiveTurns > 0 || Date.now() - lastInteractiveAt < BACKFILL_IDLE_REQUIRED_MS) {
+        await new Promise((resolve) => setTimeout(resolve, BACKFILL_POLL_MS));
+      }
+      this.trackRemoteEmbedBackfill();
+    }, BACKFILL_COOLDOWN_MS).unref?.();
   }
 
   private cachedFactCount = -1;
