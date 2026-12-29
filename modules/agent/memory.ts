@@ -234,16 +234,19 @@ function toIso(epoch: number): string {
  *   ① 64 条/批 + 失败即重试的紧循环 → 数据库被压到 WS 握手失败（2026-12-22 事故）；
  *   ② 每批 32 条 + 批间 3s + 每次写入都触发 → 回填变成常驻循环，把自托管嵌入
  *      服务打满，宿主机卡死、SSH 失联（2026-12-29 事故）。
- *   定稿节奏：批 16 + 批间冷却 5 分钟 + 交互期间暂停 + 交互后延迟 1 分钟，
+ *   定稿节奏：批 8 + 批间冷却 5 分钟 + 交互期间暂停 + 交互后延迟 1 分钟，
  *   一轮最多补一批、永不连轴转——回填永远"慢但无害"。
+ *   （批 8 是聊天 flush 等待在途批的最坏时间减半：单次嵌入调用 ≤15s 超时。）
  */
-const BACKFILL_BATCH_LIMIT = 16;
+const BACKFILL_BATCH_LIMIT = 8;
 /** 批间冷却：一轮最多补一批，即使完全空闲也至少隔这么久。 */
 const BACKFILL_COOLDOWN_MS = 5 * 60_000;
 /** 交互结束后的空闲等待：聊天余波过去才允许下一批（避免在途批和下一轮消息抢嵌入服务）。 */
 const BACKFILL_IDLE_REQUIRED_MS = 60_000;
-/** 暂停等待时的轮询间隔。 */
+/** 空闲等待轮询间隔。 */
 const BACKFILL_POLL_MS = 10_000;
+/** 空闲等待轮询上限：连续聊天时轮询绝不永久挂着，到点放弃本轮（下次写入/load 再触发）。 */
+const BACKFILL_IDLE_WAIT_MAX_MS = 30 * 60_000;
 
 /**
  * 交互优先信号（接口）：聊天层在处理用户消息时调用 enterInteractiveTurn /
@@ -431,15 +434,21 @@ export class MemoryStore {
   }
 
   /**
-   * 下一批回填的排期（链外）：批间冷却 + 交互空闲等待。
+   * 下一批回填的排期（链外）：批间冷却 + 交互空闲等待（有上限）。
    * 回填是低优先级后台任务，一轮最多补一批、永不连轴转
    * （宿主机被自托管嵌入服务打满的事故教训）；busy 守卫防重复排期。
+   * ★ 空闲等待轮询有上限：连续聊天时绝不永久挂着，到点放弃本轮，
+   *   等下次写入/load 自然再触发。
    */
   private scheduleNextBackfill(): void {
     setTimeout(async () => {
-      while (interactiveTurns > 0 || Date.now() - lastInteractiveAt < BACKFILL_IDLE_REQUIRED_MS) {
+      let waited = 0;
+      while ((interactiveTurns > 0 || Date.now() - lastInteractiveAt < BACKFILL_IDLE_REQUIRED_MS)
+        && waited < BACKFILL_IDLE_WAIT_MAX_MS) {
         await new Promise((resolve) => setTimeout(resolve, BACKFILL_POLL_MS));
+        waited += BACKFILL_POLL_MS;
       }
+      if (interactiveTurns > 0 || Date.now() - lastInteractiveAt < BACKFILL_IDLE_REQUIRED_MS) return;
       this.trackRemoteEmbedBackfill();
     }, BACKFILL_COOLDOWN_MS).unref?.();
   }
