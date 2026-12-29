@@ -26,6 +26,7 @@ import {
 } from "../modules/chat/chat.ts";
 import { avatarMemoryScope } from "../modules/agent/memory/repository.ts";
 import { enterInteractiveTurn, leaveInteractiveTurn } from "../modules/agent/memory.ts";
+import { energyAt, type Chronotype } from "../modules/agent/state.ts";
 import { isConversationMember } from "../modules/chat/conversations.ts";
 import { decode, encode, inProcessPort, newId, type ContractMessage, type ImageResult, type ReplyResult } from "../modules/contract/chat-agent.ts";
 import {
@@ -846,6 +847,9 @@ try {
   traceEvent("startup-memory-failed", { message: (error as Error).message });
 }
 
+// 遗忘维护排期：按当前人格的作息曲线算好入睡时刻，到点执行（一天一次）
+scheduleForgetting();
+
 /** 人格的"设定摘要"——给人设面板看的（类型标签/作息/性格分/情绪基线 + persona.md 全文） */
 function personaDetails(rec: {
   id: string;
@@ -967,6 +971,7 @@ function swapSessionTo(avatarId: string, personaId: string, avatarName: string):
     currentAvatar.personas.length = 0;
     currentAvatar.personas.push(...(getAvatar(avatarId)?.personas ?? [personaId]));
     session = next;
+    scheduleForgetting();
   }, HOST_CONTACT_ID);
 }
 
@@ -3831,32 +3836,51 @@ if (process.env["PYGMALION_BROWSE_ON_BOOT"] === "1") {
 }
 
 /**
- * 遗忘维护（后台任务）：只在"她睡着"时跑——精力低于 15%（用户暂定阈值），
- * 不打扰聊天。每 10 分钟检查一次精力；每次入睡只跑一轮，醒来后重置。
- * 全店扫遗忘候选 + 批量归档 + revision 递增是维护成本，不放在消息路径上。
+ * 遗忘维护：一天一次，只在"她睡着"（精力 < 15%，用户暂定阈值）时执行。
+ * 精力曲线是确定性函数（作息 × 生活时区），直接算出下一次入睡时刻，到点执行；
+ * 不轮询精力。跑完从 12 小时后重新扫（跳过今夜剩余睡眠窗口）排到明天；
+ * 换人格/换像时重排。全店扫候选 + 批量归档 + revision 递增不放在消息路径上。
  */
 const FORGET_ENERGY_THRESHOLD = 0.15;
-let forgettingRanThisSleep = false;
+let forgettingTimer: NodeJS.Timeout | null = null;
 
-async function runForgettingMaintenanceIfAsleep(): Promise<void> {
-  const browsingSession = session;
-  if (browsingSession.energyNow() >= FORGET_ENERGY_THRESHOLD) {
-    forgettingRanThisSleep = false;
-    return;
+function nextSleepStart(sessionNow: () => Date, chronotype: Chronotype, driftHours: number, fromOffsetMs = 0): Date {
+  const from = new Date(sessionNow().getTime() + fromOffsetMs);
+  // 10 分钟步长扫 25 小时，找精力首次跌破阈值的时刻（入睡点）
+  for (let step = 0; step <= 25 * 6; step++) {
+    const candidate = new Date(from.getTime() + step * 10 * 60_000);
+    if (energyAt(candidate, chronotype, driftHours) < FORGET_ENERGY_THRESHOLD) return candidate;
   }
-  if (forgettingRanThisSleep) return;
+  // 理论到不了（任何精力曲线 24 小时内必有低谷）；兜底明天此时
+  return new Date(from.getTime() + 24 * 60 * 60_000);
+}
+
+async function runForgettingOncePerSleep(): Promise<void> {
+  const browsingSession = session;
   try {
     await browsingSession.ready();
     await browsingSession.memory.applyForgetting(new Date());
-    forgettingRanThisSleep = true;
   } catch (error) {
     logWarn("server/forgetting", error);
   }
+  scheduleForgetting(12 * 60 * 60_000);
 }
 
-setInterval(() => {
-  enqueueTurn(runForgettingMaintenanceIfAsleep, HOST_CONTACT_ID);
-}, 10 * 60_000);
+function scheduleForgetting(fromOffsetMs = 0): void {
+  if (forgettingTimer) clearTimeout(forgettingTimer);
+  const s = session;
+  const at = nextSleepStart(
+    () => s.clock(),
+    s.persona.config.chronotype,
+    s.persona.config.chronotypeDrift ?? 0,
+    fromOffsetMs,
+  );
+  const delay = Math.max(60_000, at.getTime() - Date.now());
+  forgettingTimer = setTimeout(() => {
+    enqueueTurn(runForgettingOncePerSleep, HOST_CONTACT_ID);
+  }, delay);
+  forgettingTimer.unref?.();
+}
 
 for (const signal of ["SIGINT", "SIGTERM"] as const) {
   process.on(signal, () => {
