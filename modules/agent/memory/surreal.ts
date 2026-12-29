@@ -111,10 +111,12 @@ async function openSharedMemoryClient(options: SharedConnectionOptions): Promise
       username: options.username,
       password: options.password,
     };
+    // 官方默认：不设 requestTimeout —— 15s 超时在慢机器上会 abort 查询并顺带
+    // 掐断 WebSocket（服务器日志：TimeoutError code23 → 5s 后 UnexpectedConnectionError
+    // → CallTerminatedError → 重连循环）。查询慢就让查询跑完，不人为断连。
     await db.connect(options.url, {
       namespace: options.namespace,
       database: options.database,
-      requestTimeout: 15_000,
       authentication: {
         resolve: () => credentials,
         when: "request",
