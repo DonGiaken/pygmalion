@@ -148,5 +148,6 @@ pnpm mira pagetest      # 聊天页脚本
 - **只支持网页端**；QQ 语音消息尚未接；
 - **没有全双工**，没有自动打断/接话；当前是“先想后说”的文字对话加语音输出；
 - 语音开关是浏览器本地偏好，不是账号级设置；
+- **用户要求（2026-12-29）**：语音设置等设置必须按**像**、按**聊天窗口**分隔，不能用同一个变量；当前全局 `localStorage["pyg-voice-enabled"]` 与人格级 `persona_voices` 不符合该要求（见 [plan-avatar-chat.md](plan-avatar-chat.md) §1.6）；
 - 当前 2C2G 部署不适合本地 TTS；本地化是后续独立任务（Qwen3-TTS / CosyVoice / GPT-SoVITS 等）；
 - 旧聊天页的人设控件仍留在 DOM 里但已隐藏，用于兼容已有页面测试；新功能都在 `/settings`。
