@@ -185,6 +185,25 @@ async function readRevision(db: Surreal, storeId: string): Promise<number> {
   return owner && isObject(owner.data) ? Number((owner.data as Record<string, unknown>).revision ?? 0) : 0;
 }
 
+/**
+ * 官方 CAS：owner revision 条件更新（与内存仓库同款乐观锁）。
+ * 之前直接 UPSERT 覆盖 revision，多进程/多窗口并发写同一 owner 时静默互相覆盖；
+ * 现在 UPDATE 只命中 revision 相符的行，0 行受影响 = 并发写者已推进（或首次提交
+ * 尚无 owner 行，此时确认无行后 INSERT）→ 抛 MemoryConflictError 走重载重试路径。
+ */
+async function bumpOwnerRevision(db: Surreal, storeId: string, expectedRevision: number): Promise<void> {
+  const rev = expectedRevision + 1;
+  const [updated] = await db.query(
+    `UPDATE ${MEMORY_PREFIX}owner SET data.revision = $rev WHERE storeId = $sid AND (data.revision = $expected OR (data.revision = NULL AND $expected = 0));`,
+    { sid: storeId, rev, expected: expectedRevision },
+  );
+  if (Array.isArray(updated) && updated.length > 0) return;
+  const [owners] = await db.query(`SELECT data FROM ${MEMORY_PREFIX}owner WHERE storeId = $sid;`, { sid: storeId });
+  if (Array.isArray(owners) && owners.length > 0) throw new MemoryConflictError();
+  // 首次提交：owner 行还不存在（revision 0 → 1）。
+  await db.query(`INSERT INTO ${MEMORY_PREFIX}owner { storeId: $sid, data: { revision: $rev } };`, { sid: storeId, rev });
+}
+
 // ------------------------------------------------------------ 批量提交（官方脚本执行）
 
 async function commitBulkChanges(db: Surreal, storeId: string, input: MemoryCommit): Promise<number> {
@@ -220,8 +239,7 @@ async function commitBulkChanges(db: Surreal, storeId: string, input: MemoryComm
     });
     await db.query(statements.join("\n"), params);
   }
-  const ownerSql = `UPSERT ${MEMORY_PREFIX}owner CONTENT { storeId: $sid, data: { revision: $rev } } WHERE storeId = $sid;`;
-  await db.query(ownerSql, { sid: storeId, rev: input.expectedRevision + 1 });
+  await bumpOwnerRevision(db, storeId, input.expectedRevision);
   return input.expectedRevision + 1;
 }
 
@@ -463,7 +481,8 @@ export class SurrealMemoryRepository implements MemoryRepository {
   }
 
   /** 遗忘归档（集合 UPDATE 单字段）：不取整条记录、不回写向量。
-   *  官方多语句脚本：UPDATE 批量置 archivedAt + owner revision 递增。 */
+   *  官方多语句脚本：UPDATE 批量置 archivedAt，再 CAS 递增 owner revision
+   *  （与 commit 同款乐观锁；UPDATE 幂等，冲突后重载重试安全）。 */
   async archiveTraces(ids: readonly string[], stamp: number, expectedRevision: number): Promise<number> {
     try {
       if (ids.length === 0) return expectedRevision;
@@ -475,11 +494,11 @@ export class SurrealMemoryRepository implements MemoryRepository {
         statements.push(`UPDATE ${memoryPhysicalTable("memory_trace")} SET data.archivedAt = $stamp WHERE storeId = $sid AND sourceId IN $${key};`);
         params[key] = ids.slice(i, i + BULK_BATCH);
       }
-      statements.push(`UPSERT ${MEMORY_PREFIX}owner CONTENT { storeId: $sid, data: { revision: $rev } } WHERE storeId = $sid;`);
-      params["rev"] = expectedRevision + 1;
       await db.query(statements.join("\n"), params);
+      await bumpOwnerRevision(db, this.storeId, expectedRevision);
       return expectedRevision + 1;
     } catch (error: unknown) {
+      if (error instanceof MemoryConflictError) throw error;
       mapMemoryFailure("archive", error);
     }
   }

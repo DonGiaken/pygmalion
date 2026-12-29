@@ -12,6 +12,9 @@ DEFINE TABLE IF NOT EXISTS pyg_memory_v1_activation SCHEMALESS;
 DEFINE TABLE IF NOT EXISTS pyg_memory_v1_link SCHEMALESS;
 DEFINE TABLE IF NOT EXISTS pyg_memory_v1_owner SCHEMALESS;
 
+-- owner 行每 store 唯一：CAS 首次提交的 INSERT 靠它兜底，并发首写不会产生重复 owner 行。
+DEFINE INDEX IF NOT EXISTS memory_v1_owner_store_uidx ON pyg_memory_v1_owner FIELDS storeId UNIQUE;
+
 -- 身份键 + keyset 分页键：每张表 (storeId, sourceId) 唯一组合索引。
 -- UPSERT 的写入键就是 (storeId, sourceId)，UNIQUE 是它的官方 schema 化；
 -- 组合索引前导前缀同时覆盖 WHERE storeId = $sid 过滤（官方指南：不保留冗余单字段索引）。
