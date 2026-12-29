@@ -25,13 +25,13 @@ services:
   surrealdb:
     image: surrealdb/surrealdb:v4.1.0
     restart: unless-stopped
-    # 低配置机器：给数据库容器硬上限。SurrealKV 的缓存按宿主机内存自动放大，
-    # 这里显式压到 64MiB，避免 2GB VPS 被数据库吃穿。
-    mem_limit: 512m
+    # 自用机（无并发租户）：512m/64MiB 的紧身衣把库饿到 100% CPU 磁盘颠簸、被宿主 OOM
+    # 反复击杀（2026-12-29 服务器实测）；放宽到 1g + 256MiB 缓存 + 128MiB memtable。
+    mem_limit: 1024m
     env_file: .local-memory/root.env
     environment:
-      SURREAL_SURREALKV_BLOCK_CACHE_CAPACITY: "67108864"
-      SURREAL_SURREALKV_MAX_MEMTABLE_SIZE: "33554432"
+      SURREAL_SURREALKV_BLOCK_CACHE_CAPACITY: "268435456"
+      SURREAL_SURREALKV_MAX_MEMTABLE_SIZE: "134217728"
       SURREAL_RECLAIM_INTERVAL: "1h"
     depends_on:
       memory-volume-init:
