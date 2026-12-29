@@ -2,12 +2,15 @@
  * Authoritative memory repository backed by a standalone SurrealDB server.
  *
  * ★ 官方纪律（用户 2026-12-28 定稿）：数据库只用官方 SDK 与官方 SurrealQL。
- *   - 每进程一个 Surreal 客户端（官方长连接模式）；
- *   - connect 只带官方选项：authentication resolver（按请求重签）+ requestTimeout；
+ *   - 每进程一个 Surreal 客户端（官方长连接模式），connect 只连一次、失败即抛
+ *     （写 errors.log，由调用方/进程监督者决定），连接建立后重连与续期交给
+ *     SDK（官方 authentication resolver，按请求重签自愈）；
  *   - 所有操作 = 纯 db.query(SurrealQL)，官方参数绑定；
  *   - **没有任何**自造重试/超时包装/恢复循环/客户端丢弃/错误分类重放——
  *     失败即抛错 + 写 errors.log（全链路纪律），由调用方决定；
- *   - 批量写入 = 官方 SurrealQL 多语句脚本一次 db.query 执行（SDK 无 bulk API）。
+ *   - 批量写入 = 官方 SurrealQL 多语句脚本一次 db.query 执行（SDK 无 bulk API）；
+ *   - schema 不归应用管：表/索引 DDL 在 deploy/memory-schema.surql，由部署脚本
+ *     经官方 CLI 一次性执行（deploy/memory-init.sh），应用 connect 只做纯连接。
  */
 import { Surreal } from "surrealdb";
 import { isTestMode } from "../../shared/paths.ts";
@@ -23,10 +26,6 @@ import type { MemoryRelation } from "./model.ts";
 
 export const MEMORY_SCHEMA = "pygmalion-memory-authoritative-v1";
 export const MEMORY_PREFIX = "pyg_memory_v1_";
-export const SURREAL_SUPPORTED_VERSION = "4.1.0";
-/** Qwen3-VL-Embedding-8B output dimension; the HNSW index must match the query vectors. */
-const MEMORY_VECTOR_DIMENSION = 4096;
-const MEMORY_VECTOR_INDEX = "trace_embedding_hnsw";
 /** HNSW 查询束宽（官方 KNN 的 EF 参数）。 */
 const MEMORY_SEARCH_EF = 64;
 
@@ -85,15 +84,13 @@ interface RemoteSurrealOptions extends SharedConnectionOptions {
 let sharedClient: Surreal | null = null;
 let sharedConnect: Promise<Surreal> | null = null;
 
-/** The one client every repository uses. A failed first connect is retried by the next call. */
+/** The one client every repository uses. Connect happens exactly once per process;
+ *  on failure the error is thrown and logged — no self-made reconnect/retry loop.
+ *  After a successful connect the SDK (with the official authentication resolver)
+ *  owns reconnection and session renewal. */
 function sharedMemoryClient(options: SharedConnectionOptions): Promise<Surreal> {
   if (sharedClient) return Promise.resolve(sharedClient);
-  if (!sharedConnect) {
-    sharedConnect = openSharedMemoryClient(options).catch((error: unknown) => {
-      sharedConnect = null;
-      throw error;
-    });
-  }
+  sharedConnect ??= openSharedMemoryClient(options);
   return sharedConnect;
 }
 
@@ -123,7 +120,6 @@ async function openSharedMemoryClient(options: SharedConnectionOptions): Promise
         cache: "until-expiry",
       },
     });
-    await ensureSchema(db);
     sharedClient = db;
     logWarn("memory/surreal/connect", `connected in ${Date.now() - startedAt}ms`);
     return db;
@@ -132,40 +128,6 @@ async function openSharedMemoryClient(options: SharedConnectionOptions): Promise
     try { await db.close(); } catch (closeError) { logWarn("memory/surreal/close", closeError); }
     fail("unavailable", `SurrealDB connect failed: ${errorSummary(error)}`, error);
   }
-}
-
-/** 官方 DDL：表与索引幂等定义（DEFINE ... IF NOT EXISTS）。 */
-async function ensureSchema(db: Surreal): Promise<void> {
-  for (const table of MEMORY_TABLES) {
-    await db.query(`DEFINE TABLE IF NOT EXISTS ${memoryPhysicalTable(table)} SCHEMALESS;`);
-  }
-  await db.query(`DEFINE TABLE IF NOT EXISTS ${MEMORY_PREFIX}owner SCHEMALESS;`);
-  for (const table of MEMORY_TABLES) {
-    // storeId 索引是查询收窄的关键（多像共用物理表）
-    try {
-      await db.query(`DEFINE INDEX IF NOT EXISTS ${memoryPhysicalTable(table).slice("pyg_".length)}_store_idx ON ${memoryPhysicalTable(table)} FIELDS storeId;`);
-    } catch (error) {
-      logWarn("memory/surreal/schema-index", error);
-    }
-  }
-  // ★ 字段索引（官方 DDL）：没有它们，top-facts 的 ORDER BY data.importance 和
-  //   回填的 WHERE data.embeddingModel = NULL 每次全表读完整 data（含 30KB 向量）
-  //   再排序/过滤 —— 服务器实测一条 state 轮询吃满 CPU（2026-12-29）。
-  for (const [name, fields] of [
-    ["trace_importance_idx", "data.importance"],
-    ["trace_embedding_model_idx", "data.embeddingModel"],
-    ["trace_kind_idx", "data.kind"],
-  ] as const) {
-    try {
-      await db.query(`DEFINE INDEX IF NOT EXISTS ${name} ON ${memoryPhysicalTable("memory_trace")} FIELDS ${fields};`);
-    } catch (error) {
-      logWarn("memory/surreal/schema-index", error);
-    }
-  }
-  await db.query(
-    `DEFINE INDEX IF NOT EXISTS ${MEMORY_VECTOR_INDEX} ON ${memoryPhysicalTable("memory_trace")} ` +
-    `FIELDS data.embedding HNSW DIMENSION ${MEMORY_VECTOR_DIMENSION} DIST COSINE TYPE F32 EFC 150 M 12 M0 24;`,
-  );
 }
 
 // ------------------------------------------------------------ 结果解析（官方返回值的读取）

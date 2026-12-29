@@ -40,6 +40,8 @@
 ```bash
 cp .env.example .env     # 首次配置；已有 .env 不要覆盖。填写 LLM、首次 host 引导和 NGINX_NETWORK
 sh deploy/init-memory.sh # 生成/校验数据库凭据并准备 data/memory-surreal
+docker compose up -d surrealdb   # 只起数据库，等它健康（healthcheck = 官方 is-ready）
+sh deploy/memory-init.sh # 官方 CLI：命名空间/数据库/应用用户 + schema（幂等，可重跑）
 # 已有聊天记录先按下面指南停写、备份并重建记忆；旧 SQLite 记忆已迁移并删除
 # 全新部署，或完成聊天重建后：
 docker compose up -d --build
@@ -51,7 +53,7 @@ docker compose up -d --build
 
 [完整部署](<docs/deploy.md>) · [已有聊天记录的一组重建命令](<docs/memory-surreal-migration.md#4-历史重建>)。记忆是独立 SurrealDB 服务，数据在宿主机 `data/memory-surreal/`，随 `data/` 一并备份；端口只发布到 `127.0.0.1:8000`，手动查询方法见[数据库手动访问](<docs/memory-surreal-migration.md#2-手动访问线上数据库>)。
 
-自行部署数据库时配置 `PYGMALION_MEMORY_SURREAL_URL/NS/DB/USER/PASSWORD`，再使用 `pnpm install && pnpm web` 或命令行版 `pnpm chat`。它不会自动连接未发布端口的 Compose 数据库。
+自行部署数据库时配置 `PYGMALION_MEMORY_SURREAL_URL/NS/DB/USER/PASSWORD`，再使用 `pnpm install && pnpm web` 或命令行版 `pnpm chat`。它不会自动连接未发布端口的 Compose 数据库。应用不再自管 schema：自建库请先把 `deploy/memory-schema.surql` 经官方 CLI 执行一次（`surreal sql ... < deploy/memory-schema.surql`），或用 `deploy/memory-init.sh` 初始化。
 
 ### 接入 QQ 官方机器人（可选）
 

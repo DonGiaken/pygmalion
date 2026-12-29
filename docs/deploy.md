@@ -123,13 +123,20 @@ sh deploy/init-memory.sh
 **已有聊天记录：先重建记忆，再起应用。** 按[重建步骤](<memory-surreal-migration.md#4-历史重建>)停应用、备份，然后运行
 `data-rebuild.ts --persona=virgo --yes --source-stopped`。直接写入应用使用的 owner，
 不需要旧记忆 SQLite、不需要 staging 或手工切换。重建会调用现有 LLM 评分和 embedding；
-原来的 Qwen 配置不变。全新空白部署可直接启动：
+原来的 Qwen 配置不变。全新空白部署可直接启动。
+
+数据库初始化与 schema 全部走**官方 CLI**（应用不做任何 DDL、不手写 RPC/认证协议）：
 
 ```bash
-docker compose up -d --build
+docker compose up -d surrealdb   # 只起数据库；compose healthcheck = 官方 /surreal is-ready
+sh deploy/memory-init.sh         # 官方 surreal sql：NS/DB/应用用户 + deploy/memory-schema.surql + 验证（幂等，可重跑）
+docker compose up -d --build     # 起应用（依赖 surrealdb 健康）
 docker compose logs -f surrealdb pygmalion
 curl http://127.0.0.1:8791/healthz
 ```
+
+`memory-init.sh` 的每一步都是官方命令：`is-ready` 就绪探测、`sql` 管道执行 DDL/schema、
+以应用用户登录 + `INFO FOR DB` 验证。凭据只从 `.local-memory/*.env` 读取，绝不覆盖已存密码。
 
 ### 代码更新（★ 铁律：不要 rebuild）
 

@@ -3,8 +3,12 @@
 # SurrealDB 端口只发布到宿主机 127.0.0.1:8000，供服务器本机或 SSH 隧道手动查询；
 # 不加入 nginx 共享网络，不直接暴露公网。
 #
-# 首次部署先运行 `sh deploy/init-memory.sh` 生成 .local-memory/ 凭据并准备数据目录。
-# 已有嵌入式记忆数据可直接复用这个目录，不需要迁移/重建。
+# 首次部署（按顺序）：
+#   1. sh deploy/init-memory.sh        生成 .local-memory/ 凭据并准备数据目录
+#   2. docker compose up -d surrealdb  起数据库（healthcheck = 官方 is-ready）
+#   3. sh deploy/memory-init.sh        官方 CLI 初始化 NS/DB/用户/schema（幂等）
+#   4. docker compose up -d --build    起应用
+# 已有嵌入式记忆数据可直接复用 data/memory-surreal 目录，不需要迁移/重建。
 
 services:
   memory-volume-init:
@@ -60,22 +64,6 @@ services:
         max-size: "10m"
         max-file: "3"
 
-  memory-init:
-    image: node:24-alpine
-    restart: "no"
-    mem_limit: 128m
-    env_file:
-      - .local-memory/root.env
-      - .local-memory/app.env
-    volumes:
-      - ./deploy/bootstrap-memory.ts:/bootstrap-memory.ts:ro
-    command: ["node", "--no-warnings", "--experimental-strip-types", "/bootstrap-memory.ts"]
-    depends_on:
-      surrealdb:
-        condition: service_healthy
-    networks:
-      - memory
-
   pygmalion:
     build: .
     container_name: pygmalion
@@ -98,8 +86,8 @@ services:
       PYGMALION_MEMORY_SURREAL_NS: pygmalion
       PYGMALION_MEMORY_SURREAL_DB: memory
     depends_on:
-      memory-init:
-        condition: service_completed_successfully
+      surrealdb:
+        condition: service_healthy
     ports:
       - "127.0.0.1:8791:8787"
     volumes:
