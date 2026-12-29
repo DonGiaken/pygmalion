@@ -148,6 +148,20 @@ async function ensureSchema(db: Surreal): Promise<void> {
       logWarn("memory/surreal/schema-index", error);
     }
   }
+  // ★ 字段索引（官方 DDL）：没有它们，top-facts 的 ORDER BY data.importance 和
+  //   回填的 WHERE data.embeddingModel = NULL 每次全表读完整 data（含 30KB 向量）
+  //   再排序/过滤 —— 服务器实测一条 state 轮询吃满 CPU（2026-12-29）。
+  for (const [name, fields] of [
+    ["trace_importance_idx", "data.importance"],
+    ["trace_embedding_model_idx", "data.embeddingModel"],
+    ["trace_kind_idx", "data.kind"],
+  ] as const) {
+    try {
+      await db.query(`DEFINE INDEX IF NOT EXISTS ${name} ON ${memoryPhysicalTable("memory_trace")} FIELDS ${fields};`);
+    } catch (error) {
+      logWarn("memory/surreal/schema-index", error);
+    }
+  }
   await db.query(
     `DEFINE INDEX IF NOT EXISTS ${MEMORY_VECTOR_INDEX} ON ${memoryPhysicalTable("memory_trace")} ` +
     `FIELDS data.embedding HNSW DIMENSION ${MEMORY_VECTOR_DIMENSION} DIST COSINE TYPE F32 EFC 150 M 12 M0 24;`,
