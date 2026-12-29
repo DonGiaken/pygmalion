@@ -555,7 +555,8 @@ export class Session {
       // 视图初始化若已跑过，先补记忆部分（记忆加载是重操作，只在真正需要时做）
       if (!this.viewInitPromise) await this.readyView();
       await this.memory.load();
-      this.archived = await this.memory.applyForgetting(this.clock());
+      // ★ 遗忘维护不在这里：它是日更型后台任务（server.ts 的定时器），
+      //   会话初始化不再背全店候选扫描 + 批量 UPDATE + CAS 的成本。
       // ★ 视图初始化时记忆还没加载，窗口里的图片 caption 是占位——
       //   记忆加载完成后重建窗口，把 caption 补回来。
       this.messages = this.recentWindowFromChatlog();

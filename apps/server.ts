@@ -3830,6 +3830,25 @@ if (process.env["PYGMALION_BROWSE_ON_BOOT"] === "1") {
   enqueueTurn(browseIfTime, HOST_CONTACT_ID);
 }
 
+/**
+ * 遗忘维护（日更型后台任务）：从会话初始化移出。
+ * 全店扫遗忘候选 + 批量归档 + revision 递增是维护成本，不该卡在发消息那一刻；
+ * 6 小时一次，走回合队列，不与聊天并发踩踏。失败只记日志，下个周期再试。
+ */
+async function runForgettingMaintenance(): Promise<void> {
+  const browsingSession = session;
+  try {
+    await browsingSession.ready();
+    await browsingSession.memory.applyForgetting(new Date());
+  } catch (error) {
+    logWarn("server/forgetting", error);
+  }
+}
+
+setInterval(() => {
+  enqueueTurn(runForgettingMaintenance, HOST_CONTACT_ID);
+}, 6 * 60 * 60_000);
+
 for (const signal of ["SIGINT", "SIGTERM"] as const) {
   process.on(signal, () => {
     if (shuttingDown) return;

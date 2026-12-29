@@ -90,6 +90,16 @@ function calendarFor(
   return null;
 }
 
+/**
+ * 规划器开关：默认关（直查，每条消息少一次 LLM 调用）。
+ * 规划器把原句翻译成检索词 + 日期区间，但也意味着每条消息多一次 LLM 往返，
+ * LLM 不稳定时多一个失败点（服务器 2026-12-29 实测 null 响应报错）；
+ * PYGMALION_MEMORY_PLANNER=1 打开。
+ */
+function plannerEnabled(): boolean {
+  return process.env["PYGMALION_MEMORY_PLANNER"] === "1";
+}
+
 export async function planMemoryQuery(
   question: string,
   now: Date,
@@ -97,6 +107,7 @@ export async function planMemoryQuery(
   recentMessages: readonly PlannerMessage[] = [],
 ): Promise<MemoryQueryPlan> {
   const fallback: MemoryQueryPlan = { query: question, sources: [...DEFAULT_MEMORY_SOURCES] };
+  if (!plannerEnabled()) return fallback;
   try {
     const context = recentMessages.slice(-6);
     const raw = await chat(llm, [

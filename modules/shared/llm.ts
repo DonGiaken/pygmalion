@@ -282,11 +282,14 @@ export async function chat(
     );
   }
 
-  const data = (await response.json()) as {
-    choices?: Array<{ message?: { content?: string } }>;
-  };
+  const raw = (await response.json()) as unknown;
+  // 上游偶发返回 JSON null 或非对象（代理/限流场景）：显式判空，报清晰错误，
+  // 而不是让调用方崩在 "reading 'choices'" 上（服务器 2026-12-29 实测）。
+  const data = raw !== null && typeof raw === "object"
+    ? raw as { choices?: Array<{ message?: { content?: string } }> }
+    : null;
 
-  const content = data.choices?.[0]?.message?.content;
+  const content = data?.choices?.[0]?.message?.content;
   if (typeof content !== "string") {
     traceLine({
       event: "err",
