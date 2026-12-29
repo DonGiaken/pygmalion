@@ -237,6 +237,24 @@ function toIso(epoch: number): string {
 const BACKFILL_BATCH_LIMIT = 32;
 const BACKFILL_INTERVAL_MS = 3_000;
 
+/**
+ * 交互优先信号（接口）：聊天层在处理用户消息时调用 enterInteractiveTurn /
+ * leaveInteractiveTurn，计数 > 0 表示交互进行中。后台补算（回填）在此期间
+ * 暂停让路——嵌入 API 与数据库都让给前台聊天（多个聊天并发用计数器）。
+ */
+let interactiveTurns = 0;
+/** 聊天层在开始处理一条用户消息时调用。 */
+export function enterInteractiveTurn(): void { interactiveTurns++; }
+/** 聊天层在处理完一条用户消息后调用。 */
+export function leaveInteractiveTurn(): void { interactiveTurns--; }
+/** 回填批间等待：交互期间暂停，空闲后继续（含固定批间间隔）。 */
+async function waitForBackfillSlot(): Promise<void> {
+  await new Promise((resolve) => setTimeout(resolve, BACKFILL_INTERVAL_MS));
+  while (interactiveTurns > 0) {
+    await new Promise((resolve) => setTimeout(resolve, BACKFILL_INTERVAL_MS));
+  }
+}
+
 export class MemoryStore {
   dir: string;
 
@@ -391,10 +409,10 @@ export class MemoryStore {
             })));
           }
           traceEvent("embed-backfill", { batch: batch.length });
-          // 自续：批次之间留间隔——回填是低优先级后台任务，不能把数据库
-          // 和嵌入 API 打满（服务器实测：无间隔自续 + 大包回填期间，数据库
-          // 被连续写压到 WS 握手失败，会话匿名化，聊天报错）。
-          await new Promise((resolve) => setTimeout(resolve, BACKFILL_INTERVAL_MS));
+          // 自续：批间留间隔 + 交互优先让路——回填是低优先级后台任务，
+          // 不能和前台聊天抢嵌入 API 与数据库（服务器实测：无间隔自续 +
+          // 大包回填把数据库压到 WS 握手失败，聊天报错；交互期间直接暂停）。
+          await waitForBackfillSlot();
           this.remoteEmbedBusy = false;
           this.trackRemoteEmbedBackfill();
           return;

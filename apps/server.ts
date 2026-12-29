@@ -25,6 +25,7 @@ import {
   listChatConversations, resolveReadConversation,
 } from "../modules/chat/chat.ts";
 import { avatarMemoryScope } from "../modules/agent/memory/repository.ts";
+import { enterInteractiveTurn, leaveInteractiveTurn } from "../modules/agent/memory.ts";
 import { isConversationMember } from "../modules/chat/conversations.ts";
 import { decode, encode, inProcessPort, newId, type ContractMessage, type ImageResult, type ReplyResult } from "../modules/contract/chat-agent.ts";
 import {
@@ -778,15 +779,20 @@ async function handleQqIncoming(incoming: QqIncoming): Promise<string[]> {
     return enqueueTurnResult(async () => {
       const account = accountForContact(contact.id);
       if (!account) throw new Error(`QQ 联系人没有可用的聊天账号：${contact.id}`);
-      return respondAsQq({
-        avatarId,
-        personaId,
-        conversationId: conversationIdFor(avatarId, contact.id),
-        contactId: contact.id,
-        userParticipantId: account.participantId,
-        text: incoming.text,
-        messageId: `qq:${incoming.messageId}`,
-      });
+      enterInteractiveTurn();
+      try {
+        return await respondAsQq({
+          avatarId,
+          personaId,
+          conversationId: conversationIdFor(avatarId, contact.id),
+          contactId: contact.id,
+          userParticipantId: account.participantId,
+          text: incoming.text,
+          messageId: `qq:${incoming.messageId}`,
+        });
+      } finally {
+        leaveInteractiveTurn();
+      }
     }, contact.id);
   }
 
@@ -807,21 +813,26 @@ async function handleQqIncoming(incoming: QqIncoming): Promise<string[]> {
   );
 
   return enqueueTurnResult(async () => {
-    return respondAsQq({
-      avatarId,
-      personaId,
-      conversationId,
-      contactId: contact.id,
-      userParticipantId: account.participantId,
-      text: incoming.text,
-      messageId: `qq:${incoming.messageId}`,
-      groupSpeaker: {
+    enterInteractiveTurn();
+    try {
+      return await respondAsQq({
+        avatarId,
+        personaId,
+        conversationId,
         contactId: contact.id,
         userParticipantId: account.participantId,
-        label,
-        participantNames: Object.fromEntries(participantNames),
-      },
-    });
+        text: incoming.text,
+        messageId: `qq:${incoming.messageId}`,
+        groupSpeaker: {
+          contactId: contact.id,
+          userParticipantId: account.participantId,
+          label,
+          participantNames: Object.fromEntries(participantNames),
+        },
+      });
+    } finally {
+      leaveInteractiveTurn();
+    }
   }, contact.id);
 }
 
@@ -2298,23 +2309,22 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     // ?persona= 指定人格（默认当前像的当前人格）—— 每个人格的状态各自独立
     const pid = url.searchParams.get("persona") ?? currentAvatar.currentPersona;
     const s = sessionFor(pid, currentAvatar.id);
-    // ★ 聊天模块纪律：状态轮询是聊天场景，不得触发 SurrealDB。
-    //   - 会话视图已初始化（她在这页说过话）→ 复用内存里的状态与记忆；
-    //   - 未初始化（只是切了窗口/在浏览）→ 只给配置文件与状态文件能算出的轻量状态，
-    //     工作记忆/记忆图谱等第一条消息的 ready() 才加载。
+    // ★ 聊天模块纪律（用户定稿）：状态轮询是聊天层的事，**不得**触发像系统
+    //   （SurrealDB）。轮询只返回聊天层自己的数据：
+    //   - 已初始化 → 配置文件/状态文件算出的轻状态（factCount 走内存缓存）；
+    //   - 未初始化 → 同样只给轻状态，记忆等第一条消息的 ready() 才加载。
+    //   记忆数据只允许在**用户主动操作**的接口里按需查询（如 /api/forget 校验）。
     if (s.isViewReady) {
       await s.readyView();
       json(res, 200, {
         persona: pid,
         state: s.stateSummary(),
-        memory: await s.memorySummary(),
       });
       return;
     }
     json(res, 200, {
       persona: pid,
       state: s.lightStateSummary(),
-      memory: [],
     });
     return;
   }
@@ -3357,7 +3367,13 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
   }
 
   if (req.method === "POST" && url.pathname === "/api/send") {
-    await handleSend(req, res);
+    // 交互优先：整轮消息处理期间暂停所有后台补算（嵌入 API 与数据库让给前台）。
+    enterInteractiveTurn();
+    try {
+      await handleSend(req, res);
+    } finally {
+      leaveInteractiveTurn();
+    }
     return;
   }
 
