@@ -136,4 +136,19 @@ messages = [
 - 验收标准（可测试）：`pnpm mira pagetest` 的「点联系人不再触发切换像（独立）」
   「点联系人按 conv 打开该会话」「切换会话后状态轮询带 conv」。
 
+### 每个像 / 每条会话的东西互不串（2026-12-29）
+
+| 东西 | 作用域 | 在哪里存 / 怎么取 |
+|---|---|---|
+| 聊天记录 | 会话（`conv`） | chatlog；切到没聊过的会话 = 空白（先清屏再拉） |
+| 背景头像 | 像 | `avatar_meta: chat_avatar:<像id>`；`GET /api/avatars?conv=` 按会话的像下发，没有 = 纯色（必须清掉上一个像的 CSS 变量） |
+| 语音开关（是否自动转语音） | **像**（存后端） | `avatar_meta: voice_enabled:<像id>`；`GET /api/voice/current?conv=` 读回、`POST /api/voice/enabled` 保存 —— 不写 localStorage 全局 key |
+| 音色绑定 | 人格 | `persona_voices`（设置页设置） |
+| 状态（精力/情绪） | 会话的像 | `GET /api/state?conv=` |
+
+- 前端不再用 `localStorage["pyg-voice-enabled"]` 这种全局 key：刷新、换设备、轮询都以后端为准，
+  按像分开（A 像开了语音、B 像没开，切到 B 就显示关）。
+- 切会话时统一刷新：历史（先清屏）、状态、背景头像、语音状态。
+
+
 

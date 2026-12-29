@@ -918,13 +918,23 @@
     historyLoaded = false;
     lastSeenAt = 0;
     lastSeenSeq = 0;
+    oldestAt = null;
+    oldestSeq = null;
     seen.clear();
+    // ★ 切会话先清屏：空会话（没聊过）必须是空白的，不能残留上一个会话的消息。
+    clearLogArea();
     await loadConversations();
     await loadHistory();
-    // 切换会话后，状态跟着这个会话的像走（pullState 在 connect 内定义，
-    // 这里通过全局钩子调用）
+    // 切换会话后，状态 / 背景头像跟着这个会话的像走
+    // （pullState / loadAvatars 在 connect 内定义，这里通过全局钩子调用）
     if (typeof window !== "undefined" && typeof window.__pullState === "function") {
       void window.__pullState();
+    }
+    if (typeof window !== "undefined" && typeof window.__refreshChatAvatar === "function") {
+      void window.__refreshChatAvatar();
+    }
+    if (typeof window !== "undefined" && typeof window.__refreshVoice === "function") {
+      void window.__refreshVoice();
     }
   }
 
@@ -1847,6 +1857,16 @@ setInterval(poll, 1000);
     }
     const msgs = d.messages || [];
     if (msgs.length === 0) {
+      // ★ 会话是空的：必须清掉屏幕（上一个会话的消息 / 缓存渲染），
+      //   否则切到还没聊过的像会看到别的像的记录（实测踩过）。
+      if (!before) {
+        clearLogArea();
+        try {
+          localStorage.removeItem(messageCacheKey());
+        } catch (error) {
+          console.error("清本地聊天缓存失败", error);
+        }
+      }
       historyLoaded = true;
       return;
     }
@@ -1986,13 +2006,34 @@ setInterval(poll, 1000);
         showToast(voiceUnavailableMessage());
         return;
       }
-      voiceEnabled = !voiceEnabled;
-      localStorage.setItem("pyg-voice-enabled", voiceEnabled ? "1" : "0");
-      renderVoiceToggle();
-      if (voiceEnabled) {
-        const pronoun = voiceGender === "male" ? "他" : voiceGender === "neutral" ? "TA" : "她";
-        showToast(pronoun + "现在会给你发送语音信息");
-      }
+      const next = !voiceEnabled;
+      // ★ 开关存后端、按像分开（不再写 localStorage 全局 key）
+      void (async () => {
+        try {
+          const res = await fetch("api/voice/enabled", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              enabled: next,
+              ...(mode !== "mira" && convParam ? { conv: convParam } : {}),
+            }),
+          });
+          if (!res.ok) {
+            const d = await res.json().catch(() => ({}));
+            showToast(d.error || "语音开关保存失败");
+            return;
+          }
+          voiceEnabled = next;
+          renderVoiceToggle();
+          if (voiceEnabled) {
+            const pronoun = voiceGender === "male" ? "他" : voiceGender === "neutral" ? "TA" : "她";
+            showToast(pronoun + "现在会给你发送语音信息");
+          }
+        } catch (error) {
+          console.error("语音开关保存失败", error);
+          showToast("语音开关保存失败");
+        }
+      })();
     });
     if (me && me.role !== "host") {
       if (mode === "mira") { location.replace("./"); return; }
@@ -2016,27 +2057,27 @@ setInterval(poll, 1000);
       voiceToggle.classList.toggle("voice-on", voiceEnabled);
     }
 
+    // ★ 语音状态按「会话的像」读取（带 conv）：音色、是否可用、开关
+    //   都由后端下发（开关存后端，刷新/换设备都能读回，按像分开）。
     async function initVoice() {
       try {
-        const r = await fetch("api/voice/current");
+        const q = mode === "mira"
+          ? ""
+          : (convParam ? "?conv=" + encodeURIComponent(convParam) : "");
+        const r = await fetch("api/voice/current" + q);
         if (r.ok) {
           const d = await r.json();
           voiceProviderConfigured = Boolean(d.providerConfigured);
           voiceGender = d.voiceGender === "male" || d.voiceGender === "neutral" ? d.voiceGender : "female";
           voiceReady = Boolean(d.available && d.providerConfigured);
+          voiceEnabled = Boolean(d.enabled) && voiceReady;
         }
       } catch (error) {
         console.warn("语音状态读取失败：", error);
       }
-      let saved = false;
-      try {
-        saved = localStorage.getItem("pyg-voice-enabled") === "1";
-      } catch (error) {
-        console.warn("语音开关读取失败：", error);
-      }
-      voiceEnabled = voiceReady && saved;
       renderVoiceToggle();
     }
+    if (typeof window !== "undefined") window.__refreshVoice = initVoice;
 
     // ★ 状态跟着「这条会话的像」走：带 conv 去问（服务端按会话成员解析像），
     //   不再依赖全局"当前像"（聊天软件与像业务独立）。
@@ -2085,10 +2126,13 @@ setInterval(poll, 1000);
     const personaList = document.getElementById("personaList");
     const personaAvatarName = document.getElementById("personaAvatarName");
 
-    /** 顶栏下拉：每个像一组，组内是它的每个人格 */
+    /** 顶栏下拉：每个像一组，组内是它的每个人格（带 conv：背景等按会话的像取） */
     async function loadAvatars() {
       try {
-        const r = await fetch("api/avatars");
+        const q = mode === "mira"
+          ? ""
+          : (convParam ? "?conv=" + encodeURIComponent(convParam) : "");
+        const r = await fetch("api/avatars" + q);
         const d = await r.json();
         if (!d || !Array.isArray(d.avatars)) return;
         avatarSel.innerHTML = "";
@@ -2112,8 +2156,10 @@ setInterval(poll, 1000);
         console.error("读取像/头像失败", error);
       }
     }
+    if (typeof window !== "undefined") window.__refreshChatAvatar = loadAvatars;
 
-    /** 聊天背景头像：有就铺到消息区（cover、不拉伸），没有就用纯色 */
+    /** 聊天背景头像：有就铺到消息区（cover、不拉伸），没有就用纯色；
+     *  ★ 不清掉 CSS 变量的话，换到"没设头像"的像时还会显示上一个像的头像（串像）。 */
     function renderChatAvatar(url) {
       const logEl = document.getElementById("log");
       if (!logEl) return;
@@ -2121,6 +2167,7 @@ setInterval(poll, 1000);
         document.documentElement.style.setProperty("--chat-avatar", `url("${url}")`);
         logEl.classList.add("has-avatar");
       } else {
+        document.documentElement.style.removeProperty("--chat-avatar");
         logEl.classList.remove("has-avatar");
       }
     }

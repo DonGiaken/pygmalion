@@ -53,6 +53,12 @@ class El {
   }
   set className(v) { this._cls = v; }
   get className() { return this._cls; }
+  // innerHTML 桩：置空 = 清空子节点（页面里用 log.innerHTML = "" 清屏）
+  set innerHTML(v) {
+    this._html = v;
+    if (v === "") { this.children = []; this._text = ""; }
+  }
+  get innerHTML() { return this._html ?? ""; }
   set textContent(v) { this._text = v; }
   get textContent() { return this._text; }
   addEventListener(type, fn) { (this.handlers[type] ||= []).push(fn); }
@@ -240,6 +246,10 @@ function boot(search = "") {
     }
     if (u.startsWith("api/me")) {
       return { ok: true, json: async () => ({ role: "host", username: "host", displayName: "你" }) };
+    }
+    if (u.startsWith("api/voice/enabled")) {
+      posts.push({ __voicePost: u, ...JSON.parse(opts.body || "{}") });
+      return { ok: true, json: async () => ({ ok: true }) };
     }
     if (u.startsWith("api/voice/current")) {
       return { ok: true, json: async () => state.voiceCurrent };
@@ -485,6 +495,122 @@ console.log("\n── 开启语音的提示按音色性别 ──");
   } else {
     bad("男声音色提示", JSON.stringify(b.inputs.toast.textContent));
   }
+}
+
+console.log("\n── 语音开关按像、存后端（不写 localStorage 全局 key）──");
+{
+  const b = boot("?conv=dm:linxia:host");
+  b.state.conversations = {
+    currentAvatarId: "virgo",
+    candidates: [],
+    conversations: [
+      {
+        id: "dm:linxia:host", kind: "direct", title: "林夏",
+        members: [
+          { participantId: "u1", kind: "human", name: "你", isSelf: true },
+          { participantId: "b2", kind: "avatar", name: "林夏", avatarId: "linxia", isSelf: false },
+        ],
+        last: null,
+      },
+    ],
+  };
+  b.state.voiceCurrent = {
+    available: true, providerConfigured: true, voiceGender: "female", enabled: true, avatarId: "linxia",
+  };
+  new Function(b.js)();
+  await new Promise((r) => setTimeout(r, 60));
+
+  // 后端说这个像开语音 → 按钮显示「语音：开」
+  if (b.inputs.voiceToggle.textContent === "语音：开") ok("语音开关从后端读回（当前像的）");
+  else bad("语音开关从后端读回", b.inputs.voiceToggle.textContent);
+
+  // 语音状态请求带 conv（按会话的像取，不跟全局当前像）
+  const vc = b.state.urls.find((u) => u.startsWith("api/voice/current"));
+  if (vc && vc.includes("conv=")) ok("语音状态按会话的像取（带 conv）");
+  else bad("语音状态按会话的像取", String(vc));
+
+  // 点击关掉 → POST api/voice/enabled {enabled:false, conv}
+  for (const fn of b.inputs.voiceToggle.handlers["click"] || []) await fn();
+  await new Promise((r) => setTimeout(r, 30));
+  const vp = b.posts.find((p) => p.__voicePost === "api/voice/enabled");
+  if (vp && vp.enabled === false && vp.conv === "dm:linxia:host") ok("语音开关存后端（按像，带 conv）");
+  else bad("语音开关存后端", JSON.stringify(b.posts));
+}
+
+console.log("\n── 空会话切过去是空白，不是上一个会话的消息 ──");
+{
+  const b = boot();
+  b.state.conversations = {
+    currentAvatarId: "virgo",
+    candidates: [],
+    conversations: [
+      {
+        id: "main", kind: "direct", title: "Virgo",
+        members: [
+          { participantId: "u1", kind: "human", name: "你", isSelf: true },
+          { participantId: "b1", kind: "avatar", name: "Virgo", avatarId: "virgo", isSelf: false },
+        ],
+        last: { text: "你好", at: Date.now(), senderName: "Virgo" },
+      },
+      {
+        id: "dm:linxia:host", kind: "direct", title: "林夏",
+        members: [
+          { participantId: "u1", kind: "human", name: "你", isSelf: true },
+          { participantId: "b2", kind: "avatar", name: "林夏", avatarId: "linxia", isSelf: false },
+        ],
+        last: null,
+      },
+    ],
+  };
+  b.state.history = [{ id: "h1", at: 1000, self: true, fromMe: false, senderName: "Virgo", text: "第一条消息" }];
+  new Function(b.js)();
+  await new Promise((r) => setTimeout(r, 60));
+  if (b.bubbles.includes("第一条消息")) ok("先打开有消息的会话，消息渲染了");
+  else bad("先打开有消息的会话", JSON.stringify(b.bubbles));
+
+  // 切到没聊过的像：历史为空 → 屏幕必须清空
+  b.state.history = [];
+  const items = b.inputs.conversationList.children;
+  for (const fn of items[1].handlers["click"] || []) await fn();
+  await new Promise((r) => setTimeout(r, 30));
+  const rows = b.inputs.log.children;
+  if (!rows.some((el) => el.children && el.children.some((c) => c.children && c.children.some((x) => x.textContent === "第一条消息")))) {
+    ok("切到空会话后旧消息被清掉（空白）");
+  } else {
+    bad("切到空会话后旧消息被清掉", JSON.stringify(rows.map((r) => r.children.map((c) => c.textContent))));
+  }
+}
+
+console.log("\n── 的背景头像按会话的像取，空头像不串 ──");
+{
+  const b = boot("?conv=dm:linxia:host");
+  b.state.conversations = {
+    currentAvatarId: "virgo",
+    candidates: [],
+    conversations: [
+      {
+        id: "dm:linxia:host", kind: "direct", title: "林夏",
+        members: [
+          { participantId: "u1", kind: "human", name: "你", isSelf: true },
+          { participantId: "b2", kind: "avatar", name: "林夏", avatarId: "linxia", isSelf: false },
+        ],
+        last: null,
+      },
+    ],
+  };
+  b.state.avatars = {
+    current: { avatarId: "linxia", name: "林夏", personaId: "linxia", chatAvatar: null },
+    avatars: [],
+  };
+  new Function(b.js)();
+  await new Promise((r) => setTimeout(r, 60));
+
+  const av = b.state.urls.find((u) => u.startsWith("api/avatars"));
+  if (av && av.includes("conv=")) ok("背景头像按会话的像取（带 conv）");
+  else bad("背景头像按会话的像取", String(av));
+  const logEl = b.inputs.log;
+  if (!logEl.classList.contains("has-avatar")) ok("这个像没设头像 → 背景保持纯色（不串别的像）");
+  else bad("没设头像时背景保持纯色", "has-avatar 仍在");
 }
 
 console.log("\n── 她的房间默认取当前像的会话 ──");

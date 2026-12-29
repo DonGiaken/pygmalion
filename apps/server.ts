@@ -71,7 +71,9 @@ import { PROJECT_ROOT, dataRoot, personaDir, personaMemoryDir, voiceSamplesRoot 
 import { logError, logWarn } from "../modules/shared/log.ts";
 import {
   getPersonaRecord,
+  getAvatarVoiceEnabled,
   getChatAvatar,
+  setAvatarVoiceEnabled,
   setChatAvatar,
   listPersonas,
   resolveDefaultPersonaId,
@@ -2392,17 +2394,41 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
   }
 
   if (req.method === "GET" && url.pathname === "/api/voice/current") {
-    const personaId = currentAvatar.currentPersona;
+    // ★ 按会话的像解析（?conv=<会话id>）；不带 conv 才用全局当前像。
+    //   语音开关也是每个像一份（存后端），前端刷新/轮询读回。
+    const convVoiceParam = (url.searchParams.get("conv") ?? "").trim();
+    const voiceAvatarId = (convVoiceParam ? avatarIdForConversation(convVoiceParam) : null) ?? currentAvatar.id;
+    const voiceAvatar = getAvatar(voiceAvatarId) ?? currentAvatar;
+    const personaId = voiceAvatar.currentPersona;
     const voiceId = getPersonaVoiceId(personaId);
     const voice = voiceId ? getVoice(voiceId) : null;
     json(res, 200, {
+      avatarId: voiceAvatar.id,
       personaId,
       voiceId: voice?.id ?? null,
       voiceName: voice?.name ?? null,
       voiceGender: voice?.gender ?? null,
       available: Boolean(voice),
       providerConfigured: isMiniMaxConfigured(),
+      enabled: getAvatarVoiceEnabled(voiceAvatar.id),
     });
+    return;
+  }
+
+  // ★ 语音开关（每个像一份，存后端）：{ enabled: true/false, conv?: 会话id }
+  if (req.method === "POST" && url.pathname === "/api/voice/enabled") {
+    const body = await readJsonBody(req, res);
+    if (!body) return;
+    const convEnabledParam = typeof body["conv"] === "string" ? body["conv"].trim() : "";
+    const enabledAvatarId =
+      (convEnabledParam ? avatarIdForConversation(convEnabledParam) : null) ?? currentAvatar.id;
+    if (!getAvatar(enabledAvatarId)) {
+      json(res, 404, { error: `没有这个像：${enabledAvatarId}` });
+      return;
+    }
+    const enabled = body["enabled"] === true;
+    setAvatarVoiceEnabled(enabledAvatarId, enabled);
+    json(res, 200, { ok: true, avatarId: enabledAvatarId, enabled });
     return;
   }
 
@@ -3453,18 +3479,27 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
   // ── 像（Avatar）：记忆容器 + 人格选择 ──
   if (req.method === "GET" && url.pathname === "/api/avatars") {
     syncAllFromDisk();
-    const chatAvatar = getChatAvatar(currentAvatar.id);
+    // ★ 聊天页带了 ?conv=<会话id>：背景头像 / 名称属于**那条会话的像**
+    //   （不跟全局"当前像"走）；设置页不带 conv 时仍按当前像。
+    const convParam = (url.searchParams.get("conv") ?? "").trim();
+    const viewAvatarId = (convParam ? avatarIdForConversation(convParam) : null) ?? currentAvatar.id;
+    const viewAvatar = getAvatar(viewAvatarId) ?? currentAvatar;
+    const chatAvatar = getChatAvatar(viewAvatarId);
     json(res, 200, {
       current: {
-        avatarId: currentAvatar.id,
-        name: currentAvatar.name,
-        personaId: currentAvatar.currentPersona,
+        avatarId: viewAvatar.id,
+        name: viewAvatar.name,
+        personaId: viewAvatar.currentPersona,
         chatAvatar: chatAvatar ? `uploads/${chatAvatar}` : null,
       },
       avatars: listAvatars().map((av) => ({
         id: av.id,
         name: av.name,
         currentPersona: av.currentPersona,
+        chatAvatar: (() => {
+          const ca = getChatAvatar(av.id);
+          return ca ? `uploads/${ca}` : null;
+        })(),
         personas: av.personas
           .map((p) => getPersonaRecord(p.id))
           .filter((r): r is NonNullable<typeof r> => r !== null)

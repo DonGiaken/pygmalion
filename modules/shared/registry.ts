@@ -758,3 +758,26 @@ export function setChatAvatar(avatarId: string, fileName: string | null): void {
     )
     .run(key, fileName);
 }
+
+/**
+ * 语音开关（每个像一份，存 avatar_meta，key = "voice_enabled:<像id>"）：
+ * true = 她的回复自动转语音；没有记录 = 关。
+ * ★ 为什么存后端：一个像开、另一个像不开，要按像分开；
+ *   前端刷新/换设备/轮询都要能读回当前像的设置（不能只放浏览器 localStorage）。
+ */
+function voiceEnabledKey(avatarId: string): string {
+  return `voice_enabled:${avatarId}`;
+}
+export function getAvatarVoiceEnabled(avatarId: string): boolean {
+  const row = open()
+    .prepare("SELECT value FROM avatar_meta WHERE key = ?")
+    .get(voiceEnabledKey(avatarId)) as { value: string } | undefined;
+  return row?.value === "1";
+}
+export function setAvatarVoiceEnabled(avatarId: string, enabled: boolean): void {
+  open()
+    .prepare(
+      "INSERT INTO avatar_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+    )
+    .run(voiceEnabledKey(avatarId), enabled ? "1" : "0");
+}
