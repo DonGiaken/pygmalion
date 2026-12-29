@@ -20,6 +20,7 @@ import { createHash, randomUUID } from "node:crypto";
 
 import {
   avatarIdForBotParticipant as avatarIdForBotChatParticipant,
+  avatarIdForConversation,
   botIdFor, chatHistory, chatSince, chatlog, CHATLOG_MIRROR_CONV, chUser, chVirgo,
   conversationIdFor, conversationParticipantNames, conversationViewFor, HOST_CONTACT_ID,
   listChatConversations, resolveReadConversation,
@@ -2085,28 +2086,36 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
   //   按聊天消息 id 找到图像记忆 → 聚合存活概念 → 文生图重绘 → 语义相似度（不代表细节保真）。
   //   没配 GEN_* 时只有文字回想；生成失败同理。
   if (req.method === "POST" && url.pathname === "/api/recall-image") {
-    const recallSession = sessionFor(currentAvatar.currentPersona, currentAvatar.id);
+    // ★ 按消息所在会话解析像（不依赖全局"当前像"）：会话是哪个像的，
+    //   回忆的就是那个像的记忆。
+    let messageId = "";
+    try {
+      const body = JSON.parse(await readBody(req)) as { messageId?: unknown };
+      messageId = typeof body.messageId === "string" ? body.messageId.trim() : "";
+    } catch (error) {
+      logWarn("server/request-body", error);
+      json(res, 400, { error: "请求体不是合法 JSON" });
+      return;
+    }
+    if (!messageId) {
+      json(res, 400, { error: "缺 messageId" });
+      return;
+    }
+    const recallMessage = chatlog.getMessage(messageId);
+    const recallAvatarId =
+      (recallMessage ? avatarIdForConversation(recallMessage.conversationId) : null)
+      ?? (recallMessage ? avatarIdForBotChatParticipant(recallMessage.senderId) : null)
+      ?? currentAvatar.id;
+    const recallAvatar = getAvatar(recallAvatarId) ?? currentAvatar;
+    const recallSession = sessionFor(recallAvatar.currentPersona, recallAvatar.id);
     const recallMemory = recallSession.memory;
     const recallOptions = {
-      scopeId: avatarMemoryScope(currentAvatar.id),
+      scopeId: avatarMemoryScope(recallAvatar.id),
       includeLegacy: currentIdentity().role === "host",
     };
     await recallSession.ready();
     await recallMemory.refresh();
     await (async () => {
-      let messageId = "";
-      try {
-        const body = JSON.parse(await readBody(req)) as { messageId?: unknown };
-        messageId = typeof body.messageId === "string" ? body.messageId.trim() : "";
-      } catch (error) {
-        logWarn("server/request-body", error);
-        json(res, 400, { error: "请求体不是合法 JSON" });
-        return;
-      }
-      if (!messageId) {
-        json(res, 400, { error: "缺 messageId" });
-        return;
-      }
       const imageId = recallMemory.findImageByMessageId(messageId, recallOptions);
       if (!imageId) {
         json(res, 404, { error: "这张图没有对应的记忆（可能是在图像记忆上线之前发的）" });
@@ -2172,11 +2181,16 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
   //   给一张图（image dataUrl，或已有图片消息的 messageId）→ 检测要素 →
   //   与库里全部要素行比余弦 → 返回"哪张照片、哪个要素、相似度"。
   if (req.method === "POST" && url.pathname === "/api/find-similar") {
-    const searchSession = sessionFor(currentAvatar.currentPersona, currentAvatar.id);
+    // ★ 按会话解析像（不依赖全局"当前像"）：搜索范围属于这条会话的像。
+    const searchConvParam = (url.searchParams.get("conv") ?? "").trim();
+    const searchAvatarId =
+      (searchConvParam ? avatarIdForConversation(searchConvParam) : null) ?? currentAvatar.id;
+    const searchAvatar = getAvatar(searchAvatarId) ?? currentAvatar;
+    const searchSession = sessionFor(searchAvatar.currentPersona, searchAvatar.id);
     const searchMemory = searchSession.memory;
-    const searchConversationId = convIdFor(currentAvatar.id);
+    const searchConversationId = searchConvParam || convIdFor(searchAvatar.id);
     const searchOptions = {
-      scopeId: `${currentAvatar.currentPersona}:${searchConversationId}`,
+      scopeId: `${searchAvatar.currentPersona}:${searchConversationId}`,
       includeLegacy: currentIdentity().role === "host",
     };
     const searchParticipant = userParticipantForContact(currentContactId());
@@ -2293,11 +2307,18 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     const after = Number(url.searchParams.get("after") ?? 0);
     const afterSeqRaw = url.searchParams.get("afterSeq");
     const afterSeq = afterSeqRaw === null ? 0 : Number(afterSeqRaw);
-    const typing = target.explicit && !target.mirror
-      ? sendingConversations.has(conv) || (queuedTurnsByConversation.get(conv) ?? 0) > 0
-      : sendingContacts.has(currentContactId()) ||
+    // ★ 带 conv 时只看这条会话自己的忙碌状态 —— 不碰全局「当前像」
+    //   （聊天软件与像业务独立；看见的"正在输入"必须是这条会话的）。
+    let typing: boolean;
+    if (target.explicit && !target.mirror) {
+      typing = sendingConversations.has(conv) || (queuedTurnsByConversation.get(conv) ?? 0) > 0;
+    } else if (target.mirror) {
+      typing = sendingContacts.has(currentContactId());
+    } else {
+      typing = sendingContacts.has(currentContactId()) ||
         sessionFor(currentAvatar.currentPersona, currentAvatar.id).isBusy ||
         (queuedTurnsByContact.get(currentContactId()) ?? 0) > 0;
+    }
 
     json(res, 200, {
       messages: chatSince(target, after, afterSeq),
@@ -2309,9 +2330,18 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
   }
 
   if (req.method === "GET" && url.pathname === "/api/state") {
-    // ?persona= 指定人格（默认当前像的当前人格）—— 每个人格的状态各自独立
-    const pid = url.searchParams.get("persona") ?? currentAvatar.currentPersona;
-    const s = sessionFor(pid, currentAvatar.id);
+    // ★ 聊天软件与像业务独立：?conv=<会话id> 时，状态属于**那条会话的像**
+    //   （按会话成员解析），不跟全局「当前像」走；带 ?persona= 仍可显式指定。
+    const convStateParam = (url.searchParams.get("conv") ?? "").trim();
+    let stateAvatarId = currentAvatar.id;
+    if (convStateParam && convStateParam !== "mirror") {
+      const convAvatar = avatarIdForConversation(convStateParam);
+      if (convAvatar) stateAvatarId = convAvatar;
+    }
+    const stateAvatar = getAvatar(stateAvatarId) ?? currentAvatar;
+    // ?persona= 指定人格（默认这个像的当前人格）—— 每个人格的状态各自独立
+    const pid = url.searchParams.get("persona") ?? stateAvatar.currentPersona;
+    const s = sessionFor(pid, stateAvatar.id);
     // ★ 聊天模块纪律（用户定稿）：状态轮询是聊天层的事，**不得**触发像系统
     //   （SurrealDB）。轮询只返回聊天层自己的数据：
     //   - 已初始化 → 配置文件/状态文件算出的轻状态（factCount 走内存缓存）；
@@ -2632,15 +2662,24 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       return;
     }
     const message = chatlog.getMessage(messageId);
-    if (!message || message.conversationId !== convIdFor(currentAvatar.id)) {
+    if (!message) {
       json(res, 404, { error: "没有这条消息" });
       return;
     }
-    if (message.senderId !== botIdFor(currentAvatar.id) || message.type !== "text") {
+    // ★ 按**消息所在会话**解析像（不依赖全局"当前像"）：
+    //   会话里说话的那个 bot 就是这位像，音色取她当前人格绑定的音色。
+    const messageAvatarId = avatarIdForConversation(message.conversationId)
+      ?? avatarIdForBotChatParticipant(message.senderId);
+    if (!messageAvatarId) {
+      json(res, 404, { error: "没有这条消息" });
+      return;
+    }
+    if (message.senderId !== botIdFor(messageAvatarId) || message.type !== "text") {
       json(res, 400, { error: "只能朗读她的文字消息" });
       return;
     }
-    const voiceId = getPersonaVoiceId(currentAvatar.currentPersona);
+    const messagePersona = getAvatar(messageAvatarId)?.currentPersona ?? currentAvatar.currentPersona;
+    const voiceId = getPersonaVoiceId(messagePersona);
     const record = voiceId ? getVoice(voiceId) : null;
     if (!record) {
       json(res, 409, { error: "当前人格还没有绑定音色，请先到设置里选择或创建音色" });

@@ -830,9 +830,11 @@ console.log("\n── 会话列表：多联系人 + 群聊，点进去切换 ─
   if (items.length === 3) ok("会话列表列出联系人和群聊");
   else bad("会话列表列出联系人和群聊", String(items.length));
 
-  const virgoItem = items[1];
-  if (virgoItem && String(virgoItem.className).includes("active")) ok("默认直聊（当前像）高亮");
-  else bad("默认直聊（当前像）高亮", String(virgoItem?.className));
+  // 首次进入（无 conv）：默认打开「最近有消息」的会话（列表第一条 = 群 g1），
+  // 不再按"全局当前像"的直聊选
+  const firstItem = items[0];
+  if (firstItem && String(firstItem.className).includes("active")) ok("默认打开最近有消息的会话并高亮");
+  else bad("默认打开最近有消息的会话并高亮", JSON.stringify(items.map((i) => i.className)));
 
   // 点群聊 → 原地切换：不再整页跳转，而是重拉列表并按 conv=g1 拉历史
   for (const fn of items[0].handlers["click"] || []) await fn();
@@ -840,13 +842,27 @@ console.log("\n── 会话列表：多联系人 + 群聊，点进去切换 ─
   if (b.state.urls.some((u) => u.includes("conv=g1"))) ok("点群聊原地切到该群会话（按 conv=g1 拉历史）");
   else bad("点群聊原地切到该群会话", JSON.stringify(b.state.urls));
 
-  // 点别的像 → 换当前像
+  // ★ 聊天软件与「像」业务独立：点别的像 = 打开那条会话（按 conv 打开），
+  //   不再调用 /api/avatars/switch 去换全局"当前像"（那会连带换记忆/状态）
+  const before = b.posts.length;
   globalThis.location.href = "http://x/";
   for (const fn of items[2].handlers["click"] || []) await fn();
   await new Promise((r) => setTimeout(r, 10));
   const sw = b.posts.find((p) => p.__avatarPost === "api/avatars/switch");
-  if (sw && sw.avatarId === "linxia") ok("点联系人切换当前像");
-  else bad("点联系人切换当前像", JSON.stringify(b.posts));
+  if (!sw) ok("点联系人不再触发切换像（独立）");
+  else bad("点联系人不再触发切换像（独立）", JSON.stringify(sw));
+  const hist = b.state.urls.filter((u) => u.startsWith("api/history"));
+  if (hist.some((u) => u.includes("conv=" + encodeURIComponent("dm:linxia:host")))) {
+    ok("点联系人按 conv 打开该会话");
+  } else {
+    bad("点联系人按 conv 打开该会话", JSON.stringify(hist));
+  }
+  if (b.posts.length === before) ok("点联系人没有额外 POST（只换会话）");
+  else bad("点联系人没有额外 POST（只换会话）", JSON.stringify(b.posts.slice(before)));
+  // 状态轮询带上 conv（状态按会话的像解析，不看全局当前像）
+  const stateUrl = b.state.urls.filter((u) => u.startsWith("api/state")).pop();
+  if (stateUrl && stateUrl.includes("conv=")) ok("切换会话后状态轮询带 conv");
+  else bad("切换会话后状态轮询带 conv", String(stateUrl));
 }
 
 console.log("\n── 群消息：显示发言人，自己的消息靠右 ──");

@@ -182,11 +182,30 @@ export function messageView(
   };
 }
 
+/** 会话里是哪一位「像」（直聊 = 对面的像；群聊 = null / 群本身）。 */
+export function avatarIdForConversation(conversationId: string): string | null {
+  const conversation = chatlog.listConversations().find((item) => item.id === conversationId);
+  if (!conversation) return null;
+  if (conversation.kind !== "direct") return null;
+  for (const member of chatlog.listMembers(conversationId)) {
+    if (member.kind !== "bot") continue;
+    const avatarId = avatarIdForBotParticipant(member.id);
+    if (avatarId) return avatarId;
+  }
+  return null;
+}
+
 export type ReadTarget =
-  | { ok: true; conversationId: string; selfParticipant: string | null; mirror: boolean; explicit: boolean }
+  | { ok: true; conversationId: string; selfParticipant: string | null; mirror: boolean; explicit: boolean; avatarId: string | null }
   | { ok: false; status: number; error: string };
 
-/** 解析「读哪个会话」：conv 参数 + 成员资格校验；主会话由当前像决定。 */
+/**
+ * 解析「读哪个会话」：conv 参数 + 成员资格校验。
+ *
+ * ★ 聊天软件与「像」业务独立：**带 conv 时完全按会话本身解析**
+ *   （会话是哪位像的由会话成员决定），不读全局「当前像」；
+ *   只有旧式、不带 conv 的请求才回退到"当前像的直聊"（历史兼容）。
+ */
 export function resolveReadConversation(
   url: URL,
   identity: { contactId: string; role: string },
@@ -196,7 +215,7 @@ export function resolveReadConversation(
   const selfParticipant = accountForContact(identity.contactId)?.participantId ?? null;
   if (convParam === "mirror") {
     if (identity.role !== "host") return { ok: false, status: 403, error: "镜子房间只对 host 开放" };
-    return { ok: true, conversationId: CHATLOG_MIRROR_CONV, selfParticipant, mirror: true, explicit: true };
+    return { ok: true, conversationId: CHATLOG_MIRROR_CONV, selfParticipant, mirror: true, explicit: true, avatarId: null };
   }
   if (convParam) {
     const conversation = chatlog.listConversations().find((item) => item.id === convParam);
@@ -205,7 +224,14 @@ export function resolveReadConversation(
     if (!isConversationMember(chatlog, convParam, selfParticipant)) {
       return { ok: false, status: 403, error: "你不在这个会话里" };
     }
-    return { ok: true, conversationId: convParam, selfParticipant, mirror: false, explicit: true };
+    return {
+      ok: true,
+      conversationId: convParam,
+      selfParticipant,
+      mirror: false,
+      explicit: true,
+      avatarId: avatarIdForConversation(convParam),
+    };
   }
   return {
     ok: true,
@@ -213,6 +239,7 @@ export function resolveReadConversation(
     selfParticipant,
     mirror: false,
     explicit: false,
+    avatarId: currentAvatarId,
   };
 }
 

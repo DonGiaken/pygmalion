@@ -854,7 +854,7 @@
 
   function isActiveConversation(conv) {
     if (convParam) return conv.id === convParam;
-    return conv.kind === "direct" && conversationAvatarId(conv) === convState.currentAvatarId;
+    return activeConv ? conv.id === activeConv.id : false;
   }
 
   function renderConversationList() {
@@ -904,6 +904,11 @@
   }
 
   // ★ 原地切换（不整页刷新）：消息有 localStorage 缓存，切换 = 换会话状态 + 重拉列表/历史
+  //
+  // ★ 聊天软件与「像」业务独立（docs/agent-architecture.md）：
+  //   点一个直聊 = 打开那条会话（按 conv=<会话id> 取），**不再触发
+  //   /api/avatars/switch** —— 聊天记录就是聊天记录，不该因为"点开某人"
+  //   去换全局当前像、换记忆/状态。会话当前是哪一位像，由会话本身决定。
   async function switchConversationView(nextConvParam) {
     if (typeof history !== "undefined" && history.replaceState) {
       history.replaceState(null, "", nextConvParam ? "./?conv=" + encodeURIComponent(nextConvParam) : "./");
@@ -916,26 +921,17 @@
     seen.clear();
     await loadConversations();
     await loadHistory();
+    // 切换会话后，状态跟着这个会话的像走（pullState 在 connect 内定义，
+    // 这里通过全局钩子调用）
+    if (typeof window !== "undefined" && typeof window.__pullState === "function") {
+      void window.__pullState();
+    }
   }
 
   function openConversation(conv) {
     if (!conv) return;
     closeSidebar();
-    const avatarId = conversationAvatarId(conv);
-    if (conv.kind === "direct" && isHost && avatarId) {
-      // 直聊切换 = 换当前像；服务端按当前像取直聊会话（设置页/记忆/状态一起跟上）
-      fetch("api/avatars/switch", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ avatarId }),
-      }).then((res) => {
-        if (!res.ok) {
-          return res.json().catch(() => ({})).then((d) => { addSys(d.error || "切换失败", true); });
-        }
-        return switchConversationView("");
-      }).catch((error) => { console.error("切换像失败", error); addSys("切换失败", true); });
-      return;
-    }
+    // 统一按会话 id 打开：直聊（某个像）和群聊都是 conv，不再有"直聊=换当前像"分支
     void switchConversationView(conv.id);
   }
 
@@ -949,9 +945,16 @@
         candidates: Array.isArray(d.candidates) ? d.candidates : [],
         currentAvatarId: d.currentAvatarId || null,
       };
+      // ★ 没有 conv 时：选「最近有消息的那条会话」（列表已按时间排好），
+      //   不再依赖"全局当前像"的直聊 —— 打开就是一条确定的会话。
       activeConv = convParam
         ? (convState.conversations.find((c) => c.id === convParam) || null)
-        : (convState.conversations.find(isActiveConversation) || null);
+        : (convState.conversations[0] || null);
+      // 首次进入时把会话写进地址（之后刷新/分享都落在同一条会话上）
+      if (!convParam && activeConv && typeof history !== "undefined" && history.replaceState) {
+        history.replaceState(null, "", "./?conv=" + encodeURIComponent(activeConv.id));
+        convParam = activeConv.id;
+      }
       applyActiveConversation();
       renderConversationList();
     } catch (error) {
@@ -2035,9 +2038,14 @@ setInterval(poll, 1000);
       renderVoiceToggle();
     }
 
+    // ★ 状态跟着「这条会话的像」走：带 conv 去问（服务端按会话成员解析像），
+    //   不再依赖全局"当前像"（聊天软件与像业务独立）。
     async function pullState() {
       try {
-        const r = await fetch("api/state");
+        const q = mode === "mira"
+          ? ""
+          : (convParam ? "?conv=" + encodeURIComponent(convParam) : "");
+        const r = await fetch("api/state" + q);
         const d = await r.json();
         if (d && d.state) renderState(d.state);
       } catch (error) {
@@ -2045,6 +2053,7 @@ setInterval(poll, 1000);
       }
     }
 
+    if (typeof window !== "undefined") window.__pullState = pullState;
     await pullState();
     await initVoice();
     if (mode !== "mira") await loadConversations();
