@@ -229,13 +229,21 @@ function toIso(epoch: number): string {
 // ---------------------------------------------------------------- MemoryStore
 
 /**
- * 远程回填的批次大小与批间间隔。
- * ★ 服务器教训：64 条/批的 VL 嵌入单次调用常超 15s（外部 API 慢），
- *   失败即重试的紧循环会在聊天时把数据库压到 WS 握手失败；
- *   批次 32 + 批间 3s + 失败即停 = 回填永远"慢但无害"。
+ * 远程回填的节流参数。
+ * ★ 服务器两次教训（都写死在这里，改参数前先读）：
+ *   ① 64 条/批 + 失败即重试的紧循环 → 数据库被压到 WS 握手失败（2026-12-22 事故）；
+ *   ② 每批 32 条 + 批间 3s + 每次写入都触发 → 回填变成常驻循环，把自托管嵌入
+ *      服务打满，宿主机卡死、SSH 失联（2026-12-29 事故）。
+ *   定稿节奏：批 16 + 批间冷却 5 分钟 + 交互期间暂停 + 交互后延迟 1 分钟，
+ *   一轮最多补一批、永不连轴转——回填永远"慢但无害"。
  */
-const BACKFILL_BATCH_LIMIT = 32;
-const BACKFILL_INTERVAL_MS = 3_000;
+const BACKFILL_BATCH_LIMIT = 16;
+/** 批间冷却：一轮最多补一批，即使完全空闲也至少隔这么久。 */
+const BACKFILL_COOLDOWN_MS = 5 * 60_000;
+/** 交互结束后的空闲等待：聊天余波过去才允许下一批（避免在途批和下一轮消息抢嵌入服务）。 */
+const BACKFILL_IDLE_REQUIRED_MS = 60_000;
+/** 暂停等待时的轮询间隔。 */
+const BACKFILL_POLL_MS = 10_000;
 
 /**
  * 交互优先信号（接口）：聊天层在处理用户消息时调用 enterInteractiveTurn /
@@ -243,15 +251,16 @@ const BACKFILL_INTERVAL_MS = 3_000;
  * 暂停让路——嵌入 API 与数据库都让给前台聊天（多个聊天并发用计数器）。
  */
 let interactiveTurns = 0;
+let lastInteractiveAt = 0;
 /** 聊天层在开始处理一条用户消息时调用。 */
-export function enterInteractiveTurn(): void { interactiveTurns++; }
+export function enterInteractiveTurn(): void { interactiveTurns++; lastInteractiveAt = Date.now(); }
 /** 聊天层在处理完一条用户消息后调用。 */
 export function leaveInteractiveTurn(): void { interactiveTurns--; }
-/** 回填批间等待：交互期间暂停，空闲后继续（含固定批间间隔）。 */
+/** 回填批间等待：先冷却一轮，再等交互结束并空闲足够久，才允许下一批。 */
 async function waitForBackfillSlot(): Promise<void> {
-  await new Promise((resolve) => setTimeout(resolve, BACKFILL_INTERVAL_MS));
-  while (interactiveTurns > 0) {
-    await new Promise((resolve) => setTimeout(resolve, BACKFILL_INTERVAL_MS));
+  await new Promise((resolve) => setTimeout(resolve, BACKFILL_COOLDOWN_MS));
+  while (interactiveTurns > 0 || Date.now() - lastInteractiveAt < BACKFILL_IDLE_REQUIRED_MS) {
+    await new Promise((resolve) => setTimeout(resolve, BACKFILL_POLL_MS));
   }
 }
 
@@ -409,9 +418,8 @@ export class MemoryStore {
             })));
           }
           traceEvent("embed-backfill", { batch: batch.length });
-          // 自续：批间留间隔 + 交互优先让路——回填是低优先级后台任务，
-          // 不能和前台聊天抢嵌入 API 与数据库（服务器实测：无间隔自续 +
-          // 大包回填把数据库压到 WS 握手失败，聊天报错；交互期间直接暂停）。
+          // 自续：批间冷却 5 分钟 + 交互优先让路——回填是低优先级后台任务，
+          // 一轮最多补一批，永不连轴转（宿主机被自托管嵌入服务打满的事故教训）。
           await waitForBackfillSlot();
           this.remoteEmbedBusy = false;
           this.trackRemoteEmbedBackfill();
