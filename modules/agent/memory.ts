@@ -586,22 +586,42 @@ export class MemoryStore {
   /** Exact deduplication only: similarity is a retrieval signal, not identity or truth. */
   async addFacts(inputs: readonly NewFactInput[], context?: MemoryWriteContext): Promise<{ added: number; merged: number }> {
     const args = structuredClone({ inputs, context });
-    // 远程模式：本地图谱为空，去重匹配与既有 binding 从库里按条取（写入条数为上界）。
+    // 远程模式：本地图谱为空，去重匹配与既有 binding 从库里批量取。
+    // ★ 集合查询替代逐条 findFactByText/getBinding 的 2N+1 循环：按 source 分组，
+    //   每个 source 一次 text IN $texts 回查 + 命中 id 一次批量取 binding，共 2~4 次查询。
     let remoteMatches: Map<string, { id: string; binding: MemoryBinding | null }> | undefined;
     if (this.isRemote) {
       const repo = this.repository as unknown as {
-        findFactByText(text: string, source: string): Promise<string | null>;
-        getBinding(sourceId: string): Promise<Record<string, unknown> | null>;
+        matchFactsByTexts(texts: readonly string[], source: string): Promise<Array<{ id: string; text: string; source: string }>>;
+        getBindings(ids: readonly string[]): Promise<Map<string, Record<string, unknown>>>;
       };
       remoteMatches = new Map();
+      const textsBySource = new Map<string, Set<string>>();
       for (const input of args.inputs) {
         const text = input.text.trim();
         if (!text) continue;
         const source = input.source ?? "user";
-        const id = await repo.findFactByText(text, source);
-        if (!id) continue;
-        const binding = await repo.getBinding(id);
-        remoteMatches.set(`${text}\u0000${source}`, { id, binding: binding as MemoryBinding | null });
+        const texts = textsBySource.get(source) ?? new Set<string>();
+        texts.add(text);
+        textsBySource.set(source, texts);
+      }
+      const matchedIds: string[] = [];
+      for (const [source, texts] of textsBySource) {
+        const rows = await repo.matchFactsByTexts([...texts], source);
+        for (const row of rows) {
+          const key = `${row.text}\u0000${row.source}`;
+          if (!remoteMatches.has(key)) {
+            remoteMatches.set(key, { id: row.id, binding: null });
+            matchedIds.push(row.id);
+          }
+        }
+      }
+      if (matchedIds.length > 0) {
+        const bindings = await repo.getBindings(matchedIds);
+        for (const [key, match] of remoteMatches) {
+          const binding = bindings.get(match.id);
+          if (binding) remoteMatches.set(key, { id: match.id, binding: binding as unknown as MemoryBinding });
+        }
       }
     }
     return this.mutate((draft) => draft.addFactsDraft(args.inputs, args.context, remoteMatches));
@@ -2003,10 +2023,12 @@ export class MemoryStore {
     const stamp = now.getTime() / 1000;
     if (!Number.isFinite(stamp)) throw new Error("Invalid forgetting time");
     if (this.isRemote) {
-      // 远程：只拉轻字段候选（时间有界），逐条算衰减，归档的用完整数据 commit（每批 64）。
+      // 远程：只拉轻字段候选（时间有界），逐条算衰减，归档走集合 UPDATE（单字段），
+      // ★ 不再逐批 fetch 整条记录（含向量）再整条回写——旧路径每 64 条一轮
+      //   fetch+getRevision+commit，向量 30KB/条在网络上白跑两趟，还放大写放大。
       const repo = this.repository as unknown as {
         forgetCandidates(now: number, lookbackSec: number): Promise<Array<{ id: string; strength: number; stability: number; updatedAt: number; source: string }>>;
-        fetchTracesByIds(ids: readonly string[], options: { scopeId: string; includeLegacy: boolean }): Promise<MemoryRecord[]>;
+        archiveTraces(ids: readonly string[], stamp: number, expectedRevision: number): Promise<number>;
       };
       const candidates = await repo.forgetCandidates(stamp, 86400);
       const toArchive: string[] = [];
@@ -2016,23 +2038,10 @@ export class MemoryStore {
         const effective = Math.max(0, Math.min(1, c.strength * Math.pow(2, -days / (c.stability || 30))));
         if (effective < 0.02) toArchive.push(c.id);
       }
-      let archived = 0;
-      for (let i = 0; i < toArchive.length; i += 64) {
-        const batch = toArchive.slice(i, i + 64);
-        const records = await repo.fetchTracesByIds(batch, { scopeId: "avatar", includeLegacy: true });
-        const revision = await this.repository.getRevision?.() ?? 0;
-        await this.repository.commit?.({
-          expectedRevision: revision,
-          operationId: `forget:${randomUUID()}`,
-          changes: records.map((r) => ({
-            table: "memory_trace" as const,
-            id: r.id,
-            data: { ...(r.data as Record<string, unknown>), archivedAt: stamp },
-          })),
-        });
-        archived += batch.length;
-      }
-      return archived;
+      if (toArchive.length === 0) return 0;
+      const revision = await this.repository.getRevision?.() ?? 0;
+      await repo.archiveTraces(toArchive, stamp, revision);
+      return toArchive.length;
     }
     // 每次只归档一小批：历史上全量聊天重建后可能有大量旧消息同时过期，
     // 一次 commit 会带着每条记录的完整向量，容易超过 SurrealDB 单次 RPC 请求体上限，

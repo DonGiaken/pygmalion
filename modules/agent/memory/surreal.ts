@@ -36,9 +36,12 @@ export function memoryPhysicalTable(table: MemoryTable): string { return MEMORY_
 const NS = "pygmalion";
 const DB = "memory";
 
-/** 单次 db.query 里合并的语句条数（官方脚本执行；SDK 无 bulk API，逐条调用要几十分钟）。 */
+/** 单次 db.query 里合并的语句条数上限（官方脚本执行；SDK 无 bulk API，逐条调用要几十分钟）。 */
 const BULK_BATCH = 500;
-/** 快照导出分页大小（官方 SELECT LIMIT/START 分页，防整表一次拉取）。 */
+/** 单次 db.query 请求体上限（≈4MB）：向量记录 ≈30KB/条，500 条 = 15MB 会把 512m 库容器打爆；
+ *  按序列化字节数分批，保证任何单次脚本的 payload 有界（写路径批量纪律）。 */
+const BULK_BATCH_BYTES = 4 * 1024 * 1024;
+/** 快照加载分页大小（官方 keyset 分页：ORDER BY sourceId + 游标，防整表一次拉取）。 */
 const SNAPSHOT_PAGE_SIZE = 500;
 
 export class SurrealMemoryError extends Error {
@@ -158,12 +161,18 @@ async function loadSnapshot(db: Surreal, storeId: string): Promise<MemorySnapsho
   const revision = owner && isObject(owner.data) ? Number((owner.data as Record<string, unknown>).revision ?? 0) : 0;
   const records: MemoryRecord[] = [];
   for (const table of MEMORY_TABLES) {
-    for (let start = 0; ; start += SNAPSHOT_PAGE_SIZE) {
-      const sql = `SELECT sourceId, data FROM ${memoryPhysicalTable(table)} WHERE storeId = $sid LIMIT ${SNAPSHOT_PAGE_SIZE} START ${start};`;
-      const [rows] = await db.query(sql, { sid: storeId });
+    // ★ 官方 keyset 分页（sourceId > 游标 ORDER BY sourceId，走 (storeId, sourceId) 组合索引）：
+    //   OFFSET（LIMIT/START）每页从集合开头重扫，页数越多扫得越深，且每次都要数据库端
+    //   物化排序整店记录 —— 服务器实测整表拉取把 512m 容器打到 OOM 重启。
+    //   快照语义：分页期间新写入的 sourceId 若落在已读游标之前会漏读（与旧 OFFSET 相同）。
+    let cursor = "";
+    for (;;) {
+      const sql = `SELECT sourceId, data FROM ${memoryPhysicalTable(table)} WHERE storeId = $sid AND sourceId > $cursor ORDER BY sourceId LIMIT ${SNAPSHOT_PAGE_SIZE};`;
+      const [rows] = await db.query(sql, { sid: storeId, cursor });
       const page = Array.isArray(rows) ? rows as Array<{ sourceId: string; data: Record<string, unknown> }> : [];
       for (const row of page) records.push({ table, id: row.sourceId, data: row.data });
       if (page.length < SNAPSHOT_PAGE_SIZE) break;
+      cursor = page[page.length - 1]!.sourceId;
     }
   }
   return { revision, records };
@@ -179,8 +188,23 @@ async function readRevision(db: Surreal, storeId: string): Promise<number> {
 // ------------------------------------------------------------ 批量提交（官方脚本执行）
 
 async function commitBulkChanges(db: Surreal, storeId: string, input: MemoryCommit): Promise<number> {
-  for (let start = 0; start < input.changes.length; start += BULK_BATCH) {
-    const batch = input.changes.slice(start, start + BULK_BATCH);
+  // 按「条数 × payload 字节数」切批：500 条无向量小记录没问题，但向量记录 30KB/条，
+  // 500 条 = 15MB 单脚本，会把 512m 库容器打爆（导入 9217 条含向量记录的事故同款）。
+  const batches: Array<typeof input.changes> = [];
+  let current: typeof input.changes = [];
+  let currentBytes = 0;
+  for (const change of input.changes) {
+    const bytes = change.data === null ? 0 : JSON.stringify(change.data).length;
+    if (current.length > 0 && (current.length >= BULK_BATCH || currentBytes + bytes > BULK_BATCH_BYTES)) {
+      batches.push(current);
+      current = [];
+      currentBytes = 0;
+    }
+    current.push(change);
+    currentBytes += bytes;
+  }
+  if (current.length > 0) batches.push(current);
+  for (const batch of batches) {
     const statements: string[] = [];
     const params: Record<string, unknown> = { sid: storeId };
     batch.forEach((change, j) => {
@@ -357,61 +381,106 @@ export class SurrealMemoryRepository implements MemoryRepository {
   /**
    * 按 id 批量取 trace 记录（结果集以传入 id 数量为上界，绝不整表下载）。
    * visible 语义与 search 一致：scope 命中或 canonical；legacy 时允许无绑定的旧记录。
-   */
+   * ★ ids 超过 500 时按 500 分块查询拼接——此前 LIMIT 500 会静默截断多余命中
+   *   （联想扩散候选可达 1000，丢一半）；绑定集合 LET 预计算一次/块（替代旧的行内子查询）。 */
   async fetchTracesByIds(ids: readonly string[], options: { scopeId: string; includeLegacy: boolean }): Promise<MemoryRecord[]> {
     try {
       if (ids.length === 0) return [];
       const db = await this.#db();
+      const binding = memoryPhysicalTable("memory_binding");
       const params: Record<string, unknown> = {
         sid: this.storeId,
-        ids: [...ids],
         scope: options.scopeId,
         canonical: CANONICAL_SCOPE_ID,
       };
-      const legacyClause = options.includeLegacy
-        ? ` OR sourceId NOT IN (SELECT VALUE sourceId FROM ${memoryPhysicalTable("memory_binding")} WHERE storeId = $sid)`
-        : "";
-      const sql =
-        `SELECT sourceId, data FROM ${memoryPhysicalTable("memory_trace")} ` +
-        `WHERE storeId = $sid AND sourceId IN $ids AND (` +
-        `sourceId IN (SELECT VALUE sourceId FROM ${memoryPhysicalTable("memory_binding")} WHERE storeId = $sid AND (data.scopeId = $scope OR data.scopeId = $canonical))` +
-        `${legacyClause}) LIMIT ${Math.min(ids.length, 500)};`;
-      const [rows] = await db.query(sql, params);
-      if (!Array.isArray(rows)) return [];
-      return rows.map((row) => ({
-        table: "memory_trace" as const,
-        id: String((row as { sourceId: string }).sourceId),
-        data: (row as { data: Record<string, unknown> }).data,
-      }));
+      const prelude = options.includeLegacy
+        ? `LET $visible = (SELECT VALUE sourceId FROM ${binding} WHERE storeId = $sid AND (data.scopeId = $scope OR data.scopeId = $canonical)); LET $allBound = (SELECT VALUE sourceId FROM ${binding} WHERE storeId = $sid);`
+        : `LET $visible = (SELECT VALUE sourceId FROM ${binding} WHERE storeId = $sid AND (data.scopeId = $scope OR data.scopeId = $canonical));`;
+      const visibleClause = options.includeLegacy
+        ? `AND (sourceId IN $visible OR sourceId NOT IN $allBound)`
+        : `AND sourceId IN $visible`;
+      const records: MemoryRecord[] = [];
+      for (let i = 0; i < ids.length; i += SNAPSHOT_PAGE_SIZE) {
+        const chunk = ids.slice(i, i + SNAPSHOT_PAGE_SIZE);
+        const sql =
+          `${prelude} ` +
+          `SELECT sourceId, data FROM ${memoryPhysicalTable("memory_trace")} ` +
+          `WHERE storeId = $sid AND sourceId IN $ids ${visibleClause} LIMIT ${chunk.length};`;
+        const results = await db.query(sql, { ...params, ids: chunk });
+        const rows = lastStatementResult(results);
+        if (!Array.isArray(rows)) continue;
+        for (const row of rows as Array<{ sourceId: string; data: Record<string, unknown> }>) {
+          records.push({
+            table: "memory_trace" as const,
+            id: String(row.sourceId),
+            data: row.data,
+          });
+        }
+      }
+      return records;
     } catch (error: unknown) {
       mapMemoryFailure("fetch-traces", error);
     }
   }
 
-  async findFactByText(text: string, source: string): Promise<string | null> {
+  /** 写路径去重（批量版）：一次回查 text∈$texts 的全部活跃 fact，替代逐条 findFactByText 的 N+1。
+   *  结果上界 = texts 数 × 2（容忍个别重复文本；调用方按 (text,source) 首个命中为准）。 */
+  async matchFactsByTexts(texts: readonly string[], source: string): Promise<Array<{ id: string; text: string; source: string }>> {
     try {
+      if (texts.length === 0) return [];
       const db = await this.#db();
       const sql =
-        `SELECT sourceId FROM ${memoryPhysicalTable("memory_trace")} ` +
-        `WHERE storeId = $sid AND data.kind = 'fact' AND data.text = $text AND data.source = $source AND data.supersededBy = NULL AND data.archivedAt = NULL LIMIT 1;`;
-      const [rows] = await db.query(sql, { sid: this.storeId, text, source });
-      const row = (rows as Array<{ sourceId: string }> | undefined)?.[0];
-      return row?.sourceId ?? null;
+        `SELECT sourceId, data.text, data.source FROM ${memoryPhysicalTable("memory_trace")} ` +
+        `WHERE storeId = $sid AND data.kind = 'fact' AND data.text IN $texts AND data.source = $source ` +
+        `AND data.supersededBy = NULL AND data.archivedAt = NULL LIMIT ${Math.min(texts.length * 2, 1000)};`;
+      const [rows] = await db.query(sql, { sid: this.storeId, texts: [...texts], source });
+      if (!Array.isArray(rows)) return [];
+      return rows.map((row) => {
+        const r = row as { sourceId: string; data: Record<string, unknown> };
+        return { id: String(r.sourceId), text: String(r.data["text"] ?? ""), source: String(r.data["source"] ?? source) };
+      });
     } catch (error: unknown) {
-      mapMemoryFailure("find-fact", error);
+      mapMemoryFailure("match-facts", error);
     }
   }
 
-  /** 取一条 binding（写路径匹配已存在 fact 时补证据，结果恒为 1 行）。 */
-  async getBinding(sourceId: string): Promise<Record<string, unknown> | null> {
+  /** 批量取 binding（写路径补证据用；ids 数为上界）。 */
+  async getBindings(ids: readonly string[]): Promise<Map<string, Record<string, unknown>>> {
     try {
+      if (ids.length === 0) return new Map();
       const db = await this.#db();
-      const sql = `SELECT sourceId, data FROM ${memoryPhysicalTable("memory_binding")} WHERE storeId = $sid AND sourceId = $id LIMIT 1;`;
-      const [rows] = await db.query(sql, { sid: this.storeId, id: sourceId });
-      const row = (rows as Array<{ data: Record<string, unknown> }> | undefined)?.[0];
-      return row?.data ?? null;
+      const sql = `SELECT sourceId, data FROM ${memoryPhysicalTable("memory_binding")} WHERE storeId = $sid AND sourceId IN $ids LIMIT ${ids.length};`;
+      const [rows] = await db.query(sql, { sid: this.storeId, ids: [...ids] });
+      const out = new Map<string, Record<string, unknown>>();
+      if (!Array.isArray(rows)) return out;
+      for (const row of rows as Array<{ sourceId: string; data: Record<string, unknown> }>) {
+        out.set(String(row.sourceId), row.data);
+      }
+      return out;
     } catch (error: unknown) {
-      mapMemoryFailure("get-binding", error);
+      mapMemoryFailure("get-bindings", error);
+    }
+  }
+
+  /** 遗忘归档（集合 UPDATE 单字段）：不取整条记录、不回写向量。
+   *  官方多语句脚本：UPDATE 批量置 archivedAt + owner revision 递增。 */
+  async archiveTraces(ids: readonly string[], stamp: number, expectedRevision: number): Promise<number> {
+    try {
+      if (ids.length === 0) return expectedRevision;
+      const db = await this.#db();
+      const statements: string[] = [];
+      const params: Record<string, unknown> = { sid: this.storeId, stamp };
+      for (let i = 0; i < ids.length; i += BULK_BATCH) {
+        const key = `ids${Math.floor(i / BULK_BATCH)}`;
+        statements.push(`UPDATE ${memoryPhysicalTable("memory_trace")} SET data.archivedAt = $stamp WHERE storeId = $sid AND sourceId IN $${key};`);
+        params[key] = ids.slice(i, i + BULK_BATCH);
+      }
+      statements.push(`UPSERT ${MEMORY_PREFIX}owner CONTENT { storeId: $sid, data: { revision: $rev } } WHERE storeId = $sid;`);
+      params["rev"] = expectedRevision + 1;
+      await db.query(statements.join("\n"), params);
+      return expectedRevision + 1;
+    } catch (error: unknown) {
+      mapMemoryFailure("archive", error);
     }
   }
 
