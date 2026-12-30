@@ -44,6 +44,33 @@ const BULK_BATCH_BYTES = 4 * 1024 * 1024;
 /** 快照加载分页大小（官方 keyset 分页：ORDER BY sourceId + 游标，防整表一次拉取）。 */
 const SNAPSHOT_PAGE_SIZE = 500;
 
+/** 数据库操作的有界等待上限（超时即失败给调用方，绝不无限挂起）。 */
+const DB_READ_TIMEOUT_MS = 20_000;
+const DB_WRITE_TIMEOUT_MS = 90_000;
+const DB_TOOL_TIMEOUT_MS = 120_000;
+
+/**
+ * 有界等待：操作在超时内没返回就立刻给调用方一个带类型的 timeout 错误。
+ * ★ 只"限时不中止"：官方 requestTimeout 会 abort 查询并顺带掐断 WebSocket
+ *   （历史事故），这里不碰底层请求——超时后若查询后来完成，其结果被丢弃，
+ *   连接保持健康，SDK 照常重连/续期。调用方据此降级，服务整体不受影响。
+ */
+async function bounded<T>(stage: string, timeoutMs: number, run: () => Promise<T>): Promise<T> {
+  let timer: NodeJS.Timeout | null = null;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      logWarn("memory/SurrealDB/timeout", `${stage} 超过 ${timeoutMs}ms 未完成，按失败处理（底层请求未被中止）`);
+      reject(new SurrealMemoryError("timeout", `SurrealDB memory ${stage} timed out after ${timeoutMs}ms.`));
+    }, timeoutMs);
+    timer.unref?.();
+  });
+  try {
+    return await Promise.race([run(), timeout]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 export class SurrealMemoryError extends Error {
   readonly code: SurrealMemoryErrorCode;
   constructor(code: SurrealMemoryErrorCode, message: string, cause?: unknown) {
@@ -263,6 +290,7 @@ export class SurrealMemoryRepository implements MemoryRepository {
   }
 
   async load(): Promise<MemorySnapshot> {
+    return bounded("load", DB_TOOL_TIMEOUT_MS, async () => {
     try {
       const db = await this.#db();
       return await loadSnapshot(db, this.storeId);
@@ -270,9 +298,11 @@ export class SurrealMemoryRepository implements MemoryRepository {
     catch (error: unknown) {
       mapMemoryFailure("load", error);
     }
+    });
   }
 
   async getRevision(): Promise<number> {
+    return bounded("revision", DB_READ_TIMEOUT_MS, async () => {
     try {
       const db = await this.#db();
       return await readRevision(db, this.storeId);
@@ -280,9 +310,11 @@ export class SurrealMemoryRepository implements MemoryRepository {
     catch (error: unknown) {
       mapMemoryFailure("revision", error);
     }
+    });
   }
 
   async search(input: MemorySearchInput): Promise<MemorySearchHit[]> {
+    return bounded("search", DB_READ_TIMEOUT_MS, async () => {
     const limit = Math.max(1, Math.min(500, Math.floor(input.limit)));
     const params: Record<string, unknown> = {
       sid: this.storeId,
@@ -344,10 +376,12 @@ export class SurrealMemoryRepository implements MemoryRepository {
     } catch (error: unknown) {
       mapMemoryFailure("search", error);
     }
+    });
   }
 
   /** HNSW KNN over raw chat-message memories, used by the recall tool. */
   async searchMessages(input: MemoryMessageSearchInput): Promise<MemorySearchHit[]> {
+    return bounded("search-messages", DB_READ_TIMEOUT_MS, async () => {
     const limit = Math.max(1, Math.min(500, Math.floor(input.limit)));
     const params: Record<string, unknown> = {
       sid: this.storeId,
@@ -394,6 +428,7 @@ export class SurrealMemoryRepository implements MemoryRepository {
     } catch (error: unknown) {
       mapMemoryFailure("search-messages", error);
     }
+    });
   }
 
   /**
@@ -402,6 +437,7 @@ export class SurrealMemoryRepository implements MemoryRepository {
    * ★ ids 超过 500 时按 500 分块查询拼接——此前 LIMIT 500 会静默截断多余命中
    *   （联想扩散候选可达 1000，丢一半）；绑定集合 LET 预计算一次/块（替代旧的行内子查询）。 */
   async fetchTracesByIds(ids: readonly string[], options: { scopeId: string; includeLegacy: boolean }): Promise<MemoryRecord[]> {
+    return bounded("fetch-traces", DB_READ_TIMEOUT_MS, async () => {
     try {
       if (ids.length === 0) return [];
       const db = await this.#db();
@@ -439,11 +475,13 @@ export class SurrealMemoryRepository implements MemoryRepository {
     } catch (error: unknown) {
       mapMemoryFailure("fetch-traces", error);
     }
+    });
   }
 
   /** 写路径去重（批量版）：一次回查 text∈$texts 的全部活跃 fact，替代逐条 findFactByText 的 N+1。
    *  结果上界 = texts 数 × 2（容忍个别重复文本；调用方按 (text,source) 首个命中为准）。 */
   async matchFactsByTexts(texts: readonly string[], source: string): Promise<Array<{ id: string; text: string; source: string }>> {
+    return bounded("match-facts", DB_READ_TIMEOUT_MS, async () => {
     try {
       if (texts.length === 0) return [];
       const db = await this.#db();
@@ -460,10 +498,12 @@ export class SurrealMemoryRepository implements MemoryRepository {
     } catch (error: unknown) {
       mapMemoryFailure("match-facts", error);
     }
+    });
   }
 
   /** 批量取 binding（写路径补证据用；ids 数为上界）。 */
   async getBindings(ids: readonly string[]): Promise<Map<string, Record<string, unknown>>> {
+    return bounded("get-bindings", DB_READ_TIMEOUT_MS, async () => {
     try {
       if (ids.length === 0) return new Map();
       const db = await this.#db();
@@ -478,12 +518,14 @@ export class SurrealMemoryRepository implements MemoryRepository {
     } catch (error: unknown) {
       mapMemoryFailure("get-bindings", error);
     }
+    });
   }
 
   /** 遗忘归档（集合 UPDATE 单字段）：不取整条记录、不回写向量。
    *  官方多语句脚本：UPDATE 批量置 archivedAt，再 CAS 递增 owner revision
    *  （与 commit 同款乐观锁；UPDATE 幂等，冲突后重载重试安全）。 */
   async archiveTraces(ids: readonly string[], stamp: number, expectedRevision: number): Promise<number> {
+    return bounded("archive", DB_WRITE_TIMEOUT_MS, async () => {
     try {
       if (ids.length === 0) return expectedRevision;
       const db = await this.#db();
@@ -501,10 +543,12 @@ export class SurrealMemoryRepository implements MemoryRepository {
       if (error instanceof MemoryConflictError) throw error;
       mapMemoryFailure("archive", error);
     }
+    });
   }
 
   /** 图一跳：与给定 id 集相邻的 relation（双向），可见性按 scope/canonical 过滤。 */
   async relatedIds(ids: readonly string[], options: { scopeId: string; includeLegacy: boolean }): Promise<MemoryRelation[]> {
+    return bounded("related", DB_READ_TIMEOUT_MS, async () => {
     try {
       if (ids.length === 0) return [];
       const db = await this.#db();
@@ -519,10 +563,12 @@ export class SurrealMemoryRepository implements MemoryRepository {
     } catch (error: unknown) {
       mapMemoryFailure("related", error);
     }
+    });
   }
 
   /** 面板/行为层：按 importance 排序的 top 记忆（DB 端排序，LIMIT 有界）。 */
   async topFacts(options: { limit: number; sources: string[]; scopeId: string; includeLegacy: boolean }): Promise<MemoryRecord[]> {
+    return bounded("top-facts", DB_READ_TIMEOUT_MS, async () => {
     try {
       const db = await this.#db();
       const params: Record<string, unknown> = {
@@ -550,10 +596,12 @@ export class SurrealMemoryRepository implements MemoryRepository {
     } catch (error: unknown) {
       mapMemoryFailure("top-facts", error);
     }
+    });
   }
 
   /** fact 总数（状态面板用；DB 端 COUNT，不上传行）。 */
   async factCount(): Promise<number> {
+    return bounded("fact-count", DB_READ_TIMEOUT_MS, async () => {
     try {
       const db = await this.#db();
       const sql = `SELECT count() FROM ${memoryPhysicalTable("memory_trace")} WHERE storeId = $sid AND data.kind = 'fact' AND data.supersededBy = NULL AND data.archivedAt = NULL GROUP ALL;`;
@@ -562,10 +610,12 @@ export class SurrealMemoryRepository implements MemoryRepository {
     } catch (error: unknown) {
       mapMemoryFailure("fact-count", error);
     }
+    });
   }
 
   /** 遗忘候选（轻字段投影，结果以时间为界，不上传向量/全文）。 */
   async forgetCandidates(now: number, lookbackSec: number): Promise<Array<{ id: string; strength: number; stability: number; updatedAt: number; source: string }>> {
+    return bounded("forget-candidates", DB_READ_TIMEOUT_MS, async () => {
     try {
       const db = await this.#db();
       const sql =
@@ -588,10 +638,12 @@ export class SurrealMemoryRepository implements MemoryRepository {
     } catch (error: unknown) {
       mapMemoryFailure("forget-candidates", error);
     }
+    });
   }
 
   /** 向量写回（后台补算用）：只更新 embedding/embeddingModel 字段（官方脚本执行）。 */
   async writeEmbeddings(entries: Array<{ id: string; vector: number[]; model: string }>): Promise<void> {
+    return bounded("embed-backfill", DB_WRITE_TIMEOUT_MS, async () => {
     if (entries.length === 0) return;
     try {
       const db = await this.#db();
@@ -615,10 +667,12 @@ export class SurrealMemoryRepository implements MemoryRepository {
     } catch (error: unknown) {
       mapMemoryFailure("embed-backfill", error);
     }
+    });
   }
 
   /** 清空 owner 全部记录 + revision（运维用；逐表官方 DELETE）。 */
   async wipeAll(onProgress?: (step: string) => void): Promise<void> {
+    return bounded("wipe", DB_TOOL_TIMEOUT_MS, async () => {
     try {
       const db = await this.#db();
       const params = { sid: this.storeId };
@@ -631,9 +685,11 @@ export class SurrealMemoryRepository implements MemoryRepository {
     } catch (error: unknown) {
       mapMemoryFailure("wipe", error);
     }
+    });
   }
 
   async unembeddedBatch(limit: number): Promise<Array<{ id: string; text: string }>> {
+    return bounded("unembedded", DB_READ_TIMEOUT_MS, async () => {
     try {
       const db = await this.#db();
       const sql =
@@ -650,9 +706,11 @@ export class SurrealMemoryRepository implements MemoryRepository {
     } catch (error: unknown) {
       mapMemoryFailure("unembedded", error);
     }
+    });
   }
 
   async commit(input: MemoryCommit): Promise<number> {
+    return bounded("commit", DB_WRITE_TIMEOUT_MS, async () => {
     try {
       const db = await this.#db();
       return await commitBulkChanges(db, this.storeId, input);
@@ -660,10 +718,12 @@ export class SurrealMemoryRepository implements MemoryRepository {
       if (error instanceof MemoryConflictError) throw error;
       mapMemoryFailure("commit", error);
     }
+    });
   }
 
   /** 批量写入：官方 SurrealQL 多语句脚本（SDK 无 bulk API，逐条调用要几十分钟）。 */
   async commitBulk(input: MemoryCommit): Promise<number> {
+    return bounded("commitBulk", DB_WRITE_TIMEOUT_MS, async () => {
     try {
       const db = await this.#db();
       return await commitBulkChanges(db, this.storeId, input);
@@ -671,6 +731,7 @@ export class SurrealMemoryRepository implements MemoryRepository {
       if (error instanceof MemoryConflictError) throw error;
       mapMemoryFailure("commitBulk", error);
     }
+    });
   }
 }
 

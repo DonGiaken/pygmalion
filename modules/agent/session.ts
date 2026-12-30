@@ -995,7 +995,11 @@ export class Session {
       ...(plan.createdTo === undefined ? {} : { createdTo: plan.createdTo }),
     };
     const options = { ...baseOptions, sources: plan.sources };
-    if (plan.sources.length > 0) await this.memory.prepareRetrieval(memoryQuery, options);
+    try {
+      if (plan.sources.length > 0) await this.memory.prepareRetrieval(memoryQuery, options);
+    } catch (error) {
+      logWarn("session/activation-retrieval", error);
+    }
     const memoryLimit = plan.createdFrom !== undefined || plan.createdTo !== undefined
       ? TIME_RANGE_MEMORY_LIMIT : 12;
     // 测试替身可能没有远程召回方法：有就用（数据库下推），没有回退同步本地检索。
@@ -1374,9 +1378,13 @@ export class Session {
       const cue = offeredThoughts.join("\n") || (lastUser ? messageText(lastUser) : "");
       // 主动搭话同样走 HNSW 主检索；缺了这一句会在 buildContextPrompt 里
       // 抛 "No database retrieval prepared"，且只在定时主动搭话时出现。
-      await this.memory.prepareRetrieval(cue, {
-        scopeId, includeLegacy: this.includeLegacyMemory, sources: ["user", "inference", "browse"],
-      });
+      try {
+        await this.memory.prepareRetrieval(cue, {
+          scopeId, includeLegacy: this.includeLegacyMemory, sources: ["user", "inference", "browse"],
+        });
+      } catch (error) {
+        logWarn("session/reach-retrieval", error);
+      }
       const promptContext = {
         persona: this.persona,
         personaId: this.personaId,
@@ -1650,16 +1658,22 @@ export class Session {
           case "recall": {
             const query = String(payload["query"] ?? "");
             this.onRecall?.(query);
-            const recalled = await runRecall(
-              this.memory,
-              this.memoryScopeId,
-              query,
-              this.participantNames,
-              this.clock(),
-              recallBeforeAt,
-              this.llm,
-              this.planningHistory(),
-            );
+            let recalled: Awaited<ReturnType<typeof runRecall>>;
+            try {
+              recalled = await runRecall(
+                this.memory,
+                this.memoryScopeId,
+                query,
+                this.participantNames,
+                this.clock(),
+                recallBeforeAt,
+                this.llm,
+                this.planningHistory(),
+              );
+            } catch (error) {
+              logError("session/recall-tool", error);
+              recalled = { hits: [], text: "（记忆检索暂时不可用，这次先凭印象回答。）", vague: false };
+            }
             text = recalled.text;
             traceEvent("recall-tool", {
               query,
@@ -1700,9 +1714,14 @@ export class Session {
 
   private async respondTurn(userText: string, options: RespondOptions): Promise<string[]> {
     this.lastTurnSilent = false;
+    // ★ flush 失败必须显式失败：它代表后台记忆写没落地（测试契约：拒绝而非静默）。
     await this.flush();
     // 同一像的其它会话可能已写入；原文写回与行为取材前先刷新，不能等到构建 prompt 才刷新。
-    await this.memory.refresh();
+    try {
+      await this.memory.refresh();
+    } catch (error) {
+      logWarn("session/refresh", error);
+    }
     await this.workingMemory.refresh();
 
     const modelText = options.modelText ?? userText;
@@ -1729,11 +1748,17 @@ export class Session {
     const scopeId = writeContext.evidence.scopeId;
     // Persist every arrival before shortcuts, silence, or reply generation. extractInput
     // affects image processing only; the durable raw message is never filtered by it.
+    // ★ 原文落盘 + 激活提交是权威写路径：失败必须让本轮显式失败（可见、可重试），
+    //   不能静默降级成"回复了但没记住"；健壮性由有界等待保证（失败在 20~90s 内显形）。
     await this.rememberInput(memoryInput);
     // Web image messages are ingested with only an upload path; once vision has
     // produced the caption, use that caption as the cue for related-memory activation.
     if (images.length > 0 && memoryInput.text !== userText) {
-      await this.retrieveAndActivateForMessage({ ...memoryInput, text: userText });
+      try {
+        await this.retrieveAndActivateForMessage({ ...memoryInput, text: userText });
+      } catch (error) {
+        logWarn("session/activate-image", error);
+      }
     }
 
     // ★ 纯时间问题：代码直接答，不走模型。
@@ -1832,9 +1857,13 @@ export class Session {
       ...(plan.createdTo === undefined ? {} : { createdTo: plan.createdTo }),
     };
     const retrievalOptions = { ...retrievalBase, sources: plan.sources };
-    if (plan.sources.length > 0) await this.memory.prepareRetrieval(memoryQuery, retrievalOptions);
     const topicQuery = activeTopicQuery(this.chatState);
-    if (topicQuery && plan.sources.length > 0) await this.memory.prepareRetrieval(topicQuery, retrievalOptions);
+    try {
+      if (plan.sources.length > 0) await this.memory.prepareRetrieval(memoryQuery, retrievalOptions);
+      if (topicQuery && plan.sources.length > 0) await this.memory.prepareRetrieval(topicQuery, retrievalOptions);
+    } catch (error) {
+      logWarn("session/prompt-retrieval", error);
+    }
 
     // ★ 远程模式：召回全部下推数据库，这里异步算好注入 buildContextPrompt（保持其同步纯函数形态）。
     let precomputed: {
