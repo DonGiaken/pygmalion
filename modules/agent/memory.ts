@@ -529,13 +529,34 @@ export class MemoryStore {
         revision = await this.repository.commit({ expectedRevision: this.revision, operationId: randomUUID(), changes });
       } catch (error) {
         if (error instanceof MemoryConflictError) {
-          try { await this.reload(); } catch (error) { logError("memory/conflict-reload", error); this.writeBlocked = true; }
+          // ★ 远程乐观锁冲突：重载最新快照后自动重试一次（与内存仓库
+          //   "reload before retrying" 同款语义；数据语句按 (storeId, sourceId)
+          //   幂等，重放安全）。并发写者（多联系人会话/后台任务）由此自愈，
+          //   不再依赖上层重试风暴；重试仍冲突则保持原行为向上抛。
+          //   非远程（测试替身）沿用旧路径：由上层重新执行整个 mutation。
+          if (!this.isRemote) {
+            try { await this.reload(); } catch (reloadError) { logError("memory/conflict-reload", reloadError); this.writeBlocked = true; }
+            throw error;
+          }
+          try {
+            await this.reload();
+            revision = await this.repository.commit({ expectedRevision: this.revision, operationId: randomUUID(), changes });
+          } catch (retryError) {
+            if (retryError instanceof MemoryConflictError) {
+              logWarn("memory/conflict-retry", retryError);
+            } else {
+              // Transport rejection may mean a committed transaction with a lost ACK.
+              // No blind retry: writes stay blocked until the caller refreshes/reconciles.
+              this.writeBlocked = true;
+            }
+            throw error;
+          }
         } else {
           // Transport rejection may mean a committed transaction with a lost ACK. No blind retry:
           // writes stay blocked until the caller explicitly refreshes/reconciles.
           this.writeBlocked = true;
+          throw error;
         }
-        throw error;
       }
       this.rows = draft.rows;
       this.rowById = new Map(draft.rows.map((row) => [row.id, row]));
@@ -2079,8 +2100,15 @@ export class MemoryStore {
         if (effective < 0.02) toArchive.push(c.id);
       }
       if (toArchive.length === 0) return 0;
-      const revision = await this.repository.getRevision?.() ?? 0;
-      await repo.archiveTraces(toArchive, stamp, revision);
+      let revision = await this.repository.getRevision?.() ?? 0;
+      try {
+        await repo.archiveTraces(toArchive, stamp, revision);
+      } catch (error) {
+        // 冲突（与并发写者撞车）：重载 revision 后重试一次；UPDATE 单字段幂等，重放安全。
+        if (!(error instanceof MemoryConflictError)) throw error;
+        revision = await this.repository.getRevision?.() ?? 0;
+        await repo.archiveTraces(toArchive, stamp, revision);
+      }
       return toArchive.length;
     }
     // 每次只归档一小批：历史上全量聊天重建后可能有大量旧消息同时过期，

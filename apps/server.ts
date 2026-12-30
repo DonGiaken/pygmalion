@@ -1669,7 +1669,12 @@ const lastUserTypingAtByContact = new Map<string, number>();
  *   现在存下来给轮询取走，同时打 stderr。
  */
 function reportProblem(message: string): void {
-  lastProblem = { message, at: Date.now() };
+  // 相同错误 60 秒内只对外报告一次（底层明细在 errors.log 仍逐条记录，不留痕）；
+  // lastProblem 时间仍刷新，状态面板的"最近问题"保持准确。
+  const now = Date.now();
+  const duplicate = lastProblem !== null && lastProblem.message === message && now - lastProblem.at < 60_000;
+  lastProblem = { message, at: now };
+  if (duplicate) return;
   console.error(`[pygmalion] 出错：${message}`);
   logError("server/problem", new Error(message));
 }
