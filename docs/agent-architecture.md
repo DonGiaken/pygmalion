@@ -150,5 +150,21 @@ messages = [
   按像分开（A 像开了语音、B 像没开，切到 B 就显示关）。
 - 切会话时统一刷新：历史（先清屏）、状态、背景头像、语音状态。
 
+### 没有"全局当前像"（2026-12-30 用户定稿）
+
+- **系统里不存在"当前像"这个概念**：谁和谁在聊由**那条会话自己**决定
+  （`conv` 的成员 / `?avatar=` 参数）。服务端不再有可变的 `currentAvatar`
+  单例，也不再写 `avatar_meta.current_avatar` 标记。
+- 请求级解析 `avatarIdFromRequest(url, conv?, explicit?)`：
+  `?avatar=` / body.avatarId → `?conv=` 会话的像 → 都没有返回 null。
+  `/api/state`、`/api/voice/*`、`/api/history`、`/api/since`、`/api/avatars`、
+  `/api/avatars/chat-avatar`、`/api/recall-image`、`/api/find-similar`、
+  `/api/personas/*` 全部走它；设置页进入时带 `?avatar=<像id>`。
+- 剩余的后台任务（主动搭话 / 浏览 / 遗忘维护 / QQ 通道）用一个
+  **后台任务默认像** `defaultTaskTarget`（只在显式 set 像/人格或新建像时更新），
+  它不被任何请求读取，只被这些没有请求上下文的定时任务使用。
+- 设置仍然**绑像**（不改）：背景头像 `chat_avatar:<像id>`、语音开关
+  `voice_enabled:<像id>`、音色绑定 `persona_voices`。
+
 
 

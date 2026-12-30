@@ -596,7 +596,10 @@
   }
 
   async function loadAvatars() {
-    const d = await api("api/avatars");
+    // ★ 设置页只管理"当前项"的那个像：查询与改动都带 avatar=<像id>，
+    //   不再有"全局当前像"可依赖。
+    const q = targetAvatarId ? "?avatar=" + encodeURIComponent(targetAvatarId) : "";
+    const d = await api("api/avatars" + q);
     state.avatars = d;
     state.personaId = d.current?.personaId ?? state.personaId;
     renderPersonaPanel(d);
@@ -638,7 +641,7 @@
       const d = await api("api/avatars/chat-avatar", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ dataUrl, name: file.name }),
+        body: JSON.stringify({ dataUrl, name: file.name, ...(targetAvatarId ? { avatarId: targetAvatarId } : {}) }),
       });
       $("caFile").value = "";
       renderChatAvatar(d.chatAvatar ?? null);
@@ -654,7 +657,7 @@
       await api("api/avatars/chat-avatar", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ clear: true }),
+        body: JSON.stringify({ clear: true, ...(targetAvatarId ? { avatarId: targetAvatarId } : {}) }),
       });
       renderChatAvatar(null);
       setMsg("avatarMsg", "头像已去掉。");

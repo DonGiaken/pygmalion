@@ -38,6 +38,7 @@ import {
   countWebAccounts,
   ensureGuestContact,
   findGroupConversation,
+  ensureHostContact,
   getContact,
   getWebAccountByContact,
   getWebAccountById,
@@ -88,9 +89,8 @@ import {
   deleteVoice,
   getAvatar,
   listAvatars,
-  resolveCurrentAvatar,
+  resolveDefaultAvatar,
   setAvatarCurrent,
-  setCurrentAvatarId,
   createVoice,
   getPersonaVoiceId,
   getVoice,
@@ -303,9 +303,23 @@ const llm = readLlmConfig();
 
 // ★ 像（Avatar）= 记忆容器 + 人格选择。
 //   一个像一份连贯记忆（记忆目录 = personas/<像id>/memory，像 id 即
-//   记忆宿主人格的 id，老数据零迁移）；像下挂多个人格，切换人格只换
-//   "她是谁"，记忆/状态/聊天记录都留在像里。不同像之间完全分开。
-const currentAvatar = resolveCurrentAvatar(RESOLVED_PERSONA);
+//   记忆宿主人格的 id）；像下挂多个人格，切换人格只换"她是谁"，
+//   记忆/状态/聊天记录都留在像里。不同像之间完全分开。
+//
+// ★★ 系统**没有"全局当前像"**（2026-12-29 用户定稿）：
+//    谁和谁在聊，由那条会话自己决定（`conv` 的成员 / `?avatar=` 参数）。
+//    这里的 `fallbackAvatar` 只是"调用方什么也没指定时的兜底"，
+//    在进程启动时解析一次、**运行期不再改变**（不再有 switch 去改它）。
+const fallbackAvatar = resolveDefaultAvatar(RESOLVED_PERSONA);
+
+/** 后台任务（主动搭话 / 浏览 / 遗忘维护 / QQ 通道）用的默认像。
+ *  ★ 这不是"全局当前像"：**请求一律按 conv / avatarId 解析**，
+ *    只有没有请求上下文的后台任务才用它。对象不变、字段可变，避免 TDZ。 */
+const defaultTaskTarget = {
+  avatarId: fallbackAvatar.id as string,
+  personaId: fallbackAvatar.currentPersona as string,
+  name: fallbackAvatar.name as string,
+};
 const sessions = new Map<string, Session>();
 // 已排队请求仍可能持有被替换的 Session；关机也必须等它们的后台写回。
 const allSessions = new Set<Session>();
@@ -336,6 +350,44 @@ function convIdFor(avatarId: string): string {
 
 /** 组装某个会话的界面视图（标题可由调用方指定，直聊用像名）。 */
 
+
+
+/**
+ * 请求级的"这条请求对应哪个像" —— **不落任何全局状态**。
+ *
+ * 解析顺序：
+ *   1. `?avatar=` / body.avatarId 显式指定（设置页就是这样带的）；
+ *   2. `?conv=` / body.conv 的会话成员（直聊 = 会话对面的像）；群聊没有单一像 →
+ *      返回 null，调用方按需要处理；
+ *   3. 都没有 → null（调用方决定是报错还是走后台任务的默认像）。
+ */
+function avatarIdFromRequest(
+  url: URL,
+  conv?: string | null,
+  explicit?: string | null,
+): string | null {
+  const explicitId = (explicit ?? url.searchParams.get("avatar") ?? "").trim();
+  if (explicitId) return explicitId;
+  const convId = (conv ?? url.searchParams.get("conv") ?? "").trim();
+  if (convId && convId !== "mirror") {
+    return avatarIdForConversation(convId);
+  }
+  return null;
+}
+
+/** 同上，但给"必须有值"的接口用：解析不到就落到后台任务默认像（并记日志）。 */
+function avatarFromRequest(
+  url: URL,
+  conv?: string | null,
+  explicit?: string | null,
+): AvatarRecord {
+  const id = avatarIdFromRequest(url, conv, explicit);
+  const found = id ? getAvatar(id) : null;
+  if (found) return found;
+  if (id) logWarn("server/avatar", new Error(`请求里的像不存在：${id}`));
+  const fallback = getAvatar(defaultTaskTarget.avatarId) ?? fallbackAvatar;
+  return fallback;
+}
 
 /** 直聊会话对应的像（用于按会话收发，不依赖全局"当前像"）。 */
 function directTargetForConversation(
@@ -776,8 +828,11 @@ async function respondAsQq(
 
 async function handleQqIncoming(incoming: QqIncoming): Promise<string[]> {
   const contact = ensureQqContact(incoming);
-  const avatarId = currentAvatar.id;
-  const personaId = currentAvatar.currentPersona;
+  // ★ QQ 通道不按会话选像：固定用"后台任务的默认像"（最近一次显式设为默认的像），
+  //   不读任何"全局当前像"（那个概念已删除）。
+  const qqAvatar = getAvatar(defaultTaskTarget.avatarId) ?? fallbackAvatar;
+  const avatarId = qqAvatar.id;
+  const personaId = qqAvatar.currentPersona;
 
   if (incoming.kind === "private") {
     return enqueueTurnResult(async () => {
@@ -840,8 +895,26 @@ async function handleQqIncoming(incoming: QqIncoming): Promise<string[]> {
   }, contact.id);
 }
 
+/** 启动保证：host 联系人存在（新部署没跑过 create-host 时，sessionFor 会因
+ *  找不到联系人而抛；保证一次后 session 初始化可以正常进行）。 */
+{
+  const existingHost = getContact(HOST_CONTACT_ID) ?? getContact("host");
+  if (!existingHost) {
+    try {
+      ensureHostContact({
+        participantId: chUser.id,
+        displayName: "你",
+      });
+      // host 建好后，chat.ts 的 HOST_CONTACT_ID 常量若当时求值成了 "host" 也能对上
+      console.log("[pygmalion] 启动时建了 host 联系人（首次部署）");
+    } catch (error) {
+      logError("server/host-contact", error);
+    }
+  }
+}
+
 /** 当前在用的 Session（换人格/换像时整体替换；记忆目录不变则记忆连贯） */
-let session = sessionFor(currentAvatar.currentPersona, currentAvatar.id);
+let session = sessionFor(defaultTaskTarget.personaId, defaultTaskTarget.avatarId);
 try {
   await session.ready();
 } catch (error) {
@@ -966,11 +1039,11 @@ function swapSessionTo(avatarId: string, personaId: string, avatarName: string):
     // ★ 聊天模块纪律：切换窗口不初始化会话——不加载工作记忆、不碰 SurrealDB。
     //   会话首次真正需要（第一条消息触发 ready()）时才做全部初始化。
     sessions.set(`${avatarId}:${personaId}:${HOST_CONTACT_ID}`, next);
-    currentAvatar.id = avatarId;
-    currentAvatar.name = avatarName;
-    currentAvatar.currentPersona = personaId;
-    currentAvatar.personas.length = 0;
-    currentAvatar.personas.push(...(getAvatar(avatarId)?.personas ?? [personaId]));
+    // ★ 没有"全局当前像"：这里只更新 **后台任务用的默认会话**（主动搭话 /
+    //   浏览 / 遗忘维护），不改变任何请求解析——请求永远按 conv/avatarId 解析。
+    defaultTaskTarget.avatarId = avatarId;
+    defaultTaskTarget.personaId = personaId;
+    defaultTaskTarget.name = avatarName;
     session = next;
     scheduleForgetting();
   }, HOST_CONTACT_ID);
@@ -1154,9 +1227,9 @@ async function handleSend(req: IncomingMessage, res: ServerResponse): Promise<vo
     text = String(body.text ?? "").trim();
     mode = String(body.mode ?? "virgo");
     const pid = typeof body.persona === "string" ? body.persona.trim() : "";
-    // ★ 不带 persona 时默认当前像的当前人格（不是旧单人格时代的默认 virgo）——
-    //   否则会把 virgo 硬挂到别的像上，触发「人格专属于像」拒绝。
-    persona = pid.length > 0 && pid.length <= 64 ? pid : currentAvatar.currentPersona;
+    // ★ 不带 persona 时**先不定**：等 conv 解析出这条会话的像，再取那个像的
+    //   当前人格（没有"全局当前像"可参考）。"" 表示"未指定"。
+    persona = pid.length > 0 && pid.length <= 64 ? pid : "\u0000";
     const cid = typeof body.clientId === "string" ? body.clientId.trim() : "";
     clientId = cid.length > 0 && cid.length <= 64 ? cid : null;
     const convRaw = typeof body.conv === "string" ? body.conv.trim() : "";
@@ -1237,10 +1310,11 @@ async function handleSend(req: IncomingMessage, res: ServerResponse): Promise<vo
     return;
   }
 
-  // ── 指定会话：群聊 / 直聊都按会话收发，不再依赖全局「当前像」 ──
-  let turnAvatarId = currentAvatar.id;
-  let turnPersonaId = persona;
-  let turnConversationId = conversationIdFor(currentAvatar.id, identity.contactId);
+  // ── 指定会话：群聊 / 直聊都按会话收发，不依赖全局「当前像」 ──
+  //   ★ 没有 conv 的旧式请求才落到兜底像（defaultTaskTarget）。
+  let turnAvatarId = defaultTaskTarget.avatarId;
+  let turnPersonaId = persona === "\u0000" ? "" : persona;
+  let turnConversationId = conversationIdFor(turnAvatarId, identity.contactId);
   if (conv) {
     const conversation = chatlog.listConversations().find((c) => c.id === conv);
     if (!conversation) {
@@ -1282,14 +1356,18 @@ async function handleSend(req: IncomingMessage, res: ServerResponse): Promise<vo
       return;
     }
     turnAvatarId = target.avatarId;
-    turnPersonaId = target.personaId;
+    turnPersonaId = turnPersonaId || target.personaId;
     turnConversationId = conversation.id;
+  }
+  // 没指定人格（或旧式请求）：用这个像的当前人格
+  if (!turnPersonaId) {
+    turnPersonaId = getAvatar(turnAvatarId)?.currentPersona ?? PERSONA_ID;
   }
 
   // ── 指定人格：注册表里有才算数，否则 400（人格是数据，不接受猜 id） ──
   if (!conv) {
-    // guest 不能通过请求参数切换人格；host 仍可按原逻辑在已挂人格内切换。
-    if (identity.role !== "host") turnPersonaId = currentAvatar.currentPersona;
+    // guest 不能通过请求参数切换人格；host 可在已挂人格内选。
+    if (identity.role !== "host") turnPersonaId = getAvatar(turnAvatarId)?.currentPersona ?? turnPersonaId;
     const personaRec = getPersonaRecord(turnPersonaId) ?? syncPersonaFromDisk(turnPersonaId);
     if (!personaRec) {
       json(res, 400, { error: `没有这个人格：${turnPersonaId}（可先 pnpm new-persona ${turnPersonaId}）` });
@@ -1297,9 +1375,9 @@ async function handleSend(req: IncomingMessage, res: ServerResponse): Promise<vo
     }
     // ★ 像内切换人格：host 可以把已存在的人格挂到当前像下；guest 只能跟随当前人格。
     //   人格专属于像：挂在别的像上 → 409（plan-avatar-chat.md §1.5-4）。
-    if (identity.role === "host" && !currentAvatar.personas.includes(turnPersonaId)) {
+    if (identity.role === "host" && !(getAvatar(turnAvatarId)?.personas ?? []).includes(turnPersonaId)) {
       try {
-        addPersonaToAvatar(currentAvatar.id, turnPersonaId);
+        addPersonaToAvatar(turnAvatarId, turnPersonaId);
       } catch (error) {
         json(res, 409, { error: (error as Error).message });
         return;
@@ -2107,8 +2185,9 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     const recallAvatarId =
       (recallMessage ? avatarIdForConversation(recallMessage.conversationId) : null)
       ?? (recallMessage ? avatarIdForBotChatParticipant(recallMessage.senderId) : null)
-      ?? currentAvatar.id;
-    const recallAvatar = getAvatar(recallAvatarId) ?? currentAvatar;
+      ?? avatarIdFromRequest(url)
+      ?? defaultTaskTarget.avatarId;
+    const recallAvatar = getAvatar(recallAvatarId) ?? avatarFromRequest(url);
     const recallSession = sessionFor(recallAvatar.currentPersona, recallAvatar.id);
     const recallMemory = recallSession.memory;
     const recallOptions = {
@@ -2185,9 +2264,8 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
   if (req.method === "POST" && url.pathname === "/api/find-similar") {
     // ★ 按会话解析像（不依赖全局"当前像"）：搜索范围属于这条会话的像。
     const searchConvParam = (url.searchParams.get("conv") ?? "").trim();
-    const searchAvatarId =
-      (searchConvParam ? avatarIdForConversation(searchConvParam) : null) ?? currentAvatar.id;
-    const searchAvatar = getAvatar(searchAvatarId) ?? currentAvatar;
+    const searchAvatar = avatarFromRequest(url, searchConvParam);
+    const searchAvatarId = searchAvatar.id;
     const searchSession = sessionFor(searchAvatar.currentPersona, searchAvatar.id);
     const searchMemory = searchSession.memory;
     const searchConversationId = searchConvParam || convIdFor(searchAvatar.id);
@@ -2275,7 +2353,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     //   这是两件事，不要混。
     //   conv=mirror 取镜子的会话；conv=<会话id> 取本人是成员的任意会话
     //   （群聊 / 直聊）；不带 conv 时取当前像的直聊。
-    const target = resolveReadConversation(url, currentIdentity(), currentAvatar.id);
+    const target = resolveReadConversation(url, currentIdentity(), avatarIdFromRequest(url) ?? "");
     if (!target.ok) {
       json(res, target.status, { error: target.error });
       return;
@@ -2300,7 +2378,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     //   本地正常、公网一个字节都不流（实测）。轮询任何代理都能过。
     //   ★ 游标优先用 afterSeq（写入序，严格单调，同毫秒也不漏不重）；
     //   after 是旧客户端的回退。
-    const target = resolveReadConversation(url, currentIdentity(), currentAvatar.id);
+    const target = resolveReadConversation(url, currentIdentity(), avatarIdFromRequest(url) ?? "");
     if (!target.ok) {
       json(res, target.status, { error: target.error });
       return;
@@ -2317,8 +2395,9 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     } else if (target.mirror) {
       typing = sendingContacts.has(currentContactId());
     } else {
+      const t = avatarFromRequest(url);
       typing = sendingContacts.has(currentContactId()) ||
-        sessionFor(currentAvatar.currentPersona, currentAvatar.id).isBusy ||
+        sessionFor(t.currentPersona, t.id).isBusy ||
         (queuedTurnsByContact.get(currentContactId()) ?? 0) > 0;
     }
 
@@ -2334,13 +2413,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
   if (req.method === "GET" && url.pathname === "/api/state") {
     // ★ 聊天软件与像业务独立：?conv=<会话id> 时，状态属于**那条会话的像**
     //   （按会话成员解析），不跟全局「当前像」走；带 ?persona= 仍可显式指定。
-    const convStateParam = (url.searchParams.get("conv") ?? "").trim();
-    let stateAvatarId = currentAvatar.id;
-    if (convStateParam && convStateParam !== "mirror") {
-      const convAvatar = avatarIdForConversation(convStateParam);
-      if (convAvatar) stateAvatarId = convAvatar;
-    }
-    const stateAvatar = getAvatar(stateAvatarId) ?? currentAvatar;
+    const stateAvatar = avatarFromRequest(url);
     // ?persona= 指定人格（默认这个像的当前人格）—— 每个人格的状态各自独立
     const pid = url.searchParams.get("persona") ?? stateAvatar.currentPersona;
     const s = sessionFor(pid, stateAvatar.id);
@@ -2380,7 +2453,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
   // ── 语音：音色库、音色设计/克隆、试听、音色绑定 ──
   if (req.method === "GET" && url.pathname === "/api/voices") {
     if (!requireHost(res)) return;
-    const personaId = currentAvatar.currentPersona;
+    const personaId = avatarFromRequest(url).currentPersona;
     const model = defaultVoiceModel();
     json(res, 200, {
       voices: listVoices().map(publicVoice),
@@ -2396,9 +2469,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
   if (req.method === "GET" && url.pathname === "/api/voice/current") {
     // ★ 按会话的像解析（?conv=<会话id>）；不带 conv 才用全局当前像。
     //   语音开关也是每个像一份（存后端），前端刷新/轮询读回。
-    const convVoiceParam = (url.searchParams.get("conv") ?? "").trim();
-    const voiceAvatarId = (convVoiceParam ? avatarIdForConversation(convVoiceParam) : null) ?? currentAvatar.id;
-    const voiceAvatar = getAvatar(voiceAvatarId) ?? currentAvatar;
+    const voiceAvatar = avatarFromRequest(url);
     const personaId = voiceAvatar.currentPersona;
     const voiceId = getPersonaVoiceId(personaId);
     const voice = voiceId ? getVoice(voiceId) : null;
@@ -2420,8 +2491,9 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     const body = await readJsonBody(req, res);
     if (!body) return;
     const convEnabledParam = typeof body["conv"] === "string" ? body["conv"].trim() : "";
+    const explicitEnabledId = typeof body["avatarId"] === "string" ? body["avatarId"].trim() : "";
     const enabledAvatarId =
-      (convEnabledParam ? avatarIdForConversation(convEnabledParam) : null) ?? currentAvatar.id;
+      avatarIdFromRequest(url, convEnabledParam, explicitEnabledId) ?? defaultTaskTarget.avatarId;
     if (!getAvatar(enabledAvatarId)) {
       json(res, 404, { error: `没有这个像：${enabledAvatarId}` });
       return;
@@ -2663,7 +2735,9 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     if (!requireHost(res)) return;
     const body = await readJsonBody(req, res);
     if (!body) return;
-    const personaId = String(body["personaId"] ?? currentAvatar.currentPersona).trim();
+    const personaId = String(
+      body["personaId"] ?? avatarFromRequest(url).currentPersona,
+    ).trim();
     const rawVoiceId = body["voiceId"];
     const voiceId = rawVoiceId == null ? "" : String(rawVoiceId).trim();
     if (!getPersonaRecord(personaId)) {
@@ -2704,7 +2778,8 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       json(res, 400, { error: "只能朗读她的文字消息" });
       return;
     }
-    const messagePersona = getAvatar(messageAvatarId)?.currentPersona ?? currentAvatar.currentPersona;
+    const messagePersona =
+      getAvatar(messageAvatarId)?.currentPersona ?? avatarFromRequest(url).currentPersona;
     const voiceId = getPersonaVoiceId(messagePersona);
     const record = voiceId ? getVoice(voiceId) : null;
     if (!record) {
@@ -2848,7 +2923,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       json(res, 200, {
         conversations,
         candidates,
-        currentAvatarId: currentAvatar.id,
+        currentAvatarId: defaultTaskTarget.avatarId,
       });
     } catch (error) {
       logError("server/conversations", error);
@@ -3092,7 +3167,10 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
         return;
       }
       try {
-        const targetAvatar = avatarId ? getAvatar(avatarId) : getAvatar(currentAvatar.id) ?? currentAvatar;
+        const targetAvatar =
+          avatarId
+            ? getAvatar(avatarId)
+            : avatarFromRequest(url);
         if (!targetAvatar) {
           json(res, 404, { error: `没有这个像：${avatarId}` });
           return;
@@ -3120,8 +3198,10 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
           return;
         }
         setAvatarCurrent(targetAvatar.id, id);
-        if (targetAvatar.id === currentAvatar.id) {
-          swapSessionTo(targetAvatar.id, id, currentAvatar.name);
+        // ★ 只有"后台任务默认像"换人格时才动默认会话；其它像只作废旧会话
+        //   （没有全局当前像，不再用"是不是当前像"来分叉）。
+        if (targetAvatar.id === defaultTaskTarget.avatarId) {
+          swapSessionTo(targetAvatar.id, id, targetAvatar.name);
         } else {
           invalidateSessionsFor(targetAvatar.id, id);
         }
@@ -3218,19 +3298,18 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
         syncPersonaFromDisk(id);
 
         if (body.asAvatar === true) {
-          // 存为全新像：独立人格 + 独立记忆
+          // 存为全新像：独立人格 + 独立记忆（不写"全局当前像"）
           createAvatarRow(id, name, [id], id);
-          setCurrentAvatarId(id);
           swapSessionTo(id, id, name);
           console.log(`[pygmalion] 自定义新像「${name}」（${id}）`);
         } else {
           const avatarId = typeof body.avatarId === "string" ? body.avatarId.trim() : "";
-          const targetAvatar = avatarId ? getAvatar(avatarId) : getAvatar(currentAvatar.id) ?? currentAvatar;
+          const targetAvatar = avatarId ? getAvatar(avatarId) : avatarFromRequest(url);
           if (!targetAvatar) {
             json(res, 404, { error: `没有这个像：${avatarId}` });
             return;
           }
-          // 加进指定像（默认当前像）：记忆保持连贯；人格专属于像 → 冲突 409
+          // 加进指定像：记忆保持连贯；人格专属于像 → 冲突 409
           try {
             addPersonaToAvatar(targetAvatar.id, id);
           } catch (error) {
@@ -3238,8 +3317,8 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
             return;
           }
           setAvatarCurrent(targetAvatar.id, id);
-          if (targetAvatar.id === currentAvatar.id) {
-            swapSessionTo(targetAvatar.id, id, currentAvatar.name);
+          if (targetAvatar.id === defaultTaskTarget.avatarId) {
+            swapSessionTo(targetAvatar.id, id, targetAvatar.name);
           } else {
             invalidateSessionsFor(targetAvatar.id, id);
           }
@@ -3331,15 +3410,15 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
         writeFileSync(join(dir, "persona.md"), markdown, "utf8");
         syncPersonaFromDisk(id);
 
-        if (id === currentAvatar.currentPersona) {
-          // 当前人格被改：重新加载会话（像与记忆不变），情绪基线跟新设定走
-          swapSessionTo(currentAvatar.id, id, currentAvatar.name);
-        } else {
-          // 其它正用着这个人格的像：清掉旧会话缓存，下次按新设定重新加载
-          for (const avatar of listAvatars()) {
-            if (avatar.id !== currentAvatar.id && avatar.currentPersona === id) {
-              invalidateSessionsFor(avatar.id, id);
-            }
+        // ★ 没有全局当前像：看**哪些像**正用着这个人格，逐个处理。
+        for (const avatar of listAvatars()) {
+          if (avatar.currentPersona !== id) continue;
+          if (avatar.id === defaultTaskTarget.avatarId) {
+            // 后台任务默认像：重新加载会话（像与记忆不变），情绪基线跟新设定走
+            swapSessionTo(avatar.id, id, avatar.name);
+          } else {
+            // 其它正用着这个人格的像：清掉旧会话缓存，下次按新设定重新加载
+            invalidateSessionsFor(avatar.id, id);
           }
         }
         json(res, 200, { ok: true, persona: personaDetails(getPersonaRecord(id)!) });
@@ -3365,7 +3444,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     const avatarId = typeof body["avatarId"] === "string" ? body["avatarId"].trim() : "";
     const personaId = typeof body["personaId"] === "string" ? body["personaId"].trim() : "";
     try {
-      const avatar = getAvatar(avatarId || currentAvatar.id);
+      const avatar = getAvatar(avatarId) ?? avatarFromRequest(url);
       if (!avatar) {
         json(res, 404, { error: `没有这个像：${avatarId}` });
         return;
@@ -3393,9 +3472,8 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
         deletePersonaRecord(personaId);
         rmSync(personaDir(personaId), { recursive: true, force: true });
       }
-      if (avatar.id === currentAvatar.id) {
-        currentAvatar.currentPersona = getAvatar(avatar.id)?.currentPersona ?? next;
-        if (wasCurrent) swapSessionTo(avatar.id, next, currentAvatar.name);
+      if (avatar.id === defaultTaskTarget.avatarId) {
+        if (wasCurrent) swapSessionTo(avatar.id, next, avatar.name);
       } else {
         if (wasCurrent) {
           invalidateSessionsFor(avatar.id, personaId);
@@ -3424,7 +3502,9 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
       }
       try {
         setActivePersona(id);
-        await sessionFor(id, currentAvatar.id).ready(); // 远端不可用不能假称预热成功
+        // ★ 预热：按请求的像（?avatar= / body.avatarId）或后台任务默认像
+        const warmAvatarId = avatarIdFromRequest(url) ?? defaultTaskTarget.avatarId;
+        await sessionFor(id, warmAvatarId).ready(); // 远端不可用不能假称预热成功
         json(res, 200, { ok: true, active: id });
       } catch (error) {
         logError("server/api", error);
@@ -3456,7 +3536,8 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
         json(res, 400, { error: "请求体不是合法 JSON" });
         return;
       }
-      const s = sessionFor(url.searchParams.get("persona") ?? currentAvatar.currentPersona, currentAvatar.id);
+      const forgetAvatar = avatarFromRequest(url);
+      const s = sessionFor(url.searchParams.get("persona") ?? forgetAvatar.currentPersona, forgetAvatar.id);
       if (currentIdentity().role !== "host" && !(await s.memorySummary()).some((fact) => fact.id === id)) {
         json(res, 404, { ok: false });
         return;
@@ -3469,7 +3550,8 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
   }
 
   if (req.method === "POST" && url.pathname === "/api/reset") {
-    const s = sessionFor(url.searchParams.get("persona") ?? currentAvatar.currentPersona, currentAvatar.id);
+    const resetAvatar = avatarFromRequest(url);
+    const s = sessionFor(url.searchParams.get("persona") ?? resetAvatar.currentPersona, resetAvatar.id);
     await s.ready();
     s.resetContext();
     json(res, 200, { ok: true });
@@ -3479,12 +3561,10 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
   // ── 像（Avatar）：记忆容器 + 人格选择 ──
   if (req.method === "GET" && url.pathname === "/api/avatars") {
     syncAllFromDisk();
-    // ★ 聊天页带了 ?conv=<会话id>：背景头像 / 名称属于**那条会话的像**
-    //   （不跟全局"当前像"走）；设置页不带 conv 时仍按当前像。
-    const convParam = (url.searchParams.get("conv") ?? "").trim();
-    const viewAvatarId = (convParam ? avatarIdForConversation(convParam) : null) ?? currentAvatar.id;
-    const viewAvatar = getAvatar(viewAvatarId) ?? currentAvatar;
-    const chatAvatar = getChatAvatar(viewAvatarId);
+    // ★ 这条请求对应哪个像：?conv= 的会话成员（聊天页）或 ?avatar=（设置页）；
+    //   都没有 → 后台任务默认像（不再是"全局当前像"）。
+    const viewAvatar = avatarFromRequest(url);
+    const chatAvatar = getChatAvatar(viewAvatar.id);
     json(res, 200, {
       current: {
         avatarId: viewAvatar.id,
@@ -3523,7 +3603,12 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
         return;
       }
       try {
-        const avatarId = currentAvatar.id;
+        const explicitAvatarId = typeof body.avatarId === "string" ? body.avatarId.trim() : "";
+        const avatarId = avatarIdFromRequest(url, null, explicitAvatarId) ?? defaultTaskTarget.avatarId;
+        if (!getAvatar(avatarId)) {
+          json(res, 404, { error: `没有这个像：${avatarId}` });
+          return;
+        }
         if (body.clear === true) {
           setChatAvatar(avatarId, null);
           json(res, 200, { ok: true, chatAvatar: null });
@@ -3574,7 +3659,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
         return;
       }
       try {
-        const targetAvatarId = avatarId || currentAvatar.id;
+        const targetAvatarId = avatarId || defaultTaskTarget.avatarId;
         const av = getAvatar(targetAvatarId);
         if (!av) throw new Error(`没有这个像：${targetAvatarId}`);
         const targetPersona = personaId || av.currentPersona;
@@ -3584,11 +3669,11 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
         if (!av.personas.includes(targetPersona)) {
           addPersonaToAvatar(targetAvatarId, targetPersona);
         }
+        // ★ 改的是**这个像**的当前人格（一个像的属性），不是"全局当前像"。
         setAvatarCurrent(targetAvatarId, targetPersona);
-        setCurrentAvatarId(targetAvatarId);
         const fresh = getAvatar(targetAvatarId)!;
         swapSessionTo(targetAvatarId, targetPersona, fresh.name);
-        console.log(`[pygmalion] 切换到像「${fresh.name}」的人格 ${targetPersona}`);
+        console.log(`[pygmalion] 像「${fresh.name}」切换到人格 ${targetPersona}`);
         json(res, 200, { ok: true, avatarId: targetAvatarId, personaId: targetPersona });
       } catch (error) {
         logError("server/api", error);
@@ -3635,9 +3720,8 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
         writeFileSync(join(dir, "persona.md"), markdown, "utf8");
         syncPersonaFromDisk(id);
         createAvatarRow(id, name, [id], id);
-        setCurrentAvatarId(id);
-        // ★ 关键：不能只写注册表 —— 必须把**运行中的进程**也切到新像，
-        //   否则页面刷新后还在跟旧像说话（记忆、人格都是旧的）。
+        // 新像成为后台任务的默认像（主动搭话/浏览/遗忘维护用它）；
+        // 请求解析仍按 conv/avatarId —— 没有"全局当前像"。
         swapSessionTo(id, id, name);
         console.log(`[pygmalion] 新建像「${name}」（${id}）：人格与记忆全新独立`);
         json(res, 200, { ok: true, avatarId: id, personaId: id, displayName: config.displayName ?? id });
@@ -3760,13 +3844,14 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
         json(res, 404, { error: `注册表里没有这个人格：${personaId}` });
         return;
       }
+      const addTarget = avatarFromRequest(url);
       try {
-        addPersonaToAvatar(currentAvatar.id, personaId);
+        addPersonaToAvatar(addTarget.id, personaId);
       } catch (error) {
         json(res, 409, { error: (error as Error).message });
         return;
       }
-      json(res, 200, { ok: true, avatarId: currentAvatar.id, personaId });
+      json(res, 200, { ok: true, avatarId: addTarget.id, personaId });
     })();
     return;
   }
@@ -3852,9 +3937,11 @@ setInterval(() => {
 //   和回合走同一条串行队列，不会和回复并发踩踏。
 
 async function browseIfTime(): Promise<void> {
+  // ★ 后台任务用「默认像」（defaultTaskTarget），不读全局当前像。
+  const taskAvatar = getAvatar(defaultTaskTarget.avatarId) ?? fallbackAvatar;
   const browsingSession = session;
-  const personaId = currentAvatar.currentPersona;
-  const avatarId = currentAvatar.id;
+  const personaId = taskAvatar.currentPersona;
+  const avatarId = taskAvatar.id;
   const scopeId = avatarMemoryScope(avatarId);
   const browsePersonaConfig = loadPersona(personaId).config;
   const browseMemoryDir = personaMemoryDir(avatarId);

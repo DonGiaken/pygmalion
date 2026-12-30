@@ -178,7 +178,10 @@ function boot(search = "") {
     body: new El("body"),
     documentElement: (() => {
       const el = new El("html");
-      el.style = { setProperty(k, v) { (state.cssVars ??= new Map()).set(k, v); } };
+      el.style = {
+        setProperty(k, v) { (state.cssVars ??= new Map()).set(k, v); },
+        removeProperty(k) { (state.cssVars ??= new Map()).delete(k); },
+      };
       return el;
     })(),
     addEventListener() {},
@@ -266,7 +269,7 @@ function boot(search = "") {
   globalThis.document = doc;
   globalThis.window = globalThis;
   globalThis.location = { href: "http://x/", search, reload() {}, replace() {} };
-  globalThis.localStorage = { getItem: () => null, setItem() {} };
+  globalThis.localStorage = { getItem: () => null, setItem() {}, removeItem() {} };
   globalThis.prompt = () => "测试人格";
   globalThis.EventSource = class { addEventListener() {} close() {} };
   globalThis.fetch = fetchStub;
