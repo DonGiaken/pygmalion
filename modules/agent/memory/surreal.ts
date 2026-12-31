@@ -253,10 +253,31 @@ async function checkOwnerRevision(db: Surreal, storeId: string, expectedRevision
   if (current !== expectedRevision) throw new MemoryConflictError();
 }
 
+/**
+ * 事务内 CAS 尾段：与数据语句同处一个 BEGIN TRANSACTION 里——
+ * revision 条件 UPDATE 命中 0 行且期望 >0 时 THROW，整个事务回滚
+ * （"CAS 先校验后写"仍有窗口：校验与写是两条独立 query；本地实测
+ * 同脚本多语句非事务、THROW 才回滚，事务化后窗口关闭）。
+ * 期望 =0 且无 owner 行（首次提交）时 INSERT 建行。
+ */
+function casTransactionTail(): string {
+  return `LET $affected = UPDATE ${MEMORY_PREFIX}owner SET data.revision = $rev WHERE storeId = $sid AND (data.revision = $expected OR (data.revision = NULL AND $expected = 0));
+IF array::len($affected) = 0 AND $expected > 0 { THROW "PYG_CAS_CONFLICT"; };
+IF array::len($affected) = 0 AND $expected = 0 { INSERT INTO ${MEMORY_PREFIX}owner { storeId: $sid, data: { revision: $rev } }; };`;
+}
+
+/** THROW 标记转 MemoryConflictError（事务里 THROW 是普通错误，调用方靠类型走重试路径）。 */
+function asConflictIfCas(error: unknown): never {
+  if (error instanceof Error && error.message.includes("PYG_CAS_CONFLICT")) {
+    throw new MemoryConflictError();
+  }
+  throw error;
+}
+
 // ------------------------------------------------------------ 批量提交（官方脚本执行）
 
 async function commitBulkChanges(db: Surreal, storeId: string, input: MemoryCommit): Promise<number> {
-  // ★ CAS 先校验后写：revision 过期 = 绝不覆盖并发写者已落的内容。
+  // 廉价提前拒绝：revision 已过期就根本不动笔（事务 CAS 是最终防线）。
   await checkOwnerRevision(db, storeId, input.expectedRevision);
   // 按「条数 × payload 字节数」切批：500 条无向量小记录没问题，但向量记录 30KB/条，
   // 500 条 = 15MB 单脚本，会把 512m 库容器打爆（导入 9217 条含向量记录的事故同款）。
@@ -274,7 +295,13 @@ async function commitBulkChanges(db: Surreal, storeId: string, input: MemoryComm
     currentBytes += bytes;
   }
   if (current.length > 0) batches.push(current);
-  for (const batch of batches) {
+  const rev = input.expectedRevision + 1;
+  if (batches.length === 0) {
+    await bumpOwnerRevision(db, storeId, input.expectedRevision);
+    return rev;
+  }
+  for (let bi = 0; bi < batches.length; bi++) {
+    const batch = batches[bi]!;
     const statements: string[] = [];
     const params: Record<string, unknown> = { sid: storeId };
     batch.forEach((change, j) => {
@@ -288,10 +315,25 @@ async function commitBulkChanges(db: Surreal, storeId: string, input: MemoryComm
         params[`data${j}`] = change.data;
       }
     });
-    await db.query(statements.join("\n"), params);
+    if (bi === 0) {
+      // ★ 第一批：数据与 CAS 同事务——revision 条件 UPDATE 失败即 THROW，
+      //   整个事务（含已执行的数据语句）回滚，并发写者的内容绝不被覆盖。
+      statements.unshift("BEGIN TRANSACTION;");
+      statements.push(casTransactionTail());
+      statements.push("COMMIT TRANSACTION;");
+      params["rev"] = rev;
+      params["expected"] = input.expectedRevision;
+      try {
+        await db.query(statements.join("\n"), params);
+      } catch (error) {
+        asConflictIfCas(error);
+      }
+    } else {
+      // 后续批：revision 已在第一批事务内 bump；纯数据脚本（幂等，重试安全）。
+      await db.query(statements.join("\n"), params);
+    }
   }
-  await bumpOwnerRevision(db, storeId, input.expectedRevision);
-  return input.expectedRevision + 1;
+  return rev;
 }
 
 // ------------------------------------------------------------ 仓库
@@ -545,7 +587,10 @@ export class SurrealMemoryRepository implements MemoryRepository {
     return bounded("image-records", DB_READ_TIMEOUT_MS, async () => {
     try {
       const db = await this.#db();
-      const sql = `SELECT sourceId, data FROM ${memoryPhysicalTable("memory_trace")} WHERE storeId = $sid AND data.kind IN ["image", "image-detail", "image-element"] LIMIT 2000;`;
+      // ★ 只投影所需字段：图片行含向量时一条 data ≈88KB，全量投影 129 行实测 11.4MB，
+      //   LIMIT 2000 上限下最坏 ~180MB 一次查询。caption/要素链路用不到向量。
+      const fields = "kind, groupId, text, meta, archivedAt, supersededBy, embeddingModel, createdAt, updatedAt, strength, stability, strengthAt, lastAccessedAt, accessCount, importance, confidence, source, validFrom, validTo, revision, valence, intensity, keywords";
+      const sql = `SELECT sourceId, data.{${fields}} FROM ${memoryPhysicalTable("memory_trace")} WHERE storeId = $sid AND data.kind IN ["image", "image-detail", "image-element"] LIMIT 2000;`;
       const [rows] = await db.query(sql, { sid: this.storeId });
       if (!Array.isArray(rows)) return [];
       return rows.map((r) => ({
@@ -554,21 +599,6 @@ export class SurrealMemoryRepository implements MemoryRepository {
       }));
     } catch (error: unknown) {
       mapMemoryFailure("image-records", error);
-    }
-    });
-  }
-
-  /** 按消息 id 找图片记忆（窗口图片 caption 用；结果恒 ≤1 行）。 */
-  async findImageByMessageId(messageId: string): Promise<string | null> {
-    return bounded("find-image-by-message", DB_READ_TIMEOUT_MS, async () => {
-    try {
-      const db = await this.#db();
-      const sql = `SELECT sourceId FROM ${memoryPhysicalTable("memory_trace")} WHERE storeId = $sid AND data.kind = 'image' AND data.meta.chatMessageId = $mid LIMIT 1;`;
-      const [rows] = await db.query(sql, { sid: this.storeId, mid: messageId });
-      const row = (rows as Array<{ sourceId: string }> | undefined)?.[0];
-      return row?.sourceId ?? null;
-    } catch (error: unknown) {
-      mapMemoryFailure("find-image-by-message", error);
     }
     });
   }
@@ -589,6 +619,100 @@ export class SurrealMemoryRepository implements MemoryRepository {
     });
   }
 
+  /** 允许字段级更新的白名单（防止任意字段注入）。 */
+  private static readonly TRACE_UPDATE_FIELDS = new Set([
+    "strength", "stability", "strengthAt", "lastAccessedAt", "accessCount", "validTo",
+  ]);
+
+  /**
+   * 字段级更新（强化/无效化用）：只 UPDATE 指定字段，绝不整条读回写——
+   * 向量不动、HNSW 不重建（整条回写放大写放大的教训，同 archiveTraces）。
+   * CAS 先校验 + 条件 UPDATE 原子兜底。
+   */
+  async updateTraceFields(
+    entries: Array<{ id: string; fields: Record<string, unknown> }>,
+    expectedRevision: number,
+  ): Promise<number> {
+    return bounded("update-trace-fields", DB_WRITE_TIMEOUT_MS, async () => {
+    try {
+      const db = await this.#db();
+      const rev = expectedRevision + 1;
+      const statements: string[] = ["BEGIN TRANSACTION;"];
+      const params: Record<string, unknown> = { sid: this.storeId, rev, expected: expectedRevision };
+      entries.forEach((entry, j) => {
+        const sets: string[] = [];
+        for (const [field, value] of Object.entries(entry.fields)) {
+          if (!SurrealMemoryRepository.TRACE_UPDATE_FIELDS.has(field)) continue;
+          sets.push(`data.${field} = $f${j}_${field}`);
+          params[`f${j}_${field}`] = value;
+        }
+        if (sets.length === 0) return;
+        statements.push(`UPDATE ${memoryPhysicalTable("memory_trace")} SET ${sets.join(", ")} WHERE storeId = $sid AND sourceId = $id${j};`);
+        params[`id${j}`] = entry.id;
+      });
+      statements.push(casTransactionTail());
+      statements.push("COMMIT TRANSACTION;");
+      try {
+        await db.query(statements.join("\n"), params);
+      } catch (error) {
+        asConflictIfCas(error);
+      }
+      return rev;
+    } catch (error: unknown) {
+      if (error instanceof MemoryConflictError) throw error;
+      mapMemoryFailure("update-trace-fields", error);
+    }
+    });
+  }
+
+  /**
+   * 激活写回（字段级）：UPSERT 激活记录（小行）+ UPDATE trace 强度字段 + CAS。
+   * ★ 强化绝不整条读回写：一条 fact 的 data ≈88KB（含 4096 维向量），
+   *   整条 UPSERT 会触发 HNSW 索引更新，2 核机器上一轮消息多次强化就很贵。
+   */
+  async activateTraces(
+    activations: Array<{ id: string; data: Record<string, unknown> }>,
+    reinforcements: Array<{ id: string; fields: Record<string, unknown> }>,
+    expectedRevision: number,
+  ): Promise<number> {
+    return bounded("activate-traces", DB_WRITE_TIMEOUT_MS, async () => {
+    try {
+      const db = await this.#db();
+      const rev = expectedRevision + 1;
+      const statements: string[] = ["BEGIN TRANSACTION;"];
+      const params: Record<string, unknown> = { sid: this.storeId, rev, expected: expectedRevision };
+      activations.forEach((entry, j) => {
+        statements.push(`UPSERT ${memoryPhysicalTable("memory_activation")} CONTENT { storeId: $sid, sourceId: $id${j}, data: $data${j} } WHERE storeId = $sid AND sourceId = $id${j};`);
+        params[`id${j}`] = entry.id;
+        params[`data${j}`] = entry.data;
+      });
+      const rOffset = activations.length;
+      reinforcements.forEach((entry, j) => {
+        const sets: string[] = [];
+        for (const [field, value] of Object.entries(entry.fields)) {
+          if (!SurrealMemoryRepository.TRACE_UPDATE_FIELDS.has(field)) continue;
+          sets.push(`data.${field} = $f${j}_${field}`);
+          params[`f${j}_${field}`] = value;
+        }
+        if (sets.length === 0) return;
+        statements.push(`UPDATE ${memoryPhysicalTable("memory_trace")} SET ${sets.join(", ")} WHERE storeId = $sid AND sourceId = $id${j + rOffset};`);
+        params[`id${j + rOffset}`] = entry.id;
+      });
+      statements.push(casTransactionTail());
+      statements.push("COMMIT TRANSACTION;");
+      try {
+        await db.query(statements.join("\n"), params);
+      } catch (error) {
+        asConflictIfCas(error);
+      }
+      return rev;
+    } catch (error: unknown) {
+      if (error instanceof MemoryConflictError) throw error;
+      mapMemoryFailure("activate-traces", error);
+    }
+    });
+  }
+
   /** 手动遗忘（/api/forget）：删除记录及其图像衍生组、绑定与关联（与本地 forgetDraft 同语义）。 */
   async deleteTraces(ids: readonly string[], expectedRevision: number): Promise<number> {
     return bounded("delete-traces", DB_WRITE_TIMEOUT_MS, async () => {
@@ -603,10 +727,23 @@ export class SurrealMemoryRepository implements MemoryRepository {
       const relationIds = Array.isArray(relRows)
         ? relRows.map((r) => String((r as { sourceId: string }).sourceId))
         : [];
+      // 联觉链接（memory_link：aId/bId 命中即删）与激活记录（data.memoryId 命中即删）一并清理。
+      const [linkRows] = await db.query(
+        `SELECT sourceId FROM ${memoryPhysicalTable("memory_link")} WHERE storeId = $sid AND (data.aId IN $ids OR data.bId IN $ids);`,
+        { sid: this.storeId, ids: [...ids] },
+      );
+      const [actRows] = await db.query(
+        `SELECT sourceId FROM ${memoryPhysicalTable("memory_activation")} WHERE storeId = $sid AND data.memoryId IN $ids;`,
+        { sid: this.storeId, ids: [...ids] },
+      );
+      const linkIds = Array.isArray(linkRows) ? linkRows.map((r) => String((r as { sourceId: string }).sourceId)) : [];
+      const activationIds = Array.isArray(actRows) ? actRows.map((r) => String((r as { sourceId: string }).sourceId)) : [];
       const changes: MemoryChange[] = [
         ...ids.map((id) => ({ table: "memory_trace" as const, id, data: null })),
         ...ids.map((id) => ({ table: "memory_binding" as const, id, data: null })),
         ...relationIds.map((id) => ({ table: "memory_relation" as const, id, data: null })),
+        ...linkIds.map((id) => ({ table: "memory_link" as const, id, data: null })),
+        ...activationIds.map((id) => ({ table: "memory_activation" as const, id, data: null })),
       ];
       return await commitBulkChanges(db, this.storeId, {
         expectedRevision,
@@ -648,18 +785,23 @@ export class SurrealMemoryRepository implements MemoryRepository {
     try {
       if (ids.length === 0) return expectedRevision;
       const db = await this.#db();
-      // ★ CAS 先校验后写（与 commit 同款，防止过期快照归档覆盖并发写者的状态）。
-      await checkOwnerRevision(db, this.storeId, expectedRevision);
-      const statements: string[] = [];
-      const params: Record<string, unknown> = { sid: this.storeId, stamp };
+      const rev = expectedRevision + 1;
+      const statements: string[] = ["BEGIN TRANSACTION;"];
+      const params: Record<string, unknown> = { sid: this.storeId, stamp, rev, expected: expectedRevision };
       for (let i = 0; i < ids.length; i += BULK_BATCH) {
         const key = `ids${Math.floor(i / BULK_BATCH)}`;
         statements.push(`UPDATE ${memoryPhysicalTable("memory_trace")} SET data.archivedAt = $stamp WHERE storeId = $sid AND sourceId IN $${key};`);
         params[key] = ids.slice(i, i + BULK_BATCH);
       }
-      await db.query(statements.join("\n"), params);
-      await bumpOwnerRevision(db, this.storeId, expectedRevision);
-      return expectedRevision + 1;
+      // ★ 数据与 CAS 同事务：冲突 THROW 回滚所有归档 UPDATE（不再先写后验）。
+      statements.push(casTransactionTail());
+      statements.push("COMMIT TRANSACTION;");
+      try {
+        await db.query(statements.join("\n"), params);
+      } catch (error) {
+        asConflictIfCas(error);
+      }
+      return rev;
     } catch (error: unknown) {
       if (error instanceof MemoryConflictError) throw error;
       mapMemoryFailure("archive", error);

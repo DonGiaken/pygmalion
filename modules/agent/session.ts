@@ -81,7 +81,7 @@ import {
   type Thought,
 } from "./mind.ts";
 import { MemoryStore, type MemoryWriteContext } from "./memory.ts";
-import { avatarMemoryScope } from "./memory/repository.ts";
+import { avatarMemoryScope, MemoryConflictError } from "./memory/repository.ts";
 import {
   defaultChatState,
   defaultVirgoState,
@@ -1043,9 +1043,17 @@ export class Session {
       ...related.map((fact) => fact.id),
     ])].filter((id) => !directIds.includes(id));
     const turnId = conversationMemoryContext(input).episodeId;
-    await this.memory.recordActivation({
-      turnId, now, scopeId, includeLegacy: this.includeLegacyMemory, ids: directIds, mode: "attended",
-    });
+    try {
+      await this.memory.recordActivation({
+        turnId, now, scopeId, includeLegacy: this.includeLegacyMemory, ids: directIds, mode: "attended",
+      });
+    } catch (error) {
+      if (error instanceof MemoryConflictError) {
+        logWarn("session/activation-write", error);
+      } else {
+        throw error;
+      }
+    }
     await this.memory.recordActivation({
       turnId, now, scopeId, includeLegacy: this.includeLegacyMemory, ids: associatedIds, mode: "associated",
     });
@@ -1215,8 +1223,19 @@ export class Session {
   private async activateMemory(selection: MemorySelection, turnId: string, now: Date, scopeId: string): Promise<void> {
     const context = { turnId, now, scopeId, includeLegacy: this.includeLegacyMemory };
     // 注入上下文只证明被注意；只有远端确认提交后才算写回成功。
-    await this.memory.recordActivation({ ...context, ids: selection.directIds, mode: "attended" });
-    await this.memory.recordActivation({ ...context, ids: selection.associatedIds, mode: "associated" });
+    // ★ 激活写回是后台强化：并发冲突（CAS 重试后仍冲突）降级记日志不炸回复；
+    //   真失败（如持久化错误）仍显式拒绝本轮（测试契约：不能"回复了但没记住"）。
+    for (const [ids, mode] of [[selection.directIds, "attended"], [selection.associatedIds, "associated"]] as const) {
+      try {
+        await this.memory.recordActivation({ ...context, ids, mode });
+      } catch (error) {
+        if (error instanceof MemoryConflictError) {
+          logWarn("session/activate-memory", error);
+        } else {
+          throw error;
+        }
+      }
+    }
   }
 
   /**
@@ -1230,10 +1249,15 @@ export class Session {
     //   recallTop 有远程分支（DB 端排序），改走它；测试替身没有 recallTop 时退回本地实现。
     const anyMemory = this.memory as MemoryStore & { recallTop?: (l: number, s: string[], o: unknown) => Promise<Fact[]> };
     if (typeof anyMemory.recallTop === "function") {
-      return anyMemory.recallTop(limit, ["user", "inference"], {
-        scopeId: this.memoryScopeId,
-        includeLegacy: this.includeLegacyMemory,
-      });
+      try {
+        return await anyMemory.recallTop(limit, ["user", "inference"], {
+          scopeId: this.memoryScopeId,
+          includeLegacy: this.includeLegacyMemory,
+        });
+      } catch (error) {
+        logWarn("session/scoped-top-facts", error);
+        return [];
+      }
     }
     return this.memory.topByImportance(limit, ["user", "inference"], {
       scopeId: this.memoryScopeId,
@@ -1274,7 +1298,12 @@ export class Session {
       consecutiveQuestions: this.countConsecutiveQuestions(),
       verbosity: this.verbosity,
     });
-    const memoryX = memoryMultipliers(this.behavior, await this.memoryTopicsForSignals());
+    let memoryX: Record<string, number> = {};
+    try {
+      memoryX = memoryMultipliers(this.behavior, await this.memoryTopicsForSignals());
+    } catch (error) {
+      logWarn("session/afterthought-topics", error);
+    }
     const attemptRate = applyModifiers(
       baseRate,
       this.behavior.modifiers?.["afterthought"],
@@ -2138,7 +2167,8 @@ export class Session {
     // actual assistant utterances to the chatlog, context and generated episodic memory.
 
     // 余念生成放到后台（只产出"资料"，绝不强制发送）
-    await this.scheduleAfterthought(userText, agentText);
+    // ★ 余念是后台任务：fire-and-forget；方法内部已兜底（DB 抖动不影响 respondTurn）。
+    void this.scheduleAfterthought(userText, agentText);
 
     // 聊天状态更新也放后台：它要看到这一轮双方说了什么，下一次回想前 flush 会等它。
     this.trackEphemeral(this.updateChatStateAfterTurn({
