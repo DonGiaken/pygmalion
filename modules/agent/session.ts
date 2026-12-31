@@ -1219,8 +1219,15 @@ export class Session {
    */
   private async scopedTopFacts(limit: number): Promise<Fact[]> {
     // ★ 远程模式本地镜像恒空，topByImportance 恒返回 []（"记忆→行为"通道失效）；
-    //   recallTop 有远程分支（DB 端排序），改走它。
-    return this.memory.recallTop(limit, ["user", "inference"], {
+    //   recallTop 有远程分支（DB 端排序），改走它；测试替身没有 recallTop 时退回本地实现。
+    const anyMemory = this.memory as MemoryStore & { recallTop?: (l: number, s: string[], o: unknown) => Promise<Fact[]> };
+    if (typeof anyMemory.recallTop === "function") {
+      return anyMemory.recallTop(limit, ["user", "inference"], {
+        scopeId: this.memoryScopeId,
+        includeLegacy: this.includeLegacyMemory,
+      });
+    }
+    return this.memory.topByImportance(limit, ["user", "inference"], {
       scopeId: this.memoryScopeId,
       includeLegacy: this.includeLegacyMemory,
     });
