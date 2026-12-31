@@ -106,6 +106,11 @@ PYGMALION_PASSWORD=换成你自己的密码
 每次登录现读文件。
 **已签发的会话不会自动失效**，要立刻踢掉所有人就删 `data/auth/sessions.json`。
 
+★ 改 **LLM / EMBED 等 API key**（走环境变量的）必须**重建容器**：
+`docker compose up -d pygmalion`——compose 的 `env_file` 只在创建容器时烘焙，
+`docker compose restart` 不会重读；Node 的 `--env-file` 也不会覆盖已烘焙的旧值
+（12-31 实测：嵌入 key 更新后仍 401，重建容器即恢复）。
+
 ---
 
 ## 四、本机应用与 SurrealDB 服务
