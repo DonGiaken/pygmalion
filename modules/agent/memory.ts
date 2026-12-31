@@ -26,7 +26,7 @@ import { MemoryGraph, memoryIdentity } from "./memory/graph.ts";
 import { createMemoryRepository } from "./memory/surreal.ts";
 import { logError, logWarn } from "../shared/log.ts";
 import { traceEnabled, traceEvent } from "../shared/llm.ts";
-import { MemoryConflictError, sameMemoryValue, type MemoryRepository, type MemoryRecord, type MemorySnapshot, type MemoryChange } from "./memory/repository.ts";
+import { CANONICAL_SCOPE_ID, MemoryConflictError, sameMemoryValue, type MemoryRepository, type MemoryRecord, type MemorySnapshot, type MemoryChange } from "./memory/repository.ts";
 import type { MemoryActivation, MemoryBinding, MemoryLink, MemoryRelation, MemoryTrace, MemoryWriteContext, RecallOptions } from "./memory/model.ts";
 import type { MemorySearchHit, MemorySearchInput } from "./memory/repository.ts";
 export type { MemoryWriteContext, RecallOptions } from "./memory/model.ts";
@@ -710,6 +710,57 @@ export class MemoryStore {
     context?: MemoryWriteContext,
   ): Promise<number> {
     const args = structuredClone({ inputs, context });
+    if (this.isRemote && args.context) {
+      // 远程：本地镜像恒空，此前恒返回 0（"不再成立"无效化完全失效）。
+      if (args.inputs.length === 0) return 0;
+      const repo = this.repository as unknown as {
+        fetchTracesByIds(ids: readonly string[], options: { scopeId: string; includeLegacy: boolean }): Promise<MemoryRecord[]>;
+        getBindings?(ids: readonly string[]): Promise<Map<string, Record<string, unknown>>>;
+      };
+      const ids = [...new Set(args.inputs.map((i) => i.id))];
+      const records = await repo.fetchTracesByIds(ids, {
+        scopeId: args.context.evidence.scopeId, includeLegacy: true,
+      });
+      const byId = new Map(records.map((r) => [r.id, r]));
+      const bindings = await repo.getBindings?.(ids) ?? new Map();
+      const changes: MemoryChange[] = [];
+      let closed = 0;
+      for (const input of args.inputs) {
+        if (!Number.isFinite(input.validTo)) continue;
+        const record = byId.get(input.id);
+        if (!record) continue;
+        const data = structuredClone(record.data) as Record<string, unknown>;
+        if (data["kind"] !== "fact" || data["archivedAt"] != null || data["supersededBy"] != null) continue;
+        const binding = bindings.get(input.id);
+        if (!binding ||
+            binding["scopeId"] !== args.context.evidence.scopeId ||
+            binding["observerId"] !== args.context.evidence.observerId) continue;
+        const subjects = new Set(args.context.subjectIds ?? []);
+        const bound = Array.isArray(binding["subjectIds"]) ? binding["subjectIds"] as string[] : [];
+        if (bound.length > 0 && !bound.some((id) => subjects.has(id))) continue;
+        const at = input.validTo;
+        const validFrom = data["validFrom"] == null ? null : Number(data["validFrom"]);
+        if (validFrom != null && at <= validFrom) continue;
+        const currentValidTo = data["validTo"] == null ? null : Number(data["validTo"]);
+        const next = currentValidTo == null ? at : Math.min(currentValidTo, at);
+        if (next === currentValidTo) continue;
+        data["validTo"] = next;
+        changes.push({ table: "memory_trace", id: input.id, data });
+        closed++;
+      }
+      if (changes.length === 0) return 0;
+      try {
+        const revision = await this.repository.getRevision?.() ?? this.revision;
+        const next = await this.repository.commit({ expectedRevision: revision, operationId: randomUUID(), changes });
+        this.revision = next;
+        return closed;
+      } catch (error) {
+        if (error instanceof MemoryConflictError) {
+          try { await this.reload(); } catch (reloadError) { logError("memory/close-facts-reload", reloadError); }
+        }
+        throw error;
+      }
+    }
     return this.mutate((draft) => {
       if (!args.context) return 0;
       let closed = 0;
@@ -1024,6 +1075,19 @@ export class MemoryStore {
   /** 按聊天消息 id 反查图像记忆行（meta.chatMessageId 在编码时挂上） */
   findImageByMessageId(messageId: string, options: RecallOptions = {}): string | null {
     this.assertLoaded();
+    if (this.isRemote) {
+      // 远程：本地镜像恒空，图片 caption 此前永远回退占位符。
+      const repo = this.repository as unknown as { findImageByMessageId?(mid: string): Promise<string | null> };
+      if (!repo.findImageByMessageId) return null;
+      return (async () => {
+        try {
+          return await repo.findImageByMessageId!(messageId);
+        } catch (error) {
+          logWarn("memory/findImageByMessageId-remote", error);
+          return null;
+        }
+      })() as unknown as string | null;
+    }
     for (const row of this.rows) {
       if (row.kind !== "image" || !row.meta || !this.eligible(row, options)) continue;
       try {
@@ -1473,19 +1537,51 @@ export class MemoryStore {
       }
     }
     const matches: ElementMatch[] = [];
-    for (const { id, sim } of candidates) {
-      if (sim < minSim) continue;
-      const row = this.rowById.get(id);
-      if (!row) continue;
-      const main = this.rows.find((r) => r.id === row.groupId && r.kind === "image");
-      if (!main || main.archivedAt) continue;
-      matches.push({
-        elementId: row.id,
-        imageId: main.id,
-        caption: main.text,
-        label: row.text,
-        sim,
-      });
+    if (candidates.length > 0 && this.isRemote) {
+      // 远程：本地镜像恒空，元素行与主图行都从库取（find-similar 此前恒空）。
+      const repo2 = this.repository as unknown as {
+        fetchTracesByIds(ids: readonly string[], options: { scopeId: string; includeLegacy: boolean }): Promise<MemoryRecord[]>;
+      };
+      const fetchOptions = { scopeId: options.scopeId ?? "avatar", includeLegacy: options.includeLegacy === true };
+      const elementRecords = await repo2.fetchTracesByIds(candidates.map((c) => c.id), fetchOptions);
+      const byId = new Map(elementRecords.map((r) => [r.id, r]));
+      const groupIds = new Set(
+        elementRecords.map((r) => String((r.data as Record<string, unknown>)["groupId"] ?? "")).filter((g) => g !== ""),
+      );
+      const mainRecords = groupIds.size > 0
+        ? await repo2.fetchTracesByIds([...groupIds], { ...fetchOptions, includeLegacy: true })
+        : [];
+      const mainById = new Map(mainRecords.map((r) => [r.id, r]));
+      for (const { id, sim } of candidates) {
+        if (sim < minSim) continue;
+        const record = byId.get(id);
+        if (!record) continue;
+        const d = record.data as Record<string, unknown>;
+        const main = mainById.get(String(d["groupId"] ?? ""));
+        if (!main || (main.data as Record<string, unknown>)["archivedAt"] != null) continue;
+        matches.push({
+          elementId: id,
+          imageId: main.id,
+          caption: String((main.data as Record<string, unknown>)["text"] ?? ""),
+          label: String(d["text"] ?? ""),
+          sim,
+        });
+      }
+    } else {
+      for (const { id, sim } of candidates) {
+        if (sim < minSim) continue;
+        const row = this.rowById.get(id);
+        if (!row) continue;
+        const main = this.rows.find((r) => r.id === row.groupId && r.kind === "image");
+        if (!main || main.archivedAt) continue;
+        matches.push({
+          elementId: row.id,
+          imageId: main.id,
+          caption: main.text,
+          label: row.text,
+          sim,
+        });
+      }
     }
     matches.sort((a, b) => b.sim - a.sim);
     const seen = new Set<string>();
@@ -1595,8 +1691,73 @@ export class MemoryStore {
 
   /** The only recall write-back entry point: candidate retrieval and UI previews are read-only. */
   async recordActivation(event: MemoryActivation): Promise<number> {
-    const copy = structuredClone(event);
-    return this.mutate((draft) => draft.recordActivationDraft(copy));
+    if (!this.isRemote) {
+      const copy = structuredClone(event);
+      return this.mutate((draft) => draft.recordActivationDraft(copy));
+    }
+    // 远程：本地镜像恒空，此前强化完全失效（强度只衰减不回升，"想不起来"的放大器）。
+    // 从库取回当前行 → 本地同款可见性/一小时不应期/强化公式 → 写回（CAS 先校验）。
+    if (!event.turnId.trim() || !Number.isFinite(event.now.getTime())) throw new Error("Invalid activation event");
+    const ids = [...new Set(event.ids)];
+    if (ids.length === 0) return 0;
+    const repo = this.repository as unknown as {
+      fetchTracesByIds(ids: readonly string[], options: { scopeId: string; includeLegacy: boolean }): Promise<MemoryRecord[]>;
+      getBindings?(ids: readonly string[]): Promise<Map<string, Record<string, unknown>>>;
+    };
+    const records = await repo.fetchTracesByIds(ids, {
+      scopeId: event.scopeId ?? "avatar", includeLegacy: event.includeLegacy === true,
+    });
+    const byId = new Map(records.map((r) => [r.id, r]));
+    const bindings = await repo.getBindings?.(ids) ?? new Map();
+    const stamp = event.now.getTime() / 1000;
+    const changes: MemoryChange[] = [];
+    let count = 0;
+    for (const id of ids) {
+      const record = byId.get(id);
+      if (!record) continue;
+      const data = structuredClone(record.data) as Record<string, unknown>;
+      if (data["archivedAt"] != null || data["supersededBy"] != null) continue;
+      const binding = bindings.get(id);
+      const visible = binding
+        ? binding["scopeId"] === (event.scopeId ?? "avatar") || binding["scopeId"] === CANONICAL_SCOPE_ID
+        : event.includeLegacy === true;
+      if (!visible) continue;
+      changes.push({
+        table: "memory_activation",
+        id: memoryIdentity([event.turnId, id]),
+        data: { turnId: event.turnId, memoryId: id, mode: event.mode, at: stamp },
+      });
+      // 与本地 reinforce() 完全同款：一小时不应期 + 指数衰减后加 alpha。
+      const strength = Number(data["strength"] ?? 0);
+      const stability = Number(data["stability"] ?? 30);
+      const strengthAt = data["strengthAt"] == null ? null : Number(data["strengthAt"]);
+      const lastAccessedAt = data["lastAccessedAt"] == null ? null : Number(data["lastAccessedAt"]);
+      const anchor = strengthAt ?? Number(data["createdAt"] ?? stamp);
+      if (stamp < anchor || (lastAccessedAt !== null && stamp - lastAccessedAt < 3600)) continue;
+      const alpha = event.mode === "recalled" ? RECALL_BOOST : ASSOC_BOOST;
+      const days = Math.max(0, (stamp - anchor) / 86400);
+      const eff = Math.max(0, Math.min(1, strength * Math.pow(2, -days / (stability || 30))));
+      const spacing = Math.min(1, Math.max(0, (stamp - anchor) / 86400));
+      data["strength"] = Math.min(1, eff + alpha);
+      data["stability"] = Math.min(3650, stability * (1 + spacing * alpha * 2));
+      data["strengthAt"] = stamp;
+      data["lastAccessedAt"] = stamp;
+      data["accessCount"] = Number(data["accessCount"] ?? 0) + 1;
+      changes.push({ table: "memory_trace", id, data });
+      count++;
+    }
+    if (changes.length === 0) return 0;
+    try {
+      const revision = await this.repository.getRevision?.() ?? this.revision;
+      const next = await this.repository.commit({ expectedRevision: revision, operationId: randomUUID(), changes });
+      this.revision = next;
+      return count;
+    } catch (error) {
+      if (error instanceof MemoryConflictError) {
+        try { await this.reload(); } catch (reloadError) { logError("memory/activation-reload", reloadError); }
+      }
+      throw error;
+    }
   }
 
   private recordActivationDraft(event: MemoryActivation): number {

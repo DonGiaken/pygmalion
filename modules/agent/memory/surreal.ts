@@ -540,6 +540,21 @@ export class SurrealMemoryRepository implements MemoryRepository {
     });
   }
 
+  /** 按消息 id 找图片记忆（窗口图片 caption 用；结果恒 ≤1 行）。 */
+  async findImageByMessageId(messageId: string): Promise<string | null> {
+    return bounded("find-image-by-message", DB_READ_TIMEOUT_MS, async () => {
+    try {
+      const db = await this.#db();
+      const sql = `SELECT sourceId FROM ${memoryPhysicalTable("memory_trace")} WHERE storeId = $sid AND data.kind = 'image' AND data.meta.chatMessageId = $mid LIMIT 1;`;
+      const [rows] = await db.query(sql, { sid: this.storeId, mid: messageId });
+      const row = (rows as Array<{ sourceId: string }> | undefined)?.[0];
+      return row?.sourceId ?? null;
+    } catch (error: unknown) {
+      mapMemoryFailure("find-image-by-message", error);
+    }
+    });
+  }
+
   /** 图像衍生组展开：groupId ∈ $groups 的 trace id（/api/forget 的 fixed-point 同语义）。 */
   async traceIdsByGroup(groups: readonly string[]): Promise<string[]> {
     return bounded("trace-ids-by-group", DB_READ_TIMEOUT_MS, async () => {

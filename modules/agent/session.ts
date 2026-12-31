@@ -1052,11 +1052,19 @@ export class Session {
   }
 
   /** 这轮真正出现在提示词里的语义事实（不把原文消息和浏览见闻当"已回想的事实"）。 */
-  private recalledForModule(selection: MemorySelection): Array<{ id: string; text: string }> {
-    const selected = new Set([...selection.directIds, ...selection.associatedIds]);
-    return this.memory.facts
+  private async recalledForModule(selection: MemorySelection): Promise<Array<{ id: string; text: string }>> {
+    const selected = [...new Set([...selection.directIds, ...selection.associatedIds])];
+    if (selected.length === 0) return [];
+    // 远程模式本地镜像恒空（this.memory.facts 恒 []，抽取器从未拿到回想上下文）；
+    // 改走 remoteTraceByIds（DB 端按 id 取）。
+    const facts = this.memory.isRemote
+      ? await this.memory.remoteTraceByIds(selected, {
+          scopeId: this.memoryScopeId, includeLegacy: this.includeLegacyMemory,
+        })
+      : this.memory.facts;
+    return facts
       .filter((fact) =>
-        selected.has(fact.id) &&
+        selected.includes(fact.id) &&
         fact.kind === "fact" &&
         fact.source !== "browse" &&
         (fact.binding?.representation === "semantic" || !fact.binding))
@@ -1079,7 +1087,7 @@ export class Session {
     selection: MemorySelection,
   ): Promise<void> {
     if (input.role !== "user") return;
-    const recalled = this.recalledForModule(selection);
+    const recalled = await this.recalledForModule(selection);
 
     const result = await this.extractor.extractFacts({
       text: input.text,
@@ -1129,7 +1137,7 @@ export class Session {
     thoughts: readonly string[];
     now: Date;
   }): Promise<void> {
-    const recalled = this.recalledForModule(input.memorySelection);
+    const recalled = await this.recalledForModule(input.memorySelection);
     const raw = await this.extractor.updateChatState({
       now: input.now,
       conversationId: this.stateConversationId(),
