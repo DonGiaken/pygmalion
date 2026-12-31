@@ -381,7 +381,7 @@ export class SurrealMemoryRepository implements MemoryRepository {
       SELECT sourceId, vector::distance::knn() AS distance
       FROM ${memoryPhysicalTable("memory_trace")}
       WHERE storeId = $sid
-        AND data.embedding <|${limit}, ${MEMORY_SEARCH_EF}|> $q
+        AND data.embedding <|${limit}, ${Math.max(MEMORY_SEARCH_EF, limit)}|> $q
         AND data.archivedAt == NULL
         AND data.supersededBy == NULL
         AND data.kind IN $kinds
@@ -434,7 +434,7 @@ export class SurrealMemoryRepository implements MemoryRepository {
       SELECT sourceId, vector::distance::knn() AS distance
       FROM ${memoryPhysicalTable("memory_trace")}
       WHERE storeId = $sid
-        AND data.embedding <|${limit}, ${MEMORY_SEARCH_EF}|> $q
+        AND data.embedding <|${limit}, ${Math.max(MEMORY_SEARCH_EF, limit)}|> $q
         AND data.kind = "fact"
         AND data.meta != NULL
         AND data.embeddingModel = $model
@@ -603,16 +603,22 @@ export class SurrealMemoryRepository implements MemoryRepository {
         canonical: CANONICAL_SCOPE_ID,
         sources: options.sources,
       };
-      const legacyClause = options.includeLegacy
-        ? ` OR sourceId NOT IN (SELECT VALUE sourceId FROM ${memoryPhysicalTable("memory_binding")} WHERE storeId = $sid)`
-        : "";
+      // ★ LET 预计算一次再 IN $数组：行内子查询逐行重算，实测单次 6.2 秒
+      //   （~1.8k 行 store；9.3k 行的 store 更慢），这是数据库被拖垮的路径之一。
+      const binding = memoryPhysicalTable("memory_binding");
+      const prelude = options.includeLegacy
+        ? `LET $visible = (SELECT VALUE sourceId FROM ${binding} WHERE storeId = $sid AND (data.scopeId = $scope OR data.scopeId = $canonical)); LET $allBound = (SELECT VALUE sourceId FROM ${binding} WHERE storeId = $sid);`
+        : `LET $visible = (SELECT VALUE sourceId FROM ${binding} WHERE storeId = $sid AND (data.scopeId = $scope OR data.scopeId = $canonical));`;
+      const visibleClause = options.includeLegacy
+        ? `AND (sourceId IN $visible OR sourceId NOT IN $allBound)`
+        : `AND sourceId IN $visible`;
       const sql =
+        `${prelude} ` +
         `SELECT sourceId, data FROM ${memoryPhysicalTable("memory_trace")} ` +
         `WHERE storeId = $sid AND data.kind = 'fact' AND data.supersededBy = NULL AND data.archivedAt = NULL ` +
-        `AND data.source IN $sources AND (` +
-        `sourceId IN (SELECT VALUE sourceId FROM ${memoryPhysicalTable("memory_binding")} WHERE storeId = $sid AND (data.scopeId = $scope OR data.scopeId = $canonical))` +
-        `${legacyClause}) ORDER BY data.importance DESC LIMIT ${Math.max(1, Math.min(options.limit, 200))};`;
-      const [rows] = await db.query(sql, params);
+        `AND data.source IN $sources ${visibleClause} ORDER BY data.importance DESC LIMIT ${Math.max(1, Math.min(options.limit, 200))};`;
+      const results = await db.query(sql, params);
+      const rows = lastStatementResult(results);
       if (!Array.isArray(rows)) return [];
       return rows.map((row) => ({
         table: "memory_trace" as const,

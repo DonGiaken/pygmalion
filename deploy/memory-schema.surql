@@ -27,13 +27,22 @@ DEFINE INDEX IF NOT EXISTS memory_v1_activation_store_source_uidx ON pyg_memory_
 DEFINE INDEX IF NOT EXISTS memory_v1_link_store_source_uidx ON pyg_memory_v1_link FIELDS storeId, sourceId UNIQUE;
 
 -- 历史单字段 storeId 索引已被上面的组合索引前导前缀覆盖，删除避免写放大。
+-- ★ 两套历史命名都存在过：显式命名（..._store_idx）与旧版自动命名（<表名>_storeId），
+--   实测线上库残留的是自动命名那套——都删掉。
 REMOVE INDEX IF EXISTS memory_v1_trace_store_idx ON pyg_memory_v1_trace;
+REMOVE INDEX IF EXISTS pyg_memory_v1_trace_storeId ON pyg_memory_v1_trace;
 REMOVE INDEX IF EXISTS memory_v1_evidence_store_idx ON pyg_memory_v1_evidence;
+REMOVE INDEX IF EXISTS pyg_memory_v1_evidence_storeId ON pyg_memory_v1_evidence;
 REMOVE INDEX IF EXISTS memory_v1_episode_store_idx ON pyg_memory_v1_episode;
+REMOVE INDEX IF EXISTS pyg_memory_v1_episode_storeId ON pyg_memory_v1_episode;
 REMOVE INDEX IF EXISTS memory_v1_binding_store_idx ON pyg_memory_v1_binding;
+REMOVE INDEX IF EXISTS pyg_memory_v1_binding_storeId ON pyg_memory_v1_binding;
 REMOVE INDEX IF EXISTS memory_v1_relation_store_idx ON pyg_memory_v1_relation;
+REMOVE INDEX IF EXISTS pyg_memory_v1_relation_storeId ON pyg_memory_v1_relation;
 REMOVE INDEX IF EXISTS memory_v1_activation_store_idx ON pyg_memory_v1_activation;
+REMOVE INDEX IF EXISTS pyg_memory_v1_activation_storeId ON pyg_memory_v1_activation;
 REMOVE INDEX IF EXISTS memory_v1_link_store_idx ON pyg_memory_v1_link;
+REMOVE INDEX IF EXISTS pyg_memory_v1_link_storeId ON pyg_memory_v1_link;
 
 -- ★ 字段索引：没有它们，top-facts 的 ORDER BY data.importance 和
 --   回填的 WHERE data.embeddingModel = NULL 每次全表读完整 data（含 30KB 向量）

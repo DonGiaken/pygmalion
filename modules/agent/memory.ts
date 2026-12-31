@@ -253,6 +253,8 @@ const BACKFILL_IDLE_WAIT_MAX_MS = 30 * 60_000;
  * leaveInteractiveTurn，计数 > 0 表示交互进行中。后台补算（回填）在此期间
  * 暂停让路——嵌入 API 与数据库都让给前台聊天（多个聊天并发用计数器）。
  */
+/** 回填全局收敛：busy 的 storeId（同一 store 全局只允许一路回填循环）。 */
+const backfillBusyStores = new Set<string>();
 let interactiveTurns = 0;
 let lastInteractiveAt = 0;
 /** 聊天层在开始处理一条用户消息时调用。 */
@@ -395,6 +397,12 @@ export class MemoryStore {
   private remoteEmbedBusy = false;
   private trackRemoteEmbedBackfill(): void {
     if (this.remoteEmbedBusy) return;
+    // ★ 全局收敛：多会话各持一个 MemoryStore 但指向同一 storeId——此前各自有
+    //   busy 标志和循环，同一批 unembeddedBatch 行被并行重复嵌入（trace 实测
+    //   两个 batch 一秒内连发）。模块级标志保证同一 store 全局只有一路回填。
+    const storeKey = String(this.repository.storeId);
+    if (backfillBusyStores.has(storeKey)) return;
+    backfillBusyStores.add(storeKey);
     this.remoteEmbedBusy = true;
     this.embedChain = this.embedChain.then(async () => {
       try {
@@ -416,6 +424,7 @@ export class MemoryStore {
           traceEvent("embed-backfill", { batch: batch.length });
         }
         this.remoteEmbedBusy = false;
+        backfillBusyStores.delete(storeKey);
         // ★ 链里只补一批就结束；批间冷却与交互让路在链外排期——
         //   flushEmbeddings() 会 await embedChain，冷却睡眠若留在链内，
         //   聊天中的 flush 会被堵住几分钟（服务器 12-29 实测整轮回复卡死）。
@@ -429,6 +438,7 @@ export class MemoryStore {
           logError("memory/embedChain", error);
         }
         this.remoteEmbedBusy = false;
+        backfillBusyStores.delete(storeKey);
       }
     });
   }
@@ -2171,9 +2181,9 @@ export class MemoryStore {
     if (!ids.length) return;
     if (this.isRemote) {
       // ★ 远程模式本地没有 rows，embedIds 是空操作——新事实的向量只能由回填循环补。
-      //   每次写入新事实就重新武装回填：循环自限（取不到未嵌入批次即停），
-      //   正在跑时 remoteEmbedBusy 守卫直接跳过，当前批之后自然会取到新行。
-      this.trackRemoteEmbedBackfill();
+      //   每次写入走排期器（冷却 + 空闲等待统一生效），不再立即开跑——
+      //   立即触发会绕过批间冷却，多轮聊天 = 连续打嵌入服务（12-29 事故同款）。
+      this.scheduleNextBackfill();
       return;
     }
     // Always handle background rejection immediately. flushEmbeddings surfaces it to the owner.
