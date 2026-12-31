@@ -540,6 +540,24 @@ export class SurrealMemoryRepository implements MemoryRepository {
     });
   }
 
+  /** 图片相关行快照（image / image-detail / image-element；本地镜像的远程替代，条数有界）。 */
+  async imageRecords(): Promise<Array<{ sourceId: string; data: Record<string, unknown> }>> {
+    return bounded("image-records", DB_READ_TIMEOUT_MS, async () => {
+    try {
+      const db = await this.#db();
+      const sql = `SELECT sourceId, data FROM ${memoryPhysicalTable("memory_trace")} WHERE storeId = $sid AND data.kind IN ["image", "image-detail", "image-element"] LIMIT 2000;`;
+      const [rows] = await db.query(sql, { sid: this.storeId });
+      if (!Array.isArray(rows)) return [];
+      return rows.map((r) => ({
+        sourceId: String((r as { sourceId: string }).sourceId),
+        data: (r as { data: Record<string, unknown> }).data,
+      }));
+    } catch (error: unknown) {
+      mapMemoryFailure("image-records", error);
+    }
+    });
+  }
+
   /** 按消息 id 找图片记忆（窗口图片 caption 用；结果恒 ≤1 行）。 */
   async findImageByMessageId(messageId: string): Promise<string | null> {
     return bounded("find-image-by-message", DB_READ_TIMEOUT_MS, async () => {

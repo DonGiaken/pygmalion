@@ -379,6 +379,7 @@ export class MemoryStore {
         this.writeBlocked = false;
         mkdirSync(this.dir, { recursive: true });
         this.refreshRemoteFactCount();
+        await this.refreshRemoteImages();
         this.trackRemoteEmbedBackfill();
         return;
       }
@@ -461,6 +462,24 @@ export class MemoryStore {
       if (interactiveTurns > 0 || Date.now() - lastInteractiveAt < BACKFILL_IDLE_REQUIRED_MS) return;
       this.trackRemoteEmbedBackfill();
     }, BACKFILL_COOLDOWN_MS).unref?.();
+  }
+
+  /** 远程图片行快照（本地镜像恒空；image/detail/element 按 id 与 groupId 直读）。 */
+  private remoteImageRows = new Map<string, { id: string; data: Record<string, unknown> }>();
+  /** 拉取图片行快照（失败记日志，图片功能降级为占位 caption，不阻断）。 */
+  private async refreshRemoteImages(): Promise<void> {
+    const repo = this.repository as unknown as {
+      imageRecords?(): Promise<Array<{ sourceId: string; data: Record<string, unknown> }>>;
+    };
+    if (!repo.imageRecords) return;
+    try {
+      const rows = await repo.imageRecords();
+      const map = new Map<string, { id: string; data: Record<string, unknown> }>();
+      for (const row of rows) map.set(row.sourceId, { id: row.sourceId, data: row.data });
+      this.remoteImageRows = map;
+    } catch (error) {
+      logWarn("memory/remote-images", error);
+    }
   }
 
   private cachedFactCount = -1;
@@ -692,6 +711,19 @@ export class MemoryStore {
         for (const [key, match] of remoteMatches) {
           const binding = bindings.get(match.id);
           if (binding) remoteMatches.set(key, { id: match.id, binding: binding as unknown as MemoryBinding });
+        }
+        // ★ 跨 scope 去重误匹配过滤：text 相同但属于别的 scope/observer 的 fact
+        //   不得当作本 context 的既有事实（否则 graph.bind 抛
+        //   "Cannot merge memories across scopes or observers"，整次写入失败）。
+        if (args.context) {
+          for (const [key, match] of [...remoteMatches]) {
+            if (match.binding && (
+              match.binding.scopeId !== args.context.evidence.scopeId ||
+              match.binding.observerId !== args.context.evidence.observerId
+            )) {
+              remoteMatches.delete(key);
+            }
+          }
         }
       }
     }
@@ -1023,6 +1055,48 @@ export class MemoryStore {
     elements: Array<{ label: string; box: number[] | null; weight: number | null }>;
   } {
     this.assertLoaded();
+    if (this.isRemote) {
+      // 远程：本地镜像恒空；读 load() 拉取的图片行快照（caption 链路的最后一段）。
+      const mainRow = this.remoteImageRows.get(id);
+      if (!mainRow || mainRow.data["kind"] !== "image") {
+        return { main: null, details: [], meta: null, elements: [] };
+      }
+      if (mainRow.data["archivedAt"] != null || mainRow.data["supersededBy"] != null) {
+        return { main: null, details: [], meta: null, elements: [] };
+      }
+      const details = [...this.remoteImageRows.values()]
+        .filter((r) => r.data["kind"] === "image-detail" && r.data["groupId"] === id &&
+          r.data["archivedAt"] == null && r.data["supersededBy"] == null)
+        .map((r) => String(r.data["text"] ?? ""));
+      const elements = [...this.remoteImageRows.values()]
+        .filter((r) => r.data["kind"] === "image-element" && r.data["groupId"] === id &&
+          r.data["archivedAt"] == null && r.data["supersededBy"] == null)
+        .map((r) => {
+          let box: number[] | null = null;
+          let weight: number | null = null;
+          if (typeof r.data["meta"] === "string") {
+            try {
+              const m = JSON.parse(r.data["meta"]) as Record<string, unknown>;
+              if (Array.isArray(m["box"])) box = m["box"].map(Number);
+              if (typeof m["weight"] === "number") weight = m["weight"];
+            } catch (error) {
+              logWarn("memory/image-meta", error);
+            }
+          }
+          return { label: String(r.data["text"] ?? ""), box, weight };
+        });
+      let meta: Record<string, unknown> | null = null;
+      if (typeof mainRow.data["meta"] === "string") {
+        try {
+          meta = JSON.parse(mainRow.data["meta"]) as Record<string, unknown>;
+        } catch (error) {
+          logWarn("memory/main-meta", error);
+          meta = null;
+        }
+      }
+      const main = this.remoteRecordToFact({ id, data: mainRow.data });
+      return { main, details, meta, elements };
+    }
     const main = this.rows.find(
       (row) => row.id === id && row.kind === "image" && this.eligible(row, options),
     );
@@ -1076,17 +1150,19 @@ export class MemoryStore {
   findImageByMessageId(messageId: string, options: RecallOptions = {}): string | null {
     this.assertLoaded();
     if (this.isRemote) {
-      // 远程：本地镜像恒空，图片 caption 此前永远回退占位符。
-      const repo = this.repository as unknown as { findImageByMessageId?(mid: string): Promise<string | null> };
-      if (!repo.findImageByMessageId) return null;
-      return (async () => {
+      // 远程：读 load() 时拉取的图片行快照（本地镜像恒空，caption 此前永远回退占位符）。
+      for (const row of this.remoteImageRows.values()) {
+        const d = row.data;
+        if (d["kind"] !== "image" || typeof d["meta"] !== "string") continue;
+        if (d["archivedAt"] != null || d["supersededBy"] != null) continue;
         try {
-          return await repo.findImageByMessageId!(messageId);
+          const meta = JSON.parse(d["meta"]) as Record<string, unknown>;
+          if (meta["chatMessageId"] === messageId) return row.id;
         } catch (error) {
-          logWarn("memory/findImageByMessageId-remote", error);
-          return null;
+          logWarn("memory/findImageByMessageId", error);
         }
-      })() as unknown as string | null;
+      }
+      return null;
     }
     for (const row of this.rows) {
       if (row.kind !== "image" || !row.meta || !this.eligible(row, options)) continue;
