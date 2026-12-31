@@ -18,7 +18,7 @@ import { errorSummary, logError, logWarn } from "../../shared/log.ts";
 import {
   CANONICAL_SCOPE_ID, MEMORY_TABLES, MemoryConflictError, isId, isObject,
   memoryStoreId, testMemoryRepository,
-  type MemoryCommit, type MemoryRecord, type MemoryMessageSearchInput,
+  type MemoryChange, type MemoryCommit, type MemoryRecord, type MemoryMessageSearchInput,
   type MemoryRepository, type MemorySearchHit, type MemorySearchInput,
   type MemorySnapshot, type MemoryTable,
 } from "./repository.ts";
@@ -521,6 +521,68 @@ export class SurrealMemoryRepository implements MemoryRepository {
       });
     } catch (error: unknown) {
       mapMemoryFailure("match-facts", error);
+    }
+    });
+  }
+
+  /** 按 id 取单条 trace（工作记忆文档等按 id 直读的场景；结果恒 ≤1 行）。 */
+  async getTrace(id: string): Promise<Record<string, unknown> | null> {
+    return bounded("get-trace", DB_READ_TIMEOUT_MS, async () => {
+    try {
+      const db = await this.#db();
+      const sql = `SELECT sourceId, data FROM ${memoryPhysicalTable("memory_trace")} WHERE storeId = $sid AND sourceId = $id LIMIT 1;`;
+      const [rows] = await db.query(sql, { sid: this.storeId, id });
+      const row = (rows as Array<{ data: Record<string, unknown> }> | undefined)?.[0];
+      return row?.data ?? null;
+    } catch (error: unknown) {
+      mapMemoryFailure("get-trace", error);
+    }
+    });
+  }
+
+  /** 图像衍生组展开：groupId ∈ $groups 的 trace id（/api/forget 的 fixed-point 同语义）。 */
+  async traceIdsByGroup(groups: readonly string[]): Promise<string[]> {
+    return bounded("trace-ids-by-group", DB_READ_TIMEOUT_MS, async () => {
+    try {
+      if (groups.length === 0) return [];
+      const db = await this.#db();
+      const sql = `SELECT VALUE sourceId FROM ${memoryPhysicalTable("memory_trace")} WHERE storeId = $sid AND data.groupId IN $groups LIMIT 500;`;
+      const [rows] = await db.query(sql, { sid: this.storeId, groups: [...groups] });
+      if (!Array.isArray(rows)) return [];
+      return rows.map((r) => String(r));
+    } catch (error: unknown) {
+      mapMemoryFailure("trace-ids-by-group", error);
+    }
+    });
+  }
+
+  /** 手动遗忘（/api/forget）：删除记录及其图像衍生组、绑定与关联（与本地 forgetDraft 同语义）。 */
+  async deleteTraces(ids: readonly string[], expectedRevision: number): Promise<number> {
+    return bounded("delete-traces", DB_WRITE_TIMEOUT_MS, async () => {
+    try {
+      const db = await this.#db();
+      // CAS 先校验（同 commitBulkChanges）。
+      await checkOwnerRevision(db, this.storeId, expectedRevision);
+      const [relRows] = await db.query(
+        `SELECT sourceId FROM ${memoryPhysicalTable("memory_relation")} WHERE storeId = $sid AND (data.from IN $ids OR data.to IN $ids);`,
+        { sid: this.storeId, ids: [...ids] },
+      );
+      const relationIds = Array.isArray(relRows)
+        ? relRows.map((r) => String((r as { sourceId: string }).sourceId))
+        : [];
+      const changes: MemoryChange[] = [
+        ...ids.map((id) => ({ table: "memory_trace" as const, id, data: null })),
+        ...ids.map((id) => ({ table: "memory_binding" as const, id, data: null })),
+        ...relationIds.map((id) => ({ table: "memory_relation" as const, id, data: null })),
+      ];
+      return await commitBulkChanges(db, this.storeId, {
+        expectedRevision,
+        operationId: `forget:${ids[0] ?? "unknown"}`,
+        changes,
+      });
+    } catch (error: unknown) {
+      if (error instanceof MemoryConflictError) throw error;
+      mapMemoryFailure("delete-traces", error);
     }
     });
   }

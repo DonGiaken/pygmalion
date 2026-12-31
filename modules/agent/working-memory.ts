@@ -174,7 +174,7 @@ export class WorkingMemoryStore {
     options: { legacyFallback?: boolean } = {},
   ): Promise<ConversationWorkingMemory> {
     const id = conversationDocId(conversationId);
-    const raw = this.memory.getWorkingDocument(id);
+    const raw = await this.memory.getWorkingDocument(id);
     if (raw !== null) return normalizeConversation(raw, conversationId, now);
 
     const chatState = loadChatState(this.memoryDir, conversationId, now);
@@ -200,7 +200,7 @@ export class WorkingMemoryStore {
   }
 
   async loadGlobal(now: Date): Promise<GlobalWorkingMemory> {
-    const raw = this.memory.getWorkingDocument(GLOBAL_DOC_ID);
+    const raw = await this.memory.getWorkingDocument(GLOBAL_DOC_ID);
     if (raw !== null) return normalizeGlobal(raw, now);
 
     const virgoState = loadVirgoState(this.memoryDir, now);

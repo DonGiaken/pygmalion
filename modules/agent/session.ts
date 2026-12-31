@@ -1217,16 +1217,18 @@ export class Session {
    * ★ 只取最重要的 12 条事实的关键词：记忆很大，行为调节只该看
    *   她现在最上心的那部分（和窗口/检索的取舍同一个道理）。
    */
-  private scopedTopFacts(limit: number) {
-    return this.memory.topByImportance(limit, ["user", "inference"], {
+  private async scopedTopFacts(limit: number): Promise<Fact[]> {
+    // ★ 远程模式本地镜像恒空，topByImportance 恒返回 []（"记忆→行为"通道失效）；
+    //   recallTop 有远程分支（DB 端排序），改走它。
+    return this.memory.recallTop(limit, ["user", "inference"], {
       scopeId: this.memoryScopeId,
       includeLegacy: this.includeLegacyMemory,
     });
   }
 
-  private memoryTopicsForSignals(): Set<string> {
+  private async memoryTopicsForSignals(): Promise<Set<string>> {
     const topics = new Set<string>();
-    for (const fact of this.scopedTopFacts(12)) {
+    for (const fact of await this.scopedTopFacts(12)) {
       for (const kw of fact.keywords ?? []) {
         if (kw.trim()) topics.add(kw.trim());
       }
@@ -1240,7 +1242,7 @@ export class Session {
    * ★ 关键：它不在这轮说出来，而是排到 20 分钟–6 小时之后。
    *   到点之后，她可能不接你当前的话，直接说这件事。
    */
-  private scheduleAfterthought(userText: string, agentText: string): void {
+  private async scheduleAfterthought(userText: string, agentText: string): Promise<void> {
     // ★ attemptRate 是**基准尝试率**，不是最终概率。
     //   和 acts 一样，每轮按实时状态调制（behavior.json 的 modifiers["afterthought"]）：
     //   比如你难受时她更容易被打动（×高），没精力/退缩/只是打招呼时几乎不留余念（×低）。
@@ -1257,7 +1259,7 @@ export class Session {
       consecutiveQuestions: this.countConsecutiveQuestions(),
       verbosity: this.verbosity,
     });
-    const memoryX = memoryMultipliers(this.behavior, this.memoryTopicsForSignals());
+    const memoryX = memoryMultipliers(this.behavior, await this.memoryTopicsForSignals());
     const attemptRate = applyModifiers(
       baseRate,
       this.behavior.modifiers?.["afterthought"],
@@ -1813,7 +1815,7 @@ export class Session {
         consecutiveQuestions: this.countConsecutiveQuestions(),
         verbosity: this.verbosity,
         // ★ 记忆 → 行为：近期记忆的关键词，命中 memoryModifiers 时调概率
-        memoryTopics: this.memoryTopicsForSignals(),
+        memoryTopics: await this.memoryTopicsForSignals(),
       },
       this.rng,
     );
@@ -2121,7 +2123,7 @@ export class Session {
     // actual assistant utterances to the chatlog, context and generated episodic memory.
 
     // 余念生成放到后台（只产出"资料"，绝不强制发送）
-    this.scheduleAfterthought(userText, agentText);
+    await this.scheduleAfterthought(userText, agentText);
 
     // 聊天状态更新也放后台：它要看到这一轮双方说了什么，下一次回想前 flush 会等它。
     this.trackEphemeral(this.updateChatStateAfterTurn({
@@ -2156,7 +2158,7 @@ export class Session {
       now: this.clock(),
       pronoun: this.persona.config.pronoun ?? "她",
       personaText: this.persona.personaText,
-      facts: this.scopedTopFacts(10).map((f) =>
+      facts: (await this.scopedTopFacts(10)).map((f) =>
         f.binding ? `[${f.binding.epistemic}；主体${f.binding.subjectIds.length ? "已绑定" : "未确认"}] ${f.text}` : f.text,
       ),
       affectText: [

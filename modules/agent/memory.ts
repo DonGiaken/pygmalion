@@ -1501,7 +1501,35 @@ export class MemoryStore {
 
   /** Delete a representation and image descendants/links. Not a full source/chatlog privacy erasure. */
   async forget(id: string): Promise<boolean> {
-    return this.mutate((draft) => draft.forgetDraft(id));
+    if (!this.isRemote) return this.mutate((draft) => draft.forgetDraft(id));
+    // 远程：删除记录及其图像衍生组、绑定与关联（与本地 forgetDraft 的 fixed-point 同语义）。
+    try {
+      const repo = this.repository as unknown as {
+        getTrace?(id: string): Promise<Record<string, unknown> | null>;
+        traceIdsByGroup?(groups: readonly string[]): Promise<string[]>;
+        deleteTraces?(ids: readonly string[], expectedRevision: number): Promise<number>;
+      };
+      const record = await repo.getTrace?.(id);
+      if (!record) return false;
+      const ids = new Set<string>([id]);
+      // fixed-point 展开图像衍生组
+      for (let changed = true; changed && ids.size < 500;) {
+        changed = false;
+        const more = await repo.traceIdsByGroup?.([...ids]) ?? [];
+        for (const extra of more) if (!ids.has(extra)) { ids.add(extra); changed = true; }
+      }
+      const revision = await this.repository.getRevision?.() ?? this.revision;
+      const next = await repo.deleteTraces?.([...ids], revision);
+      if (next !== undefined) this.revision = next;
+      return true;
+    } catch (error) {
+      if (error instanceof MemoryConflictError) {
+        // 冲突：重载后重试一次（同 commit 语义）
+        try { await this.reload(); } catch (reloadError) { logError("memory/forget-reload", reloadError); }
+        throw error;
+      }
+      throw error;
+    }
   }
 
   private forgetDraft(id: string): boolean {
@@ -1934,7 +1962,7 @@ export class MemoryStore {
       });
     };
     if (this.repository.searchMessages) {
-      // KNN 在 SurrealDB 的 HNSW 索引上做；只取回 id/distance，结果仍在当前快照里校验 scope。
+      // KNN 在 SurrealDB 的 HNSW 索引上做；只取回 id/distance。
       const candidateLimit = Math.min(500, Math.max(200, limit * 4));
       const found = await this.repository.searchMessages({
         queryVector: Array.from(queryVec),
@@ -1946,9 +1974,51 @@ export class MemoryStore {
         createdFrom: options.createdFrom,
         createdTo: options.createdTo,
       });
-      for (const hit of found) {
-        const row = this.rowById.get(hit.id);
-        if (row) pushHit(row, Math.max(0, 1 - hit.distance));
+      // ★ 远程模式本地镜像恒空：rowById 永远 miss，recall 工具此前恒 0 命中。
+      //   改为从库取回记录与绑定，再按与本地 pushHit 完全相同的规则过滤。
+      if (found.length > 0) {
+        const repo = this.repository as unknown as {
+          fetchTracesByIds(ids: readonly string[], options: { scopeId: string; includeLegacy: boolean }): Promise<MemoryRecord[]>;
+          getBindings?(ids: readonly string[]): Promise<Map<string, Record<string, unknown>>>;
+        };
+        const records = await repo.fetchTracesByIds(found.map((hit) => hit.id), {
+          scopeId: options.scopeId, includeLegacy: false,
+        });
+        const byId = new Map(records.map((r) => [r.id, r]));
+        const bindings = await repo.getBindings?.(found.map((hit) => hit.id)) ?? new Map();
+        const beforeSec = options.beforeAt === undefined ? undefined : options.beforeAt / 1000;
+        for (const hit of found) {
+          const record = byId.get(hit.id);
+          if (!record) continue;
+          const data = record.data as Record<string, unknown>;
+          if (data["kind"] !== "fact" || data["meta"] == null) continue;
+          let meta: Record<string, unknown> | null = null;
+          try {
+            const parsed = JSON.parse(String(data["meta"])) as unknown;
+            if (parsed && typeof parsed === "object") meta = parsed as Record<string, unknown>;
+          } catch (error) { logWarn("memory/recallMessages-meta", error); }
+          const rawText = meta && typeof meta["rawText"] === "string" ? meta["rawText"] : "";
+          if (!rawText) continue;
+          const binding = bindings.get(hit.id);
+          if (!binding || binding["scopeId"] !== options.scopeId) continue;
+          const createdAt = Number(data["createdAt"] ?? 0);
+          if (beforeSec !== undefined && createdAt >= beforeSec) continue;
+          if (options.createdFrom !== undefined && createdAt < options.createdFrom) continue;
+          if (options.createdTo !== undefined && createdAt >= options.createdTo) continue;
+          const similarity = Math.max(0, 1 - hit.distance);
+          if (similarity < RETRIEVAL_MIN_SIM) continue;
+          const role = meta && meta["role"] === "assistant" ? "assistant" : "user";
+          const subjects = Array.isArray(binding["subjectIds"]) ? binding["subjectIds"] as string[] : [];
+          hits.push({
+            id: hit.id,
+            chatMessageId: meta && typeof meta["chatMessageId"] === "string" ? meta["chatMessageId"] : "",
+            senderId: subjects[0] ?? "",
+            role,
+            text: rawText,
+            createdAt,
+            score: similarity,
+          });
+        }
       }
     } else {
       for (const row of this.rows) {
@@ -2022,8 +2092,30 @@ export class MemoryStore {
    *   它只是 owner 内的一条 kind="working" 记录；不会进入 facts/retrieve/遗忘。
    *   这样工作记忆和长期记忆共享数据库，但查询、语义检索、衰减完全分开。
    */
-  getWorkingDocument(id: string): unknown | null {
+  async getWorkingDocument(id: string): Promise<unknown | null> {
     this.assertLoaded();
+    if (this.isRemote) {
+      // ★ 远程模式本地镜像恒空：直接按 id 读库。否则每次启动都以为没有工作记忆，
+      //   重建默认值并覆盖真实文档——工作记忆被反复清空的根因（12-30 审计）。
+      try {
+        const repo = this.repository as unknown as {
+          getTrace?(id: string): Promise<Record<string, unknown> | null>;
+        };
+        if (!repo.getTrace) return null;
+        const data = await repo.getTrace(id);
+        if (!data) return null;
+        if (data["kind"] !== "working" || typeof data["meta"] !== "string") return null;
+        try {
+          return JSON.parse(data["meta"]) as unknown;
+        } catch (error) {
+          logWarn("memory/working-document", error);
+          return null;
+        }
+      } catch (error) {
+        logWarn("memory/working-document-remote", error);
+        return null;
+      }
+    }
     const row = this.rowById.get(id);
     if (!row || row.kind !== "working" || !row.meta) return null;
     try {
