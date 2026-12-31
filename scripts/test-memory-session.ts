@@ -570,7 +570,10 @@ try {
   await delayedFailure.session.respond("小林换工作");
   delayedFailure.session.logAgentMessage("实际送达后写回失败");
   await assert.rejects(delayedFailure.session.flush(), /后台记忆任务失败/);
-  await assert.rejects(delayedFailure.session.respond("再次聊天"), /后台记忆任务失败/);
+  // ★ 新契约（服务器 12-30 事故定稿）：瞬时后台失败报告一次即清除，
+  //   不得永久卡死后续回合——死 bot 直到重启正是旧行为造成的。
+  const recovered = await delayedFailure.session.respond("再次聊天");
+  assert.equal(recovered.length, 1, "瞬时后台失败不得永久卡死会话");
 
   const embeddingFailure = makeSession();
   embeddingFailure.session.memory.flushEmbeddings = async () => { throw new Error("synthetic vector commit failure"); };

@@ -1213,7 +1213,9 @@ export class MemoryStore {
         return [];
       }
     }
-    const scopeId = options.scopeId ?? (this.rows.length === 0 ? "avatar" : "");
+    // ★ scope 缺省值不得是空串——surreal.ts 里 falsy scopeId 会完全禁用 scope 过滤
+    //   （= 跨 scope 检索）；默认用像级 scope。
+    const scopeId = options.scopeId ?? "avatar";
     const hits = await repo.search({
       queryVector: queryVector ? Array.from(queryVector) : [],
       dimension: queryVector?.length ?? 0,
@@ -1223,14 +1225,23 @@ export class MemoryStore {
       sources: options.sources,
       scopeId,
       includeLegacy: options.includeLegacy === true,
+      // ★ 规划器的日期范围必须传下去（此前静默丢弃，时间过滤形同虚设）。
+      ...(options.createdFrom !== undefined ? { createdFrom: options.createdFrom } : {}),
+      ...(options.createdTo !== undefined ? { createdTo: options.createdTo } : {}),
     });
     if (hits.length === 0) return [];
     const records = await repo.fetchTracesByIds(hits.map((hit) => hit.id), {
       scopeId, includeLegacy: options.includeLegacy === true,
     });
     const byId = new Map(records.map((r) => [r.id, r]));
-    return hits.map((hit) => this.remoteRecordToFact({ id: hit.id, data: byId.get(hit.id)?.data ?? {} }))
-      .filter((fact) => fact.text !== "");
+    return hits
+      .map((hit) => ({
+        hit,
+        fact: this.remoteRecordToFact({ id: hit.id, data: byId.get(hit.id)?.data ?? {} }),
+      }))
+      // ★ 相似度阈值：KNN 能返回 distance≈0.95 的无关结果，必须与本地路径同款过滤。
+      .filter(({ hit, fact }) => fact.text !== "" && Math.max(0, 1 - hit.distance) >= RETRIEVAL_MIN_SIM)
+      .map(({ fact }) => fact);
   }
 
   /** 远程一跳联想（同 associationsOf 形状）。 */
@@ -1268,6 +1279,8 @@ export class MemoryStore {
         if (!record) continue;
         const d = record.data;
         if (d["kind"] !== "fact" && d["kind"] !== "image") continue;
+        // ★ 已归档/已被取代的记忆不得通过联想复活。
+        if (d["archivedAt"] != null || d["supersededBy"] != null) continue;
         list.push({
           id: other, text: String(d["text"] ?? ""), kind: String(d["kind"] ?? "fact"),
           strength: weight,
@@ -2088,13 +2101,15 @@ export class MemoryStore {
       // ★ 不再逐批 fetch 整条记录（含向量）再整条回写——旧路径每 64 条一轮
       //   fetch+getRevision+commit，向量 30KB/条在网络上白跑两趟，还放大写放大。
       const repo = this.repository as unknown as {
-        forgetCandidates(now: number, lookbackSec: number): Promise<Array<{ id: string; strength: number; stability: number; updatedAt: number; source: string }>>;
+        forgetCandidates(now: number, lookbackSec: number): Promise<Array<{ id: string; strength: number; stability: number; strengthAt: number | null; updatedAt: number; source: string }>>;
         archiveTraces(ids: readonly string[], stamp: number, expectedRevision: number): Promise<number>;
       };
       const candidates = await repo.forgetCandidates(stamp, 86400);
       const toArchive: string[] = [];
       for (const c of candidates) {
-        const anchorSec = c.updatedAt;
+        // ★ 衰减锚点是 strengthAt（回想强化更新它）；此前用 updatedAt 导致
+        //   强化过的记忆仍从创建时刻衰减、按原计划被归档。
+        const anchorSec = c.strengthAt ?? c.updatedAt;
         const days = Math.max(0, (stamp - anchorSec) / 86400);
         const effective = Math.max(0, Math.min(1, c.strength * Math.pow(2, -days / (c.stability || 30))));
         if (effective < 0.02) toArchive.push(c.id);

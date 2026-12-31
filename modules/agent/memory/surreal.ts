@@ -114,13 +114,20 @@ interface RemoteSurrealOptions extends SharedConnectionOptions {
 let sharedClient: Surreal | null = null;
 let sharedConnect: Promise<Surreal> | null = null;
 
-/** The one client every repository uses. Connect happens exactly once per process;
+/** The one client every repository uses. Connect happens once per process;
  *  on failure the error is thrown and logged — no self-made reconnect/retry loop.
+ *  ★ 但失败不得被永久缓存：数据库重启后（服务已恢复），下一次调用重新尝试连接；
+ *    重试由调用方决定（有界等待兜底），不是自造重连循环。
  *  After a successful connect the SDK (with the official authentication resolver)
  *  owns reconnection and session renewal. */
 function sharedMemoryClient(options: SharedConnectionOptions): Promise<Surreal> {
   if (sharedClient) return Promise.resolve(sharedClient);
-  sharedConnect ??= openSharedMemoryClient(options);
+  if (!sharedConnect) {
+    sharedConnect = openSharedMemoryClient(options).catch((error: unknown) => {
+      sharedConnect = null;
+      throw error;
+    });
+  }
   return sharedConnect;
 }
 
@@ -231,9 +238,26 @@ async function bumpOwnerRevision(db: Surreal, storeId: string, expectedRevision:
   await db.query(`INSERT INTO ${MEMORY_PREFIX}owner { storeId: $sid, data: { revision: $rev } };`, { sid: storeId, rev });
 }
 
+/**
+ * CAS 先校验：revision 已过期就不落任何数据。
+ * ★ 此前"先写数据、后查 CAS"——冲突时并发写者的内容已被覆盖，重试变成
+ *   整条内容 last-writer-wins（working-global、binding.evidenceIds 丢更新）。
+ *   先校验（读一次）+ 写后条件 UPDATE（原子兜底）双保险。
+ */
+async function checkOwnerRevision(db: Surreal, storeId: string, expectedRevision: number): Promise<void> {
+  const [owners] = await db.query(`SELECT data FROM ${MEMORY_PREFIX}owner WHERE storeId = $sid;`, { sid: storeId });
+  const rows = Array.isArray(owners) ? owners as Array<{ data?: unknown }> : [];
+  const current = rows.length === 0
+    ? 0
+    : Number((rows[0]!.data as Record<string, unknown> | undefined)?.["revision"] ?? 0);
+  if (current !== expectedRevision) throw new MemoryConflictError();
+}
+
 // ------------------------------------------------------------ 批量提交（官方脚本执行）
 
 async function commitBulkChanges(db: Surreal, storeId: string, input: MemoryCommit): Promise<number> {
+  // ★ CAS 先校验后写：revision 过期 = 绝不覆盖并发写者已落的内容。
+  await checkOwnerRevision(db, storeId, input.expectedRevision);
   // 按「条数 × payload 字节数」切批：500 条无向量小记录没问题，但向量记录 30KB/条，
   // 500 条 = 15MB 单脚本，会把 512m 库容器打爆（导入 9217 条含向量记录的事故同款）。
   const batches: Array<typeof input.changes> = [];
@@ -529,6 +553,8 @@ export class SurrealMemoryRepository implements MemoryRepository {
     try {
       if (ids.length === 0) return expectedRevision;
       const db = await this.#db();
+      // ★ CAS 先校验后写（与 commit 同款，防止过期快照归档覆盖并发写者的状态）。
+      await checkOwnerRevision(db, this.storeId, expectedRevision);
       const statements: string[] = [];
       const params: Record<string, unknown> = { sid: this.storeId, stamp };
       for (let i = 0; i < ids.length; i += BULK_BATCH) {
@@ -614,12 +640,12 @@ export class SurrealMemoryRepository implements MemoryRepository {
   }
 
   /** 遗忘候选（轻字段投影，结果以时间为界，不上传向量/全文）。 */
-  async forgetCandidates(now: number, lookbackSec: number): Promise<Array<{ id: string; strength: number; stability: number; updatedAt: number; source: string }>> {
+  async forgetCandidates(now: number, lookbackSec: number): Promise<Array<{ id: string; strength: number; stability: number; strengthAt: number | null; updatedAt: number; source: string }>> {
     return bounded("forget-candidates", DB_READ_TIMEOUT_MS, async () => {
     try {
       const db = await this.#db();
       const sql =
-        `SELECT sourceId, data.strength, data.stability, data.updatedAt, data.source FROM ${memoryPhysicalTable("memory_trace")} ` +
+        `SELECT sourceId, data.strength, data.stability, data.strengthAt, data.updatedAt, data.source FROM ${memoryPhysicalTable("memory_trace")} ` +
         `WHERE storeId = $sid AND data.kind = 'fact' AND data.source != 'canonical' ` +
         `AND data.archivedAt = NULL AND data.supersededBy = NULL AND data.updatedAt < $cutoff LIMIT 2000;`;
       const [rows] = await db.query(sql, { sid: this.storeId, cutoff: now - lookbackSec });
@@ -631,6 +657,7 @@ export class SurrealMemoryRepository implements MemoryRepository {
           id: String(r["sourceId"]),
           strength: Number(d["strength"] ?? 0),
           stability: Number(d["stability"] ?? 30),
+          strengthAt: d["strengthAt"] == null ? null : Number(d["strengthAt"]),
           updatedAt: Number(d["updatedAt"] ?? 0),
           source: String(d["source"] ?? ""),
         };
@@ -663,6 +690,19 @@ export class SurrealMemoryRepository implements MemoryRepository {
           params[`id${j}`] = entry.id;
         });
         await db.query(statements.join("\n"), params);
+      }
+      // ★ 向量落库后 bump revision：其他会话的 refresh() 靠 revision 感知变化，
+      //   此前从不 bump，别的 store 永远看不到新向量。
+      try {
+        const revision = await readRevision(db, this.storeId);
+        await bumpOwnerRevision(db, this.storeId, revision);
+      } catch (error) {
+        if (error instanceof MemoryConflictError) {
+          // 向量已写入；revision 冲突说明并发写者刚 bump 过，无需再 bump。
+          logWarn("memory/embed-revision-bump", error);
+        } else {
+          throw error;
+        }
       }
     } catch (error: unknown) {
       mapMemoryFailure("embed-backfill", error);

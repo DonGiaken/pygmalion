@@ -2275,7 +2275,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
     const searchMemory = searchSession.memory;
     const searchConversationId = searchConvParam || convIdFor(searchAvatar.id);
     const searchOptions = {
-      scopeId: `${searchAvatar.currentPersona}:${searchConversationId}`,
+      scopeId: avatarMemoryScope(searchAvatar.id),
       includeLegacy: currentIdentity().role === "host",
     };
     const searchParticipant = userParticipantForContact(currentContactId());

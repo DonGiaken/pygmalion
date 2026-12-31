@@ -927,7 +927,11 @@ export class Session {
 
   private async rememberInput(input: ChatMemoryInput, touchRelated = true): Promise<boolean> {
     await this.ready();
-    await this.memory.refresh();
+    try {
+      await this.memory.refresh();
+    } catch (error) {
+      logWarn("session/remember-refresh", error);
+    }
     const result = await rememberChatMessage(this.memory, this.extractor, input);
     if (result.ratingFailed) traceEvent("memory-rating-failed", { messageId: input.id });
     if (result.created && input.role === "user") {
@@ -1008,20 +1012,32 @@ export class Session {
       associationsOf?: (ids: readonly string[], options: unknown) => unknown;
       spread?: (ids: readonly string[], now: Date, options: unknown) => Fact[];
     };
-    const direct = plan.sources.length > 0
-      ? (typeof memoryAny.recallRetrieve === "function"
-        ? await memoryAny.recallRetrieve(memoryQuery, memoryLimit, now, options)
-        : memoryAny.retrieve?.(memoryQuery, memoryLimit, now, options) ?? [])
-      : [];
+    let direct: Fact[] = [];
+    let hints: Map<string, Array<{ id: string; text: string; kind: string; strength: number; source?: string }>> = new Map();
+    let related: Fact[] = [];
+    try {
+      direct = plan.sources.length > 0
+        ? (typeof memoryAny.recallRetrieve === "function"
+          ? await memoryAny.recallRetrieve(memoryQuery, memoryLimit, now, options)
+          : memoryAny.retrieve?.(memoryQuery, memoryLimit, now, options) ?? [])
+        : [];
+      hints =
+        typeof memoryAny.recallAssociations === "function"
+          ? await memoryAny.recallAssociations(direct.map((fact) => fact.id), options)
+          : (memoryAny.associationsOf?.(direct.map((fact) => fact.id), options)
+            ?? new Map()) as Map<string, Array<{ id: string; text: string; kind: string; strength: number; source?: string }>>;
+      related = typeof memoryAny.recallSpread === "function"
+        ? await memoryAny.recallSpread(direct.map((fact) => fact.id), now, options)
+        : memoryAny.spread?.(direct.map((fact) => fact.id), now, options) ?? [];
+    } catch (error) {
+      // ★ 健壮性：远程召回失败（断连/超时）降级为空召回继续本轮，
+      //   绝不因一次数据库操作让整条消息失败（12-30 事故的触发点之一）。
+      logWarn("session/activation-recall", error);
+      direct = [];
+      hints = new Map();
+      related = [];
+    }
     const directIds = [...new Set(direct.map((fact) => fact.id))];
-    const hints: Map<string, Array<{ id: string; text: string; kind: string; strength: number; source?: string }>> =
-      typeof memoryAny.recallAssociations === "function"
-        ? await memoryAny.recallAssociations(direct.map((fact) => fact.id), options)
-        : (memoryAny.associationsOf?.(direct.map((fact) => fact.id), options)
-          ?? new Map()) as Map<string, Array<{ id: string; text: string; kind: string; strength: number; source?: string }>>;
-    const related = typeof memoryAny.recallSpread === "function"
-      ? await memoryAny.recallSpread(direct.map((fact) => fact.id), now, options)
-      : memoryAny.spread?.(direct.map((fact) => fact.id), now, options) ?? [];
     const associatedIds = [...new Set([
       ...direct.flatMap((fact) => (hints.get(fact.id) ?? []).map((hint) => hint.id)),
       ...related.map((fact) => fact.id),
@@ -1304,7 +1320,14 @@ export class Session {
       await Promise.all([...this.pendingTasks]);
     }
     await this.memory.flushEmbeddings();
-    if (this.memoryWriteFailure) throw this.memoryWriteFailure;
+    if (this.memoryWriteFailure) {
+      // ★ 报告一次即清除：失败已让调用方看见（本轮拒绝），绝不允许一个瞬时
+      //   失败把会话永久卡死——服务器 12-30 事故：一次 CallTerminatedError 后
+      //   每轮 flush 都抛同一个旧错误，永远走不到 refresh()，死 bot 直到重启。
+      const failure = this.memoryWriteFailure;
+      this.memoryWriteFailure = null;
+      throw failure;
+    }
   }
 
   private save(): void {
@@ -1714,14 +1737,17 @@ export class Session {
 
   private async respondTurn(userText: string, options: RespondOptions): Promise<string[]> {
     this.lastTurnSilent = false;
-    // ★ flush 失败必须显式失败：它代表后台记忆写没落地（测试契约：拒绝而非静默）。
-    await this.flush();
-    // 同一像的其它会话可能已写入；原文写回与行为取材前先刷新，不能等到构建 prompt 才刷新。
+    // ★ 先 refresh 再 flush：refresh 的 reload 会清 writeBlocked，
+    //   避免"flush 因 writeBlocked 抛错 → 永远走不到 refresh 清标志"的死锁。
+    //   同一像的其它会话可能已写入；原文写回与行为取材前先刷新。
     try {
       await this.memory.refresh();
     } catch (error) {
       logWarn("session/refresh", error);
     }
+    // ★ flush 失败必须显式失败：它代表后台记忆写没落地（测试契约：拒绝而非静默）；
+    //   但 flush 内部是"报告一次即清除"，下一次回合不再被同一个旧错误卡住。
+    await this.flush();
     await this.workingMemory.refresh();
 
     const modelText = options.modelText ?? userText;
@@ -1875,30 +1901,41 @@ export class Session {
       const now = this.clock();
       const limit = plan.createdFrom !== undefined || plan.createdTo !== undefined
         ? TIME_RANGE_MEMORY_LIMIT : 12;
-      let facts = plan.sources.length > 0
-        ? await this.memory.recallRetrieve(memoryQuery, limit, now, retrievalOptions) : [];
-      const seen = new Set(facts.map((fact) => fact.id));
-      if (topicQuery && plan.sources.length > 0) {
-        for (const fact of await this.memory.recallRetrieve(topicQuery, 4, now, retrievalOptions)) {
-          if (facts.length >= 18 || seen.has(fact.id)) continue;
-          seen.add(fact.id);
-          facts.push(fact);
+      let facts: Fact[] = [];
+      let hints: Map<string, Array<{ id: string; text: string; kind: string; strength: number }>> = new Map();
+      let related: Fact[] = [];
+      try {
+        facts = plan.sources.length > 0
+          ? await this.memory.recallRetrieve(memoryQuery, limit, now, retrievalOptions) : [];
+        const seen = new Set(facts.map((fact) => fact.id));
+        if (topicQuery && plan.sources.length > 0) {
+          for (const fact of await this.memory.recallRetrieve(topicQuery, 4, now, retrievalOptions)) {
+            if (facts.length >= 18 || seen.has(fact.id)) continue;
+            seen.add(fact.id);
+            facts.push(fact);
+          }
         }
-      }
-      const topic = activeTopic(this.chatState);
-      if (topic && topic.sourceMemoryIds.length > 0) {
-        const topicFacts = await this.memory.remoteTraceByIds([...topic.sourceMemoryIds].slice(0, 3), retrievalOptions);
-        for (const fact of topicFacts) {
-          if (facts.length >= 18 || seen.has(fact.id)) continue;
-          seen.add(fact.id);
-          facts.push(fact);
+        const topic = activeTopic(this.chatState);
+        if (topic && topic.sourceMemoryIds.length > 0) {
+          const topicFacts = await this.memory.remoteTraceByIds([...topic.sourceMemoryIds].slice(0, 3), retrievalOptions);
+          for (const fact of topicFacts) {
+            if (facts.length >= 18 || seen.has(fact.id)) continue;
+            seen.add(fact.id);
+            facts.push(fact);
+          }
         }
+        hints = await this.memory.recallAssociations(facts.map((fact) => fact.id), retrievalOptions);
+        related = await this.memory.recallSpread(
+          [...new Set([...facts.map((fact) => fact.id), ...(topic?.sourceMemoryIds ?? [])])],
+          now, retrievalOptions,
+        );
+      } catch (error) {
+        // ★ 健壮性：远程召回失败降级为空召回，回复照常生成（不注入记忆上下文）。
+        logWarn("session/prompt-recall", error);
+        facts = [];
+        hints = new Map();
+        related = [];
       }
-      const hints = await this.memory.recallAssociations(facts.map((fact) => fact.id), retrievalOptions);
-      const related = await this.memory.recallSpread(
-        [...new Set([...facts.map((fact) => fact.id), ...(topic?.sourceMemoryIds ?? [])])],
-        now, retrievalOptions,
-      );
       precomputed = { facts, hints, related };
     }
 
