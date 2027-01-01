@@ -425,9 +425,9 @@ export interface PromptContext {
   thoughts?: readonly string[];
   /** 当前会话的短期工作状态（话题、未接上的话头、语气/长度倾向） */
   chatState?: ChatState;
-  /** Virgo 自己的短期状态（跨会话） */
+  /** 这个像自己的短期状态（在这个像自己的会话间共享） */
   ownState?: VirgoState;
-  /** 她自己的全局驱动力：表达欲/分享欲 */
+  /** 她自己的驱动力：表达欲/分享欲（只属于这个像） */
   drives?: { expression: number; sharing: number };
   /** 当前联系人的称呼：host 用「他」，guest 用显示名。 */
   contactName?: string;

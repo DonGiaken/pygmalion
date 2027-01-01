@@ -172,7 +172,7 @@ messages = [
   `delivered.notice`（带 messageId / groupSpeaker / avatarId / personaId）。
   像模块收到后才调用 `logAgentMessage`：更新自己的窗口、状态、驱动力
   （表达欲/分享欲下降）与自身发言记忆。
-- 这样遵守"生成不等于送达"：说出去才记账；QQ 群和网页直聊/群聊共用这条路径。
+- 这样遵守"生成不等于送达"：说出去才记账；网页直聊/群聊共用这条路径。
 - 群聊里每条消息（人类或像）都会广播给所有像；像是否接话由模型结合内容
   （是否相关、有没有 @ 自己）和表达欲判断。连发上限 `PYGMALION_GROUP_BOT_LIMIT`
   处使用 `forceSilent`：消息仍送达/记账，但不再产生下一轮回复。

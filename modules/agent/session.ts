@@ -344,7 +344,7 @@ export class Session {
   private workingMemory: WorkingMemoryStore;
   /** 可能触发主动话题的候选（先落在工作记忆里，后续接触发链） */
   private topicOpportunities: TopicSeed[];
-  /** 她自己的全局驱动力：表达欲 / 分享欲。跨会话共享。 */
+  /** 她自己的驱动力：表达欲 / 分享欲。只属于这个像，在这个像自己的会话间共享。 */
   private drives: WorkingDrives;
 
   /** 聊天记录库（注入才有"翻记录"能力；为 null 时她只能看窗口） */
@@ -728,14 +728,14 @@ export class Session {
     await this.persistConversationWorkingMemory();
   }
 
-  /** 同步代码里要写回全局状态时用；失败进 trackEphemeral 日志，不阻断发送。 */
+  /** 同步代码里要写回这个像自己的状态时用；失败进 trackEphemeral 日志，不阻断发送。 */
   private saveGlobalSoon(): void {
     this.trackEphemeral(this.persistGlobalWorkingMemory());
   }
 
   /**
    * 旧 affect.json 是单联系人时代的完整状态。
-   * 第一次遇到时把关系字段归给 host，文件只保留全局 mood；幂等。
+   * 第一次遇到时把关系字段归给 host，文件只保留这个像自己的 mood；幂等。
    */
   private migrateLegacyAffect(): void {
     const path = join(this.memoryDir, "affect.json");
@@ -761,7 +761,7 @@ export class Session {
     saveGlobalAffect(path, global);
   }
 
-  /** 从持久层取最新的全局状态 + 当前关系；各自按自己的时间衰减。 */
+  /** 从持久层取这个像最新的状态 + 当前关系；各自按自己的时间衰减。 */
   private refreshAffectFromStorage(now: Date): void {
     if (!this.avatarId || !this.contactId) return;
     const baseline = this.persona.config.moodBaseline ?? 0.1;
@@ -1162,7 +1162,7 @@ export class Session {
    * 回复之后更新当前聊天状态：话题、open loops、短期语气/长度、新话题种子。
    *
    * 这是缓存，不是长期记忆；失败/格式不对时保留旧状态，只刷新时间戳。
-   * 全局 VirgoState 只接收"这次会话留下的整体倾向"，不接收话题内容。
+   * 像自己的 VirgoState 只接收"这次会话留下的整体倾向"，不接收话题内容。
    */
   private async updateChatStateAfterTurn(input: {
     userText: string;
@@ -1625,7 +1625,7 @@ export class Session {
     this.refreshAffectFromStorage(new Date(at));
     this.affect = applyAgentTurn(this.affect, new Date(at));
     this.save();
-    // 说出来/分享出去，会满足一点；这是全局的，在别处也会降下来。
+    // 说出来/分享出去，会满足一点；这是这个像自己的，在它的别处会话里也会降下来。
     this.drives = bumpWorkingDrive(this.drives, "expression", -0.04, new Date(at));
     this.drives = bumpWorkingDrive(this.drives, "sharing", -0.03, new Date(at));
     this.saveGlobalSoon();
@@ -1844,7 +1844,7 @@ export class Session {
     this.refreshAffectFromStorage(now);
     // 工作记忆是短时状态：先按时间衰减/过期；用户这句如果 cue 到 paused 话题，先把它接回来
     this.chatState = tickChatState(this.chatState, now);
-    // 自身短期状态是跨会话共享的：取工作记忆里的最新值，避免一个会话覆盖另一个。
+    // 自身短期状态只属于这个像，在这个像自己的会话间共享：取工作记忆里的最新值，避免一个会话覆盖另一个。
     const globalWorking = await this.workingMemory.loadGlobal(now);
     this.virgoState = globalWorking.virgoState;
     this.drives = globalWorking.drives;
@@ -2231,7 +2231,7 @@ export class Session {
     }));
 
     // 网页版不会"退出"结束会话，所以定期重算自我描述。
-    // 自我描述是整个像的全局材料，只允许 host 会话刷新；guest 的事实不能写进去。
+    // 自我描述是整个像自己的材料，只允许 host 会话刷新；guest 的事实不能写进去。
     if (this.contactRole === "host" && this.userTurns % NARRATIVE_EVERY_TURNS === 0) {
       void this.refreshNarrative().catch((error: unknown) => logError("session/refreshNarrative", error));
     }

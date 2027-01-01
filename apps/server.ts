@@ -849,24 +849,12 @@ async function respondAsQq(
   }
   if (result.type !== "reply.result") return [];
   for (const message of result.messages) {
-    const row = chatlog.appendMessage({
+    chatlog.appendMessage({
       conversationId: request.conversationId,
       senderId: botIdFor(request.avatarId),
       content: message,
       type: "text",
     });
-    const notice = await requestContract({
-      type: "delivered.notice", id: newId(),
-      avatarId: request.avatarId, personaId: request.personaId,
-      conversationId: request.conversationId, contactId: request.contactId,
-      messageId: row.id, text: message,
-      ...(request.groupSpeaker ? { groupSpeaker: request.groupSpeaker } : {}),
-    });
-    if (notice.type === "error") {
-      reportProblem(`QQ 像发言记账失败：${notice.message}`);
-    } else if (notice.type === "delivered.result" && !notice.ok) {
-      reportProblem(`QQ 像发言记账失败：${notice.error ?? "未知错误"}`);
-    }
   }
   return result.messages;
 }
