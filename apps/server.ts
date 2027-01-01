@@ -1779,8 +1779,10 @@ async function handleGroupSend(input: {
   lastUserTypingAtByContact.delete(identity.contactId);
   json(res, 202, { ok: true });
 
-  const contact = getContact(identity.contactId);
-  const speakerLabel = contact?.role === "host" ? "你" : (contact?.displayName ?? identity.displayName);
+  // 群里主是普通成员：用会话里的名字（登录名 / 昵称），不把一对一里的「你」带进群。
+  const speakerLabel = conversationParticipantNames(conversationId).get(actorParticipant)
+    ?? getContact(identity.contactId)?.displayName
+    ?? identity.displayName;
   lastUserTextByContact.set(identity.contactId, text);
   enqueueGroupBroadcast({
     conversationId,

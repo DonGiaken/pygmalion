@@ -136,14 +136,7 @@ export function conversationParticipantNames(
 ): Map<string, string> {
   const names = new Map<string, string>();
   for (const participant of chatlog.listMembers(conversationId)) {
-    const contact = participant.kind === "human" ? contactForParticipant(participant.id) : null;
-    // 这个映射只给像的群聊窗口用：主在像这里一直叫「你」，不随从主视角切成登录名。
-    names.set(
-      participant.id,
-      contact?.role === "host"
-        ? (contact.displayName.trim() || "你")
-        : conversationSenderName(participant),
-    );
+    names.set(participant.id, conversationSenderName(participant));
   }
   if (speaker) names.set(speaker.participantId, speaker.label);
   return names;
