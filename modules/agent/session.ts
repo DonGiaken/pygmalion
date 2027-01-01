@@ -65,6 +65,7 @@ import {
   loadBehaviorForPersona,
   memoryMultipliers,
   renderDirective,
+  renderGroupDirective,
   sampleTurn,
   type BehaviorSpec,
 } from "./behavior.ts";
@@ -174,6 +175,11 @@ interface RespondOptions {
    * caption 当作用户原话塞给模型。
    */
   modelText?: string;
+  /**
+   * 群聊连发保护：消息照常送达、写进窗口与记忆，但这一轮不生成回复。
+   * 这是"对话过多"时的硬停；平时回不回由模型结合表达欲判断。
+   */
+  forceSilent?: boolean;
 }
 
 /**
@@ -432,7 +438,8 @@ export class Session {
     this.contactLabel = contact.role === "host" ? "他" : (contact.displayName.trim() || "对方");
 
     // 账号归属要明确；已有绑定不覆盖，避免把 root/guest 静默合并。
-    if (this.userParticipantId) {
+    // 群聊里的当前发言人可能是另一个像（bot 参与者），不是账号主人，不在这里绑定。
+    if (this.userParticipantId && !this.groupConversation) {
       const mapped = contactForParticipant(this.userParticipantId);
       if (!mapped) bindAccount(this.userParticipantId, contact.id, "web");
       else if (mapped.id !== contact.id) {
@@ -577,7 +584,7 @@ export class Session {
    * 按 conversationId 取，所以不同联系人/房间的窗口不会互相串。
    * 历史文件（history.jsonl）不再读取。
    */
-  private recentWindowFromChatlog(): ChatMessage[] {
+  private recentWindowFromChatlog(excludeMessageId?: string): ChatMessage[] {
     if (!this.chatlog || !this.chatlogConversationId) return [];
     const collected: Message[] = [];
     let before: number | undefined;
@@ -593,6 +600,7 @@ export class Session {
       collected.unshift(...page);
       const rounds = collected
         .filter((message) => this.isWindowMessage(message))
+        .filter((message) => message.id !== excludeMessageId)
         .filter((message) => message.senderId !== this.selfParticipantId).length;
       if (rounds > CONTEXT_WINDOW_ROUNDS) break;
       if (page.length < 200) break;
@@ -602,6 +610,7 @@ export class Session {
     }
     const window = collected
       .filter((message) => this.isWindowMessage(message))
+      .filter((message) => message.id !== excludeMessageId)
       .map((message) => ({
         role: message.senderId === this.selfParticipantId ? ("assistant" as const) : ("user" as const),
         content: this.windowContent(message),
@@ -649,6 +658,25 @@ export class Session {
       ?? (message.senderId === this.userParticipantId
         ? this.contactLabel
         : (this.groupConversation ? "群成员" : "他"));
+  }
+
+  /** 群聊里其他成员的名字（去重、不含自己），给提示词用。 */
+  private groupMemberNames(): string[] {
+    const seen = new Set<string>();
+    const names: string[] = [];
+    for (const [participantId, name] of this.participantNames) {
+      if (participantId === this.selfParticipantId) continue;
+      if (!name || seen.has(name)) continue;
+      seen.add(name);
+      names.push(name);
+    }
+    return names;
+  }
+
+  private selfGroupName(): string {
+    return this.participantNames.get(this.selfParticipantId ?? "")
+      ?? this.persona.config.displayName
+      ?? this.personaId;
   }
 
   // ------------------------------------------------------------ 查询
@@ -1783,6 +1811,7 @@ export class Session {
 
   private async respondTurn(userText: string, options: RespondOptions): Promise<string[]> {
     this.lastTurnSilent = false;
+    await this.ready();
     // ★ 先 refresh 再 flush：refresh 的 reload 会清 writeBlocked，
     //   避免"flush 因 writeBlocked 抛错 → 永远走不到 refresh 清标志"的死锁。
     //   同一像的其它会话可能已写入；原文写回与行为取材前先刷新。
@@ -1795,6 +1824,17 @@ export class Session {
     //   但 flush 内部是"报告一次即清除"，下一次回合不再被同一个旧错误卡住。
     await this.flush();
     await this.workingMemory.refresh();
+    // ★ 聊天库是窗口的唯一持久源：回复前按当前聊天库重建最近窗口。
+    //   本轮这条消息稍后由 pushUserWindowMessage 加入，这里先排除它，避免重复
+    //   （网页侧在请求到达前已经把它写进聊天库了；CLI 侧这时还没写）。
+    let incomingMessageId = options.messageId ?? undefined;
+    if (!incomingMessageId && options.logUserMessage === false) {
+      incomingMessageId = [...this.pendingUserMessages.values()].find((message) =>
+        message.content === userText
+        && (options.recallBeforeAt === undefined || message.createdAt === options.recallBeforeAt),
+      )?.id;
+    }
+    this.messages = this.recentWindowFromChatlog(incomingMessageId);
 
     const modelText = options.modelText ?? userText;
     const images = options.images ?? [];
@@ -1986,6 +2026,15 @@ export class Session {
     }
 
     const memorySelection: MemorySelection = { directIds: [], associatedIds: [] };
+    const baseDirective = renderDirective(sample, this.behavior);
+    const groupDirective = this.groupConversation
+      ? renderGroupDirective({
+          expression: this.drives.expression,
+          selfName: this.selfGroupName(),
+          members: this.groupMemberNames(),
+        })
+      : "";
+    const turnDirective = groupDirective ? `${baseDirective}\n\n${groupDirective}` : baseDirective;
     const promptContext = {
       persona: this.persona,
       personaId: this.personaId,
@@ -2007,7 +2056,7 @@ export class Session {
       ...(plan.createdTo === undefined ? {} : { memoryCreatedTo: plan.createdTo }),
       contactName: this.contactLabel,
       replyLanguage: replyLanguageFor(this.persona.config, userText),
-      turnDirective: renderDirective(sample, this.behavior),
+      turnDirective,
       canRecall: this.chatlog !== null,
       recentTurns: CONTEXT_WINDOW_ROUNDS,
       thoughts: offeredThoughts,
@@ -2038,11 +2087,11 @@ export class Session {
     this.pushUserWindowMessage(modelText + langHint, images);
     // 原始用户消息已经在抽取前保存/复用，不能在这里再次追加。
 
-    // ★ 强制沉默钩子（只用于测试"沉默时也不能丢抽取"）。
+    // ★ 强制沉默钩子：测试用的沉默，以及群聊连发保护触顶后的硬停。
     //   正常路径不再由代码掷骰子决定回不回 —— 那是 LLM 看完这句话之后的判断。
-    if (sample.messageCount === 0) {
+    if (options.forceSilent || sample.messageCount === 0) {
       this.lastTurnSilent = true;
-      traceEvent("silent", { by: "force" });
+      traceEvent("silent", { by: options.forceSilent ? "group-limit" : "force" });
       this.affect = applyUserTurn(this.affect, 0, now, intimacyCeiling(this.persona.config.createdAt, now));
       this.save();
       return [];

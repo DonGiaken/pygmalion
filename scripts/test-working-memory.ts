@@ -77,6 +77,12 @@ try {
   const secondGlobal = await second.loadGlobal(now);
   assert.equal(secondGlobal.drives.sharing, drives.sharing, "欲望是全局的，跨会话共享");
 
+  // 表达欲/分享欲：24h 没刷新就回基准（见 docs/feature-chat-state.md）
+  const later = new Date(now.getTime() + 25 * 60 * 60 * 1000);
+  const resetGlobal = await reopened.loadGlobal(later);
+  assert.equal(resetGlobal.drives.expression, 0.3, "24h 没刷新，表达欲回基准");
+  assert.equal(resetGlobal.drives.sharing, 0.2, "24h 没刷新，分享欲回基准");
+
   // 旧文件即使被改动，也不再覆盖已经迁移好的 DB 文档。
   legacyChat.tone = "serious";
   saveChatState(memoryDir, legacyChat);

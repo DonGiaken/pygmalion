@@ -283,6 +283,10 @@ try {
       },
       chatlog: {
         getMessage: (id: string) => records.get(id) ?? null,
+        listMessages: (opts: { conversationId: string; limit?: number }) =>
+          [...records.values()]
+            .filter((message) => message.conversationId === opts.conversationId)
+            .slice(-(opts.limit ?? 200)),
         appendMessage(input: AppendMessageInput): Message {
           const message: Message = {
             ...input, id: input.id ?? `server-${records.size}`, createdAt: now.getTime(),
@@ -395,6 +399,21 @@ try {
   assert.equal(retryContext.episodeId, userWrite.context.episodeId);
   assert.equal(success.records.size, 2);
   console.log("✓ 预记 messageId 复用、稳定证据/情景、真实参与者、reported/generated 分离、flush 等待抽取");
+
+  // 网页/QQ 侧在请求到达前就把来消息写进聊天库；回复前窗口回灌不能把它算两次。
+  const prelogged = makeSession({ reply: "看到了" });
+  const preloggedMessage = prelogged.session.logUserMessage("已经写进聊天库的消息");
+  assert.ok(preloggedMessage);
+  await prelogged.session.respond("已经写进聊天库的消息", {
+    logUserMessage: false,
+    recallBeforeAt: preloggedMessage.createdAt,
+  });
+  const preloggedWindow = (prelogged.session as unknown as { messages: Array<{ role: string; content: string }> }).messages;
+  const incomingInWindow = preloggedWindow.filter(
+    (message) => message.role === "user" && message.content.includes("已经写进聊天库的消息"),
+  );
+  assert.equal(incomingInWindow.length, 1, "预记的来消息只进上下文一次");
+  console.log("✓ 预记的来消息只进窗口一次（聊天库回灌 + 本轮推送不重复）");
 
   // 真实不可变证据校验：跨时间重放同一预记消息，generated 派生不能改发生时间。
   const { MemoryGraph } = await import("../modules/agent/memory/graph.ts");

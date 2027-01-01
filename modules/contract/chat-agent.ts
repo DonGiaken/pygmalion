@@ -27,6 +27,33 @@ export interface ReplyRequest {
     label: string;
     participantNames?: Record<string, string>;
   } | null;
+  /** 群聊连发保护：消息仍要送达/记账，但这一轮不要回复（硬停） */
+  forceSilent?: boolean;
+}
+
+/** 像的这条发言已经真正写进聊天库：通知像模块记账（状态 / 驱动力 / 自身记忆）。 */
+export interface DeliveredNotice {
+  type: "delivered.notice";
+  id: string;
+  avatarId: string;
+  personaId: string;
+  conversationId: string;
+  contactId: string;
+  messageId: string;
+  text: string;
+  groupSpeaker?: {
+    contactId: string;
+    userParticipantId: string;
+    label: string;
+    participantNames?: Record<string, string>;
+  } | null;
+}
+
+export interface DeliveredResult {
+  type: "delivered.result";
+  id: string;
+  ok: boolean;
+  error: string | null;
 }
 
 /** 图片消息：聊天侧已把附件落盘并写入聊天库，其余全部交给像行为模块。 */
@@ -83,7 +110,16 @@ export interface ContractError {
   message: string;
 }
 
-export type ContractMessage = ReplyRequest | ReplyResult | StatusRequest | StatusResult | ImageRequest | ImageResult | ContractError;
+export type ContractMessage =
+  | ReplyRequest
+  | ReplyResult
+  | DeliveredNotice
+  | DeliveredResult
+  | StatusRequest
+  | StatusResult
+  | ImageRequest
+  | ImageResult
+  | ContractError;
 
 export function newId(): string {
   return crypto.randomUUID();
@@ -101,6 +137,8 @@ export function decode(raw: string): ContractMessage {
   switch (message.type) {
     case "reply.request":
     case "reply.result":
+    case "delivered.notice":
+    case "delivered.result":
     case "status.request":
     case "status.result":
     case "image.request":

@@ -30,6 +30,7 @@ import { enterInteractiveTurn, leaveInteractiveTurn } from "../modules/agent/mem
 import { energyAt, type Chronotype } from "../modules/agent/state.ts";
 import { isConversationMember } from "../modules/chat/conversations.ts";
 import { decode, encode, inProcessPort, newId, type ContractMessage, type ImageResult, type ReplyResult } from "../modules/contract/chat-agent.ts";
+import type { Message } from "../modules/shared/chatlog/index.ts";
 import {
   accountForContact,
   bindAccount,
@@ -652,6 +653,7 @@ const agentPort = inProcessPort(async (message): Promise<ContractMessage> => {
           participantNames: new Map(Object.entries(message.groupSpeaker.participantNames ?? {})),
         });
       }
+      await agentSession.ready();
       const reply = await agentSession.respond(message.text, {
         messageId: message.messageId ?? undefined,
         logUserMessage: false,
@@ -659,6 +661,7 @@ const agentPort = inProcessPort(async (message): Promise<ContractMessage> => {
         ...(message.images ? { images: message.images } : {}),
         ...(message.modelText != null ? { modelText: message.modelText } : {}),
         ...(message.extractInput != null ? { extractInput: message.extractInput } : {}),
+        ...(message.forceSilent ? { forceSilent: true } : {}),
       });
       // 记忆抽取/落盘是 agent 侧职责；聊天侧不等它
       void agentSession.flush().catch((error) => {
@@ -671,6 +674,37 @@ const agentPort = inProcessPort(async (message): Promise<ContractMessage> => {
         energy: agentSession.energyNow(),
       };
     } catch (error) {
+      return { type: "error", id: message.id, message: (error as Error).message };
+    }
+  }
+
+  if (message.type === "delivered.notice") {
+    try {
+      const agentSession = message.groupSpeaker
+        ? groupSessionFor(message.avatarId, message.personaId, message.conversationId, {
+            contactId: message.groupSpeaker.contactId,
+            userParticipantId: message.groupSpeaker.userParticipantId,
+            label: message.groupSpeaker.label,
+            participantNames: new Map(Object.entries(message.groupSpeaker.participantNames ?? {})),
+          })
+        : sessionFor(message.personaId, message.avatarId, false, message.contactId);
+      if (message.groupSpeaker) {
+        agentSession.setGroupSpeaker({
+          contactId: message.groupSpeaker.contactId,
+          userParticipantId: message.groupSpeaker.userParticipantId,
+          label: message.groupSpeaker.label,
+          participantNames: new Map(Object.entries(message.groupSpeaker.participantNames ?? {})),
+        });
+      }
+      await agentSession.ready();
+      agentSession.logAgentMessage(message.text, message.messageId);
+      void agentSession.flush().catch((error) => {
+        logError("server/delivery-notice-flush", error);
+        reportProblem("像的发言已送达，但自身记忆写回失败；请查看 logs/errors.log");
+      });
+      return { type: "delivered.result", id: message.id, ok: true, error: null };
+    } catch (error) {
+      logError("server/delivery-notice", error);
       return { type: "error", id: message.id, message: (error as Error).message };
     }
   }
@@ -813,14 +847,25 @@ async function respondAsQq(
     reportProblem(`QQ 回复失败：${result.message}`);
     return [];
   }
-  if (result.ok) {
-    for (const message of result.messages) {
-      chatlog.appendMessage({
-        conversationId: request.conversationId,
-        senderId: botIdFor(request.avatarId),
-        content: message,
-        type: "text",
-      });
+  if (result.type !== "reply.result") return [];
+  for (const message of result.messages) {
+    const row = chatlog.appendMessage({
+      conversationId: request.conversationId,
+      senderId: botIdFor(request.avatarId),
+      content: message,
+      type: "text",
+    });
+    const notice = await requestContract({
+      type: "delivered.notice", id: newId(),
+      avatarId: request.avatarId, personaId: request.personaId,
+      conversationId: request.conversationId, contactId: request.contactId,
+      messageId: row.id, text: message,
+      ...(request.groupSpeaker ? { groupSpeaker: request.groupSpeaker } : {}),
+    });
+    if (notice.type === "error") {
+      reportProblem(`QQ 像发言记账失败：${notice.message}`);
+    } else if (notice.type === "delivered.result" && !notice.ok) {
+      reportProblem(`QQ 像发言记账失败：${notice.error ?? "未知错误"}`);
     }
   }
   return result.messages;
@@ -1153,23 +1198,48 @@ async function maybeReachOut(): Promise<void> {
     if (messages.length === 0) return;
     reachOutCooldownUntil = Date.now() + 3 * 3_600_000;
     console.log(`[pygmalion] 她先开口了（${decision.reason}）`);
-    await pushMessages(messages, outreachSession);
+    await pushMessages(messages, {
+      contactId: outreachSession.contactId,
+      conversationId: outreachSession.conversationId ?? "",
+      botParticipantId: botIdFor(outreachSession.avatarId),
+      energy: outreachSession.energyNow(),
+      avatarId: outreachSession.avatarId,
+      personaId: outreachSession.personaId,
+    });
   } catch (error) {
     console.error(`[pygmalion] 主动搭话失败：${(error as Error).message}`);
   }
 }
 
-/** 按真人节奏逐条推送 */
+/** 群聊发言者上下文（聊天侧 → 像模块）。 */
+type GroupSpeakerContext = {
+  contactId: string;
+  userParticipantId: string;
+  label: string;
+  participantNames?: Record<string, string>;
+};
+
+interface PushMessagesOptions {
+  contactId: string;
+  conversationId: string;
+  botParticipantId: string;
+  energy: number;
+  avatarId: string;
+  personaId: string;
+  groupSpeaker?: GroupSpeakerContext | null;
+}
+
 /**
  * 聊天侧发送：把契约返回的消息按打字节奏写进聊天库。
- * ★ 只碰 chatlog —— 记忆落盘是 agent 侧的事（handler 里 flush）。
+ *
+ * ★ 只碰 chatlog —— 记忆落盘是 agent 侧的事。
+ * ★ 消息写进聊天库之后还要通过契约通知 agent "真的发出去了"：
+ *   agent 侧才据此更新自己的窗口/状态/驱动力/自身记忆。
  */
-async function pushMessages(
-  messages: string[],
-  opts: { contactId: string; conversationId: string; botParticipantId: string; energy: number },
-): Promise<void> {
+async function pushMessages(messages: string[], opts: PushMessagesOptions): Promise<Message[]> {
   sendingContacts.add(opts.contactId);
   if (opts.conversationId) sendingConversations.add(opts.conversationId);
+  const logged: Message[] = [];
   try {
     // ★ 先等他打完 —— 他还在敲的时候插话是最不像人的地方
     if (SIMULATE_DELAY) await waitForUserToStopTyping(opts.contactId);
@@ -1184,17 +1254,31 @@ async function pushMessages(
         await sleep(interMessageDelayMs(message));
       }
       // ★ 记录点在这里：真正"发出去"的那一刻，而不是生成完就写库。
-      chatlog.appendMessage({
+      const row = chatlog.appendMessage({
         conversationId: opts.conversationId,
         senderId: opts.botParticipantId,
         content: message,
         type: "text",
       });
+      logged.push(row);
+      const notice = await requestContract({
+        type: "delivered.notice", id: newId(),
+        avatarId: opts.avatarId, personaId: opts.personaId,
+        conversationId: opts.conversationId, contactId: opts.contactId,
+        messageId: row.id, text: message,
+        ...(opts.groupSpeaker ? { groupSpeaker: opts.groupSpeaker } : {}),
+      });
+      if (notice.type === "error") {
+        reportProblem(`像发言已送达但记账失败：${notice.message}`);
+      } else if (notice.type === "delivered.result" && !notice.ok) {
+        reportProblem(`像发言已送达但记账失败：${notice.error ?? "未知错误"}`);
+      }
     }
   } finally {
     sendingContacts.delete(opts.contactId);
     if (opts.conversationId) sendingConversations.delete(opts.conversationId);
   }
+  return logged;
 }
 
 async function handleSend(req: IncomingMessage, res: ServerResponse): Promise<void> {
@@ -1442,6 +1526,8 @@ async function handleSend(req: IncomingMessage, res: ServerResponse): Promise<vo
           conversationId: turnConversationId,
           botParticipantId: botIdFor(turnAvatarId),
           energy: result.energy ?? 0.3,
+          avatarId: turnAvatarId,
+          personaId: turnPersonaId,
         });
         traceEvent("sent", { messages: result.messages });
       } catch (error) {
@@ -1489,6 +1575,8 @@ async function handleSend(req: IncomingMessage, res: ServerResponse): Promise<vo
         conversationId: turnConversationId,
         botParticipantId: botIdFor(turnAvatarId),
         energy: result.type === "reply.result" ? (result.energy ?? 0.3) : 0.3,
+        avatarId: turnAvatarId,
+        personaId: turnPersonaId,
       });
       traceEvent("sent", { messages });
     } catch (error) {
@@ -1499,10 +1587,178 @@ async function handleSend(req: IncomingMessage, res: ServerResponse): Promise<vo
 }
 
 /**
- * 群聊里人类发了一句：原文只记一次，群里每个像各自回应。
+ * 群聊连发保护：一次人类发言之后，像与像之间最多再自动产生多少条消息。
  *
- * 每个像有自己的记忆目录与人格，共用同一个群会话；它们各自把这条消息
- * 按"谁说的"归属，再按自己的关系状态生成回复。
+ * 表达欲是软刹车（每说一条就释放一点，越低越倾向不回话）；
+ * 这里是硬上限，模型不遵守表达欲时也不能无限聊。
+ * 可用 PYGMALION_GROUP_BOT_LIMIT 覆盖（正整数）。
+ */
+const GROUP_BOT_MESSAGE_LIMIT = (() => {
+  const raw = Number(process.env["PYGMALION_GROUP_BOT_LIMIT"] ?? 20);
+  return Number.isFinite(raw) && raw >= 1 ? Math.floor(raw) : 20;
+})();
+
+interface GroupBroadcastItem {
+  conversationId: string;
+  messageId: string;
+  senderParticipantId: string;
+  senderLabel: string;
+  senderIsBot: boolean;
+  senderAvatarId: string | null;
+  text: string;
+  createdAt: number;
+  /** 这一段群聊关系状态归到哪个真人联系人（通常是最近发言的人类） */
+  contactId: string;
+}
+
+const groupQueues = new Map<string, GroupBroadcastItem[]>();
+const groupDraining = new Set<string>();
+/** 每个群自上次人类发言以来产生了多少条像的消息（硬停计数）。 */
+const groupBursts = new Map<string, { botMessages: number }>();
+
+function enqueueGroupBroadcast(item: GroupBroadcastItem): void {
+  let queue = groupQueues.get(item.conversationId);
+  if (!queue) {
+    queue = [];
+    groupQueues.set(item.conversationId, queue);
+  }
+  queue.push(item);
+  if (groupDraining.has(item.conversationId)) return;
+  scheduleGroupDrain(item.conversationId, item.contactId);
+}
+
+function scheduleGroupDrain(conversationId: string, contactId: string): void {
+  groupDraining.add(conversationId);
+  enqueueTurn(async () => {
+    const queue = groupQueues.get(conversationId);
+    const item = queue?.shift();
+    if (!item) {
+      groupDraining.delete(conversationId);
+      groupQueues.delete(conversationId);
+      return;
+    }
+    try {
+      await processGroupBroadcast(item);
+    } catch (error) {
+      logError("server/group-broadcast", error);
+      reportProblem(`群聊广播失败：${(error as Error).message}`);
+    } finally {
+      if (queue && queue.length > 0) {
+        // 同会话的下一条排到回合队列尾，给其它会话让路
+        scheduleGroupDrain(conversationId, queue[0]!.contactId);
+      } else {
+        groupDraining.delete(conversationId);
+        groupQueues.delete(conversationId);
+      }
+    }
+  }, contactId, conversationId);
+}
+
+/**
+ * 群里出现了一条消息（人类或另一个像）：让群里每个像都收到并判断。
+ *
+ * - 人类消息重置本群的连发预算；
+ * - 像的消息（排除发送者自己）送达所有像；
+ * - 所有像都对这条消息判断完，才把回复写进群聊，避免同一轮的回复互相影响判断；
+ * - 像的回复写进群聊后又成为新的群消息，继续送给其它像（直到没人回 / 触顶）。
+ */
+async function processGroupBroadcast(item: GroupBroadcastItem): Promise<void> {
+  const { conversationId } = item;
+  let burst = groupBursts.get(conversationId);
+  if (!item.senderIsBot) {
+    burst = { botMessages: 0 };
+    groupBursts.set(conversationId, burst);
+  } else if (!burst) {
+    burst = { botMessages: 0 };
+    groupBursts.set(conversationId, burst);
+  }
+  // 像的消息在写进群聊时已经计入 burst；这里判断"这条到达后是否已经到了上限"。
+  const stopAfterThis = item.senderIsBot && burst.botMessages >= GROUP_BOT_MESSAGE_LIMIT;
+
+  const targets = avatarTargetsInConversation(conversationId).filter(
+    (target) => !(item.senderIsBot && target.avatarId === item.senderAvatarId),
+  );
+  if (targets.length === 0) return;
+
+  const participantNames = conversationParticipantNames(conversationId, {
+    participantId: item.senderParticipantId,
+    label: item.senderLabel,
+  });
+  const groupSpeaker: GroupSpeakerContext = {
+    contactId: item.contactId,
+    userParticipantId: item.senderParticipantId,
+    label: item.senderLabel,
+    participantNames: Object.fromEntries(participantNames),
+  };
+
+  const replies: Array<{
+    target: { avatarId: string; personaId: string };
+    messages: string[];
+    energy: number;
+  }> = [];
+  for (const target of targets) {
+    try {
+      const result = await requestContract({
+        type: "reply.request", id: newId(),
+        avatarId: target.avatarId, personaId: target.personaId,
+        conversationId,
+        text: item.text, contactId: item.contactId, clientId: null,
+        messageId: item.messageId, recallBeforeAt: item.createdAt,
+        groupSpeaker,
+        ...(stopAfterThis ? { forceSilent: true } : {}),
+      });
+      if (result.type === "error") {
+        reportProblem(`群聊回复失败（${target.avatarId}）：${result.message}`);
+        continue;
+      }
+      if (result.type !== "reply.result") continue;
+      if (result.messages.length === 0) {
+        if (!result.silent) reportProblem(`群聊里 ${target.avatarId} 这次没有输出`);
+        continue;
+      }
+      replies.push({ target, messages: result.messages, energy: result.energy ?? 0.3 });
+    } catch (error) {
+      logError("server/group-ask", error);
+      reportProblem(`群聊回复失败（${target.avatarId}）：${(error as Error).message}`);
+    }
+  }
+
+  // 硬上限：一次人类发言之后，像的消息总数到上限就停。
+  // 已经生成的一整条回复照常发送（不截断成半句话），但不再继续产生下一轮。
+  // 表达欲是软刹车；这里是硬停，模型不遵守时也不会无限聊。
+  for (const reply of replies) {
+    if (burst.botMessages >= GROUP_BOT_MESSAGE_LIMIT) break;
+    const avatar = getAvatar(reply.target.avatarId);
+    const senderLabel = avatar?.name ?? reply.target.avatarId;
+    const logged = await pushMessages(reply.messages, {
+      contactId: item.contactId,
+      conversationId,
+      botParticipantId: botIdFor(reply.target.avatarId),
+      energy: reply.energy,
+      avatarId: reply.target.avatarId,
+      personaId: reply.target.personaId,
+      groupSpeaker,
+    });
+    burst.botMessages += logged.length;
+    traceEvent("sent", { messages: reply.messages, avatarId: reply.target.avatarId, conversationId });
+    for (const message of logged) {
+      enqueueGroupBroadcast({
+        conversationId,
+        messageId: message.id,
+        senderParticipantId: botIdFor(reply.target.avatarId),
+        senderLabel,
+        senderIsBot: true,
+        senderAvatarId: reply.target.avatarId,
+        text: message.content,
+        createdAt: message.createdAt,
+        contactId: item.contactId,
+      });
+    }
+  }
+}
+
+/**
+ * 群聊里人类发了一句：原文只记一次，然后广播给群里所有像。
  */
 async function handleGroupSend(input: {
   res: ServerResponse;
@@ -1513,8 +1769,6 @@ async function handleGroupSend(input: {
   clientId: string | null;
 }): Promise<void> {
   const { res, identity, actorParticipant, conversationId, text, clientId } = input;
-  const targets = avatarTargetsInConversation(conversationId);
-
   const logged = chatlog.appendMessage({
     ...(clientId ? { id: clientId } : {}),
     conversationId,
@@ -1522,62 +1776,23 @@ async function handleGroupSend(input: {
     content: text,
     type: "text",
   });
-
   lastUserTypingAtByContact.delete(identity.contactId);
   json(res, 202, { ok: true });
 
-  if (targets.length === 0) return;
-
   const contact = getContact(identity.contactId);
   const speakerLabel = contact?.role === "host" ? "你" : (contact?.displayName ?? identity.displayName);
-  const speaker = {
-    contactId: identity.contactId,
-    userParticipantId: actorParticipant,
-    label: speakerLabel,
-    participantNames: conversationParticipantNames(conversationId, {
-      participantId: actorParticipant,
-      label: speakerLabel,
-    }),
-  };
   lastUserTextByContact.set(identity.contactId, text);
-
-  enqueueTurn(async () => {
-    for (const target of targets) {
-      try {
-        const result = await requestContract({
-          type: "reply.request", id: newId(),
-          avatarId: target.avatarId, personaId: target.personaId,
-          conversationId,
-          text, contactId: identity.contactId, clientId: null,
-          messageId: logged.id, recallBeforeAt: logged.createdAt,
-          groupSpeaker: {
-            contactId: speaker.contactId,
-            userParticipantId: speaker.userParticipantId,
-            label: speaker.label,
-            participantNames: Object.fromEntries(speaker.participantNames),
-          },
-        });
-        if (result.type === "error") {
-          reportProblem(`群聊回复失败（${target.avatarId}）：${result.message}`);
-          continue;
-        }
-        if (result.messages.length === 0) {
-          if (!result.silent) reportProblem(`群聊里 ${target.avatarId} 这次没有输出`);
-          continue;
-        }
-        await pushMessages(result.messages, {
-          contactId: identity.contactId,
-          conversationId,
-          botParticipantId: botIdFor(target.avatarId),
-          energy: result.energy ?? 0.3,
-        });
-        traceEvent("sent", { messages: result.messages, avatarId: target.avatarId, conversationId });
-      } catch (error) {
-        logError("server/group-send", error);
-        reportProblem(`群聊回复失败（${target.avatarId}）：${(error as Error).message}`);
-      }
-    }
-  }, identity.contactId, conversationId);
+  enqueueGroupBroadcast({
+    conversationId,
+    messageId: logged.id,
+    senderParticipantId: actorParticipant,
+    senderLabel: speakerLabel,
+    senderIsBot: false,
+    senderAvatarId: null,
+    text,
+    createdAt: logged.createdAt,
+    contactId: identity.contactId,
+  });
 }
 
 

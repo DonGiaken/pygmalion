@@ -166,5 +166,18 @@ messages = [
 - 设置仍然**绑像**（不改）：背景头像 `chat_avatar:<像id>`、语音开关
   `voice_enabled:<像id>`、音色绑定 `persona_voices`。
 
+### 投递通知（delivered.notice）
+
+- 聊天层把像的一条消息真正写进聊天库之后，通过契约再发一条
+  `delivered.notice`（带 messageId / groupSpeaker / avatarId / personaId）。
+  像模块收到后才调用 `logAgentMessage`：更新自己的窗口、状态、驱动力
+  （表达欲/分享欲下降）与自身发言记忆。
+- 这样遵守"生成不等于送达"：说出去才记账；QQ 群和网页直聊/群聊共用这条路径。
+- 群聊里每条消息（人类或像）都会广播给所有像；像是否接话由模型结合内容
+  （是否相关、有没有 @ 自己）和表达欲判断。连发上限 `PYGMALION_GROUP_BOT_LIMIT`
+  处使用 `forceSilent`：消息仍送达/记账，但不再产生下一轮回复。
+- 回复前会按聊天库重建最近窗口，并排除本轮这条消息（聊天侧可能在请求到达前
+  已经预记它）。这样群聊里多个像、多个发送者共用聊天库时窗口不会重复或漂移。
+
 
 

@@ -557,6 +557,34 @@ export function renderDirective(sample: TurnSample, spec?: BehaviorSpec): string
   return lines.join("\n");
 }
 
+/**
+ * 群聊的额外指令。
+ *
+ * ★ 是否"与自己有关"由模型读内容判断；@ 自己的处理规则写在提示里，
+ *   不在代码里做关键词匹配 —— 代码只提供上下文、表达欲数值和沉默标记。
+ */
+export function renderGroupDirective(input: {
+  expression: number;
+  selfName?: string;
+  members?: readonly string[];
+}): string {
+  const value = Math.max(0, Math.min(1, input.expression));
+  const lines = [
+    "## 群聊",
+    "",
+    "这是多人群聊，不是一对一。群里每条新消息都会送到你面前；先判断它是否与你有关：",
+    "- 有人 @ 你：一定与你有关，应该回。",
+    "- 没 @ 你：看内容是不是在跟你说话、问你、提到你相关的事，或者你确实有话想接；别人之间与你无关的闲话，可以不回。",
+    `- 你现在的表达欲是 ${value.toFixed(2)}（0 最低，1 最高）。最近说得越多，表达欲越低；越低越倾向不接话，把话让给别人。`,
+    `- 不回时只输出 ${SILENCE_REPLY}，不要解释。`,
+  ];
+  if (input.selfName) lines.push("", `你在群里的名字是「${input.selfName}」。`);
+  if (input.members && input.members.length > 0) {
+    lines.push(`群里还有：${input.members.join("、")}。`);
+  }
+  return lines.join("\n");
+}
+
 /** 调试用：把概率表压成一行 */
 export function summarizeProbabilities(sample: TurnSample): string {
   return Object.entries(sample.probabilities)

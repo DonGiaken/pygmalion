@@ -41,7 +41,7 @@ try {
   const { MemoryStore } = await import("../modules/agent/memory.ts");
   const { buildSystemPrompt, buildIdentityPrompt, buildContextPrompt, buildMemoryBlock, matchesSafeword } = await import("../modules/agent/prompt.ts");
   const { detectUserLanguage, replyLanguageFor } = await import("../modules/agent/language.ts");
-  const { isSilenceReply, renderDirective } = await import("../modules/agent/behavior.ts");
+  const { isSilenceReply, renderDirective, renderGroupDirective } = await import("../modules/agent/behavior.ts");
   const { coerceFactExtraction } = await import("../modules/agent/extract.ts");
   const { applyChatStateUpdate, defaultChatState, defaultVirgoState } = await import("../modules/agent/chat-state.ts");
   const now = new Date("2026-11-24T15:00:00Z");
@@ -284,6 +284,19 @@ try {
     check("识别模型的不回标记", isSilenceReply("[[不回]]") && isSilenceReply("  [[不回]]\n"));
     check("容忍句末标点与其它括号写法", isSilenceReply("[[不回]]。") && isSilenceReply("【不回】"));
     check("普通回复不算不回", !isSilenceReply("不回") && !isSilenceReply("[[不回]] 但我想说"));
+
+    const groupDirective = renderGroupDirective({
+      expression: 0.18,
+      selfName: "Virgo",
+      members: ["阿岚", "林夏"],
+    });
+    check("群聊：先判断是否与自己有关", groupDirective.includes("是否与你有关"));
+    check("群聊：@ 自己的规则写在提示里", groupDirective.includes("@ 你"));
+    check("群聊：表达欲数值进入提示", groupDirective.includes("0.18"));
+    check("群聊：表达欲低更倾向不回", groupDirective.includes("越低越倾向不接话"));
+    check("群聊：知道自己在群里的名字", groupDirective.includes("「Virgo」"));
+    check("群聊：列出群里的其它人", groupDirective.includes("阿岚、林夏"));
+    check("群聊：不回标记", groupDirective.includes("[[不回]]"));
 
     // 事实提炼：过去/现在的时间端点 + 结束旧事实
     const anchor = Math.floor(now.getTime() / 1000);

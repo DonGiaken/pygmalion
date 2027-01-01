@@ -59,6 +59,8 @@ const WORKING_DIR_NAME = "working";
 const GLOBAL_DOC_ID = "working-global";
 const DRIVE_BASE_EXPRESSION = 0.3;
 const DRIVE_BASE_SHARING = 0.2;
+/** 多久没有刷新就把表达欲/分享欲放回基准（文档：24h 没被任何对话刷新就回基准）。 */
+const DRIVE_RESET_AFTER_MS = 24 * 60 * 60 * 1000;
 
 function clamp01(value: number): number {
   return Math.max(0, Math.min(1, Number.isFinite(value) ? value : 0));
@@ -132,13 +134,18 @@ function normalizeGlobal(raw: unknown, now: Date): GlobalWorkingMemory {
     } as VirgoState,
     now,
   );
-  const drives: WorkingDrives = {
-    expression: clamp01(typeof driveRaw["expression"] === "number"
-      ? driveRaw["expression"] : DRIVE_BASE_EXPRESSION),
-    sharing: clamp01(typeof driveRaw["sharing"] === "number"
-      ? driveRaw["sharing"] : DRIVE_BASE_SHARING),
-    updatedAt: typeof driveRaw["updatedAt"] === "string" ? driveRaw["updatedAt"] : now.toISOString(),
-  };
+  const driveUpdatedAt = typeof driveRaw["updatedAt"] === "string" ? driveRaw["updatedAt"] : now.toISOString();
+  const driveUpdatedMs = Date.parse(driveUpdatedAt);
+  const stale = Number.isFinite(driveUpdatedMs) && now.getTime() - driveUpdatedMs >= DRIVE_RESET_AFTER_MS;
+  const drives: WorkingDrives = stale
+    ? defaultWorkingDrives(now)
+    : {
+        expression: clamp01(typeof driveRaw["expression"] === "number"
+          ? driveRaw["expression"] : DRIVE_BASE_EXPRESSION),
+        sharing: clamp01(typeof driveRaw["sharing"] === "number"
+          ? driveRaw["sharing"] : DRIVE_BASE_SHARING),
+        updatedAt: driveUpdatedAt,
+      };
   return { virgoState, drives, updatedAt: typeof record["updatedAt"] === "string" ? record["updatedAt"] : now.toISOString() };
 }
 
